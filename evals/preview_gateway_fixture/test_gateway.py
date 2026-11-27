@@ -1,0 +1,1429 @@
+"""Offline acceptance tests for the synthetic preview gateway fixture.
+
+Nothing here reaches a network, a real account, a provider, a vendor endpoint
+or a billing service. The upstream is a counted Python callable, the store is
+a disposable SQLite file, and the clock is injected.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import sqlite3
+import tempfile
+import threading
+import unittest
+import uuid
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+
+from gateway import (
+    Gateway,
+    Reservation,
+    StoreFailure,
+    UpstreamRequest,
+    UpstreamResult,
+)
+
+
+class FakeClock:
+    def __init__(self, now: int) -> None:
+        self.now = now
+
+    def __call__(self) -> int:
+        return self.now
+
+    def advance(self, seconds: int) -> None:
+        self.now += seconds
+
+
+class CountingUpstream:
+    def __init__(
+        self,
+        *,
+        usage_units: int | None = 3,
+        text: str = "synthetic reply",
+        on_call: Callable[[], None] | None = None,
+    ) -> None:
+        self.usage_units = usage_units
+        self.text = text
+        self.calls = 0
+        self.requests: list[UpstreamRequest] = []
+        self.error: Exception | None = None
+        self.on_call = on_call
+
+    def __call__(self, request: UpstreamRequest) -> UpstreamResult:
+        self.calls += 1
+        self.requests.append(request)
+        if self.on_call is not None:
+            self.on_call()
+        if self.error is not None:
+            raise self.error
+        return UpstreamResult(text=self.text, usage_units=self.usage_units)
+
+
+class BeginSignal:
+    def __init__(self, connection: sqlite3.Connection, event: threading.Event) -> None:
+        self._connection = connection
+        self._event = event
+
+    def execute(self, sql: str, parameters=()):
+        if sql.strip().upper().startswith("BEGIN IMMEDIATE"):
+            self._event.set()
+        return self._connection.execute(sql, parameters)
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._connection, name)
+
+
+class GatewayTest(unittest.TestCase):
+    PRICE = 5
+    LIMIT = 100
+    MODEL = "synthetic-text-1"
+    SECRET = b"synthetic-preview-secret-0001"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="kelp-preview-gateway-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.db_path = self.root / "gateway.sqlite3"
+        self.clock = FakeClock(1_000_000)
+        self.upstream = CountingUpstream()
+        self.credential = "cred-alpha-0000-0001"
+        self.account = "acct-alpha-0001"
+
+    def make_gateway(
+        self,
+        *,
+        prices: dict[str, int] | None = None,
+        global_limit: int = 1000,
+        allow_positive: bool = True,
+        fault_hook=None,
+        upstream: CountingUpstream | None = None,
+        reservation_ttl: int = 60,
+    ) -> Gateway:
+        return Gateway(
+            self.db_path,
+            secret=self.SECRET,
+            clock=self.clock,
+            upstream=self.upstream if upstream is None else upstream,
+            global_limit_units=global_limit,
+            prices={self.MODEL: self.PRICE} if prices is None else prices,
+            reservation_ttl_seconds=reservation_ttl,
+            allow_positive_prices=allow_positive,
+            fault_hook=fault_hook,
+        )
+
+    def seed(
+        self,
+        gateway: Gateway,
+        *,
+        credential: str | None = None,
+        account: str | None = None,
+        limit: int = LIMIT,
+        expires_in: int = 1000,
+        credential_expires_in: int = 1000,
+    ) -> None:
+        credential = self.credential if credential is None else credential
+        account = self.account if account is None else account
+        gateway.register_credential(
+            credential,
+            account,
+            expires_at=self.clock.now + credential_expires_in,
+        )
+        gateway.grant(
+            account,
+            limit_units=limit,
+            expires_at=self.clock.now + expires_in,
+        )
+
+    @staticmethod
+    def rid(number: int) -> str:
+        return str(uuid.UUID(int=number))
+
+    def payload(
+        self,
+        number: int,
+        *,
+        text: str = "hello synthetic world",
+        model: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "request_id": self.rid(number),
+            "model": self.MODEL if model is None else model,
+            "text": text,
+        }
+
+    def race(self, *operations):
+        barrier = threading.Barrier(len(operations))
+        results = [None] * len(operations)
+        errors: list[BaseException] = []
+
+        def worker(index: int, operation) -> None:
+            try:
+                barrier.wait(timeout=10)
+                results[index] = operation()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=(index, operation))
+            for index, operation in enumerate(operations)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        if any(thread.is_alive() for thread in threads):
+            self.fail("concurrent operation did not finish")
+        if errors:
+            raise errors[0]
+        return results
+
+    def assertDenied(self, result, reason: str, *, upstream=None) -> None:
+        self.assertEqual("denied", result.outcome)
+        self.assertEqual(reason, result.reason)
+        observed = self.upstream if upstream is None else upstream
+        self.assertEqual(0, observed.calls)
+
+    def run_blocked_on_begin(self, gateway: Gateway, operation, advance: int):
+        """Hold the writer lock, start the operation, then advance the clock."""
+        event = threading.Event()
+        original_connect = gateway._connect
+
+        def connect():
+            return BeginSignal(original_connect(), event)
+
+        gateway._connect = connect
+        holder = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        results = []
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                results.append(operation())
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            self.assertTrue(
+                event.wait(timeout=5),
+                "operation did not reach BEGIN IMMEDIATE",
+            )
+            self.clock.advance(advance)
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+            thread.join(timeout=10)
+            gateway._connect = original_connect
+        self.assertFalse(thread.is_alive(), "operation did not finish")
+        if errors:
+            raise errors[0]
+        return results[0]
+
+    def test_reserve_then_claim_settles_validated_usage(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+
+        reserved = gateway.reserve(self.credential, self.payload(1))
+        self.assertEqual("reserved", reserved.outcome)
+        self.assertIsNone(reserved.reason)
+        self.assertEqual("reserved", reserved.state)
+        self.assertIsNotNone(reserved.reservation)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(
+            {"held_units": self.PRICE, "spent_units": 0, "limit_units": self.LIMIT},
+            gateway.inspect_usage(self.account),
+        )
+
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+        self.assertEqual("settled", claimed.state)
+        self.assertEqual(3, claimed.usage_units)
+        self.assertEqual("synthetic reply", claimed.text)
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(self.rid(1), self.upstream.requests[0].request_id)
+
+        row = gateway.inspect_request(self.account, self.rid(1))
+        self.assertEqual("settled", row["state"])
+        self.assertEqual(self.PRICE, row["reserved_units"])
+        self.assertEqual(3, row["settled_units"])
+        self.assertEqual(
+            {"held_units": 0, "spent_units": 3, "limit_units": self.LIMIT},
+            gateway.inspect_usage(self.account),
+        )
+
+    def test_credential_and_grant_denials_never_reach_upstream(self) -> None:
+        gateway = self.make_gateway()
+
+        self.assertDenied(
+            gateway.reserve("cred-unknown-0000-0001", self.payload(10)),
+            "invalid_credential",
+        )
+        gateway.register_credential(self.credential, self.account)
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(11)),
+            "no_grant",
+        )
+
+        gateway.grant(
+            self.account,
+            limit_units=self.LIMIT,
+            expires_at=self.clock.now + 100,
+        )
+        gateway.revoke_credential(self.credential)
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(12)),
+            "revoked",
+        )
+
+        expired_credential = "cred-expired-0000-0001"
+        expired_account = "acct-expired-0001"
+        gateway.register_credential(expired_credential, expired_account)
+        gateway.grant(
+            expired_account,
+            limit_units=self.LIMIT,
+            expires_at=self.clock.now,
+        )
+        self.assertDenied(
+            gateway.reserve(expired_credential, self.payload(13)),
+            "grant_expired",
+        )
+
+    def test_pause_denials_never_reach_upstream(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+
+        gateway.set_paused(True)
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(20)),
+            "paused",
+        )
+        gateway.set_paused(False)
+        gateway.set_account_paused(self.account, True)
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(21)),
+            "account_paused",
+        )
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_account_budget_denial_never_reaches_upstream(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway, limit=self.PRICE - 1)
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(22)),
+            "budget_exceeded",
+        )
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(22)))
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_global_budget_denial_never_reaches_upstream(self) -> None:
+        gateway = self.make_gateway(global_limit=self.PRICE - 1)
+        self.seed(gateway)
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(23)),
+            "budget_exceeded",
+        )
+        self.assertEqual(0, gateway.inspect_global_usage()["held_units"])
+
+    def test_unknown_model_price_never_reaches_upstream(self) -> None:
+        gateway = self.make_gateway(prices={})
+        self.seed(gateway)
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(24)),
+            "unknown_price",
+        )
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(24)))
+
+    def test_malformed_payload_is_denied_before_store_and_upstream(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        cases = {
+            "not a mapping": [],
+            "not a uuid": {**self.payload(30), "request_id": "not-a-uuid"},
+            "uppercase uuid": {
+                **self.payload(31),
+                "request_id": self.rid(31).upper(),
+            },
+            "missing model": {
+                "request_id": self.rid(32),
+                "text": "hello synthetic world",
+            },
+            "extra field": {**self.payload(33), "extra": 1},
+            "empty text": {**self.payload(34), "text": ""},
+            "text nul": {**self.payload(35), "text": "a\x00b"},
+            "text control": {**self.payload(36), "text": "a\x01b"},
+            "text too long": {**self.payload(37), "text": "x" * 4097},
+            "text not a string": {**self.payload(38), "text": 5},
+            "model not a string": {**self.payload(39), "model": 5},
+        }
+        for label, payload in cases.items():
+            with self.subTest(label=label):
+                self.assertDenied(
+                    gateway.reserve(self.credential, payload),
+                    "invalid_payload",
+                )
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_equivalent_duplicate_never_increments_or_dispatches(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+
+        first = gateway.reserve(self.credential, self.payload(40))
+        self.assertEqual("reserved", first.outcome)
+        second = gateway.reserve(self.credential, self.payload(40))
+        self.assertEqual("duplicate", second.outcome)
+        self.assertEqual("reserved", second.state)
+        self.assertIsNone(second.reservation)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+        claimed = gateway.claim(self.credential, first.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+        self.assertEqual(1, self.upstream.calls)
+
+        third = gateway.reserve(self.credential, self.payload(40))
+        self.assertEqual("duplicate", third.outcome)
+        self.assertEqual("settled", third.state)
+        self.assertIsNone(third.reservation)
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(3, gateway.inspect_usage(self.account)["spent_units"])
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_changed_payload_for_same_request_id_conflicts(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+
+        first = gateway.reserve(self.credential, self.payload(41, text="first text"))
+        self.assertEqual("reserved", first.outcome)
+        conflict = gateway.reserve(
+            self.credential,
+            self.payload(41, text="changed text"),
+        )
+        self.assertEqual("conflict", conflict.outcome)
+        self.assertEqual("request_id_conflict", conflict.reason)
+        self.assertIsNone(conflict.reservation)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_concurrent_same_key_reserves_once(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        payload = self.payload(42)
+
+        results = self.race(
+            lambda: gateway.reserve(self.credential, payload),
+            lambda: gateway.reserve(self.credential, payload),
+        )
+        self.assertEqual(
+            ["duplicate", "reserved"],
+            sorted(result.outcome for result in results),
+        )
+        reservations = [
+            result.reservation for result in results if result.reservation is not None
+        ]
+        self.assertEqual(1, len(reservations))
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+        claimed = gateway.claim(self.credential, reservations[0])
+        self.assertEqual("dispatched", claimed.outcome)
+        self.assertEqual(1, self.upstream.calls)
+
+    def test_concurrent_claim_dispatches_once(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(43))
+
+        results = self.race(
+            lambda: gateway.claim(self.credential, reserved.reservation),
+            lambda: gateway.claim(self.credential, reserved.reservation),
+        )
+        self.assertEqual(
+            ["already_final", "dispatched"],
+            sorted(result.outcome for result in results),
+        )
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(
+            "settled", gateway.inspect_request(self.account, self.rid(43))["state"]
+        )
+
+    def test_accounts_are_isolated_for_same_request_id(self) -> None:
+        gateway = self.make_gateway()
+        other_credential = "cred-beta-0000-0001"
+        other_account = "acct-beta-0001"
+        self.seed(gateway)
+        self.seed(
+            gateway,
+            credential=other_credential,
+            account=other_account,
+        )
+        payload = self.payload(44)
+
+        left = gateway.reserve(self.credential, payload)
+        right = gateway.reserve(other_credential, payload)
+        self.assertEqual("reserved", left.outcome)
+        self.assertEqual("reserved", right.outcome)
+        self.assertEqual(0, self.upstream.calls)
+
+        first = gateway.claim(self.credential, left.reservation)
+        second = gateway.claim(other_credential, right.reservation)
+        self.assertEqual("dispatched", first.outcome)
+        self.assertEqual("dispatched", second.outcome)
+        self.assertEqual(2, self.upstream.calls)
+        self.assertEqual(3, gateway.inspect_usage(self.account)["spent_units"])
+        self.assertEqual(3, gateway.inspect_usage(other_account)["spent_units"])
+
+    def test_revoking_one_account_does_not_affect_another(self) -> None:
+        gateway = self.make_gateway()
+        other_credential = "cred-beta-0000-0001"
+        other_account = "acct-beta-0001"
+        self.seed(gateway)
+        self.seed(
+            gateway,
+            credential=other_credential,
+            account=other_account,
+        )
+        left = gateway.reserve(self.credential, self.payload(45))
+        right = gateway.reserve(other_credential, self.payload(46))
+
+        gateway.revoke_credential(self.credential)
+        refused = gateway.claim(self.credential, left.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("revoked", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+
+        accepted = gateway.claim(other_credential, right.reservation)
+        self.assertEqual("dispatched", accepted.outcome)
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(3, gateway.inspect_usage(other_account)["spent_units"])
+
+    def test_concurrent_unique_requests_near_account_cap_reserve_exactly_one(
+        self,
+    ) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway, limit=self.PRICE * 2)
+        first = gateway.reserve(self.credential, self.payload(47))
+        self.assertEqual("reserved", first.outcome)
+
+        results = self.race(
+            lambda: gateway.reserve(self.credential, self.payload(48)),
+            lambda: gateway.reserve(self.credential, self.payload(49)),
+        )
+        self.assertEqual(
+            ["denied", "reserved"],
+            sorted(result.outcome for result in results),
+        )
+        denied = next(result for result in results if result.outcome == "denied")
+        self.assertEqual("budget_exceeded", denied.reason)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(
+            self.PRICE * 2,
+            gateway.inspect_usage(self.account)["held_units"],
+        )
+
+    def test_concurrent_accounts_near_global_cap_reserve_exactly_one(self) -> None:
+        gateway = self.make_gateway(global_limit=self.PRICE * 2)
+        other_credential = "cred-beta-0000-0001"
+        other_account = "acct-beta-0001"
+        self.seed(gateway)
+        self.seed(
+            gateway,
+            credential=other_credential,
+            account=other_account,
+        )
+        first = gateway.reserve(self.credential, self.payload(50))
+        self.assertEqual("reserved", first.outcome)
+
+        results = self.race(
+            lambda: gateway.reserve(self.credential, self.payload(51)),
+            lambda: gateway.reserve(other_credential, self.payload(52)),
+        )
+        self.assertEqual(
+            ["denied", "reserved"],
+            sorted(result.outcome for result in results),
+        )
+        denied = next(result for result in results if result.outcome == "denied")
+        self.assertEqual("budget_exceeded", denied.reason)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(
+            self.PRICE * 2,
+            gateway.inspect_global_usage()["held_units"],
+        )
+
+    def test_pause_after_reservation_releases_without_dispatch(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+
+        first = gateway.reserve(self.credential, self.payload(53))
+        gateway.set_paused(True)
+        refused = gateway.claim(self.credential, first.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("paused", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(
+            "released", gateway.inspect_request(self.account, self.rid(53))["state"]
+        )
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+        gateway.set_paused(False)
+        second = gateway.reserve(self.credential, self.payload(54))
+        gateway.set_account_paused(self.account, True)
+        refused = gateway.claim(self.credential, second.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("account_paused", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_global_usage()["held_units"])
+
+    def test_revoke_after_reservation_releases_without_dispatch(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(55))
+
+        gateway.revoke_credential(self.credential)
+        refused = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("revoked", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_grant_expiry_after_reservation_releases_without_dispatch(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway, expires_in=30)
+        reserved = gateway.reserve(self.credential, self.payload(56))
+
+        self.clock.advance(31)
+        refused = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("grant_expired", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_reserved_ttl_releases_only_before_dispatch(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(57))
+
+        self.clock.advance(60)
+        refused = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("expired", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+        replay = gateway.reserve(self.credential, self.payload(57))
+        self.assertEqual("duplicate", replay.outcome)
+        self.assertEqual("released", replay.state)
+        self.assertIsNone(replay.reservation)
+
+    def test_settled_request_is_not_age_released(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(58))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+
+        self.clock.advance(1_000_000)
+        self.assertEqual(
+            "settled", gateway.inspect_request(self.account, self.rid(58))["state"]
+        )
+        self.assertEqual(3, gateway.inspect_usage(self.account)["spent_units"])
+        again = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("already_final", again.outcome)
+        self.assertEqual("settled", again.state)
+        self.assertEqual(1, self.upstream.calls)
+
+    def test_unknown_upstream_usage_is_conservative_and_replays(self) -> None:
+        upstream = CountingUpstream(usage_units=None)
+        gateway = self.make_gateway(upstream=upstream)
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(59))
+
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+        self.assertEqual("uncertain", claimed.state)
+        self.assertEqual(1, upstream.calls)
+        self.assertEqual(
+            {"held_units": 0, "spent_units": self.PRICE, "limit_units": self.LIMIT},
+            gateway.inspect_usage(self.account),
+        )
+
+        self.clock.advance(100)
+        again = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("already_final", again.outcome)
+        self.assertEqual("uncertain", again.state)
+        self.assertEqual(1, upstream.calls)
+
+        reopened = self.make_gateway(upstream=upstream)
+        replay = reopened.reserve(self.credential, self.payload(59))
+        self.assertEqual("duplicate", replay.outcome)
+        self.assertEqual("uncertain", replay.state)
+        self.assertIsNone(replay.reservation)
+        after_reopen = reopened.claim(self.credential, reserved.reservation)
+        self.assertEqual("already_final", after_reopen.outcome)
+        self.assertEqual(1, upstream.calls)
+        self.assertEqual(
+            self.PRICE, reopened.inspect_usage(self.account)["spent_units"]
+        )
+
+    def test_invalid_upstream_usage_and_errors_are_uncertain(self) -> None:
+        upstream = CountingUpstream(usage_units=self.PRICE + 1)
+        gateway = self.make_gateway(upstream=upstream)
+        self.seed(gateway)
+
+        over = gateway.reserve(self.credential, self.payload(60))
+        claimed = gateway.claim(self.credential, over.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+        self.assertEqual("uncertain", claimed.state)
+        self.assertEqual(1, upstream.calls)
+
+        upstream.error = RuntimeError("synthetic upstream failure")
+        failed = gateway.reserve(self.credential, self.payload(61))
+        claimed = gateway.claim(self.credential, failed.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+        self.assertEqual(2, upstream.calls)
+
+        self.assertEqual(
+            {"held_units": 0, "spent_units": self.PRICE * 2, "limit_units": self.LIMIT},
+            gateway.inspect_usage(self.account),
+        )
+
+    def test_store_failure_during_reserve_rolls_back_without_upstream(self) -> None:
+        def fault(stage: str) -> None:
+            if stage == "reserve.after_insert":
+                raise StoreFailure(stage)
+
+        gateway = self.make_gateway(fault_hook=fault)
+        self.seed(gateway)
+        failed = gateway.reserve(self.credential, self.payload(62))
+        self.assertEqual("denied", failed.outcome)
+        self.assertEqual("store_failure", failed.reason)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(62)))
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(0, gateway.inspect_global_usage()["held_units"])
+
+        retried = self.make_gateway()
+        reserved = retried.reserve(self.credential, self.payload(62))
+        self.assertEqual("reserved", reserved.outcome)
+        self.assertEqual(0, self.upstream.calls)
+
+    def test_store_failure_during_claim_never_reaches_upstream(self) -> None:
+        def fault(stage: str) -> None:
+            if stage == "claim.after_dispatch":
+                raise StoreFailure(stage)
+
+        gateway = self.make_gateway(fault_hook=fault)
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(63))
+        failed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("denied", failed.outcome)
+        self.assertEqual("store_failure", failed.reason)
+        self.assertEqual(0, self.upstream.calls)
+        row = gateway.inspect_request(self.account, self.rid(63))
+        self.assertEqual("reserved", row["state"])
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+        retried = self.make_gateway()
+        claimed = retried.claim(self.credential, reserved.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(
+            "settled", retried.inspect_request(self.account, self.rid(63))["state"]
+        )
+
+    def test_reopened_gateway_never_redispatches_a_settled_request(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(69))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+        self.assertEqual(1, self.upstream.calls)
+
+        reopened = self.make_gateway()
+        replay = reopened.reserve(self.credential, self.payload(69))
+        self.assertEqual("duplicate", replay.outcome)
+        self.assertEqual("settled", replay.state)
+        self.assertIsNone(replay.reservation)
+        again = reopened.claim(self.credential, reserved.reservation)
+        self.assertEqual("already_final", again.outcome)
+        self.assertEqual("settled", again.state)
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(
+            "settled",
+            reopened.inspect_request(self.account, self.rid(69))["state"],
+        )
+
+    def test_settlement_failure_leaves_dispatched_and_reopen_never_redispatches(
+        self,
+    ) -> None:
+        def fault(stage: str) -> None:
+            if stage == "settlement.before_commit":
+                raise StoreFailure(stage)
+
+        gateway = self.make_gateway(fault_hook=fault)
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(70))
+        failed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("uncertain", failed.outcome)
+        self.assertEqual("settlement_failed", failed.reason)
+        self.assertEqual("dispatched", failed.state)
+        self.assertEqual(1, self.upstream.calls)
+        row = gateway.inspect_request(self.account, self.rid(70))
+        self.assertEqual("dispatched", row["state"])
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+        self.clock.advance(1_000_000)
+        reopened = self.make_gateway()
+        again = reopened.claim(self.credential, reserved.reservation)
+        self.assertEqual("already_final", again.outcome)
+        self.assertEqual("dispatched", again.state)
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(
+            self.PRICE,
+            reopened.inspect_usage(self.account)["held_units"],
+        )
+        self.assertEqual(0, reopened.inspect_usage(self.account)["spent_units"])
+
+    def test_reserve_samples_clock_after_waiting_for_write_lock(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway, expires_in=10)
+        result = self.run_blocked_on_begin(
+            gateway,
+            lambda: gateway.reserve(self.credential, self.payload(100)),
+            advance=11,
+        )
+        self.assertDenied(result, "grant_expired")
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_claim_samples_clock_after_waiting_for_write_lock(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(101))
+        self.assertEqual("reserved", reserved.outcome)
+        result = self.run_blocked_on_begin(
+            gateway,
+            lambda: gateway.claim(self.credential, reserved.reservation),
+            advance=60,
+        )
+        self.assertEqual("denied", result.outcome)
+        self.assertEqual("expired", result.reason)
+        self.assertEqual("released", result.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_expired_credential_with_valid_grant_denied_before_reserve(self) -> None:
+        gateway = self.make_gateway()
+        gateway.register_credential(
+            self.credential,
+            self.account,
+            expires_at=self.clock.now,
+        )
+        gateway.grant(
+            self.account,
+            limit_units=self.LIMIT,
+            expires_at=self.clock.now + 1000,
+        )
+        self.assertDenied(
+            gateway.reserve(self.credential, self.payload(102)),
+            "credential_expired",
+        )
+
+    def test_expired_credential_after_reservation_releases_without_dispatch(
+        self,
+    ) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway, credential_expires_in=30)
+        reserved = gateway.reserve(self.credential, self.payload(103))
+        self.assertEqual("reserved", reserved.outcome)
+
+        self.clock.advance(31)
+        refused = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("credential_expired", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_claim_rechecks_current_price_and_free_only_policy(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        cases = [
+            (
+                "changed price",
+                self.make_gateway(prices={self.MODEL: self.PRICE + 1}),
+                "price_changed",
+            ),
+            ("unknown price", self.make_gateway(prices={}), "unknown_price"),
+            ("free-only", self.make_gateway(allow_positive=False), "price_not_free"),
+        ]
+        for index, (label, reopened, reason) in enumerate(cases, start=104):
+            with self.subTest(label=label):
+                reserved = gateway.reserve(self.credential, self.payload(index))
+                self.assertEqual("reserved", reserved.outcome)
+                refused = reopened.claim(self.credential, reserved.reservation)
+                self.assertEqual("denied", refused.outcome)
+                self.assertEqual(reason, refused.reason)
+                self.assertEqual("released", refused.state)
+                self.assertEqual(0, self.upstream.calls)
+                self.assertEqual(
+                    0,
+                    gateway.inspect_usage(self.account)["held_units"],
+                )
+
+    def test_claim_rechecks_reduced_account_ceiling_and_releases_only_its_hold(
+        self,
+    ) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway, limit=self.PRICE * 2)
+        first = gateway.reserve(self.credential, self.payload(107))
+        second = gateway.reserve(self.credential, self.payload(108))
+        self.assertEqual("reserved", first.outcome)
+        self.assertEqual("reserved", second.outcome)
+        self.assertEqual(
+            self.PRICE * 2,
+            gateway.inspect_usage(self.account)["held_units"],
+        )
+
+        gateway.grant(
+            self.account,
+            limit_units=self.PRICE,
+            expires_at=self.clock.now + 1000,
+        )
+        refused = gateway.claim(self.credential, first.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("account_limit_exceeded", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(
+            "released",
+            gateway.inspect_request(self.account, self.rid(107))["state"],
+        )
+        self.assertEqual(
+            "reserved",
+            gateway.inspect_request(self.account, self.rid(108))["state"],
+        )
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+        accepted = gateway.claim(self.credential, second.reservation)
+        self.assertEqual("dispatched", accepted.outcome)
+        self.assertEqual(1, self.upstream.calls)
+        self.assertEqual(3, gateway.inspect_usage(self.account)["spent_units"])
+
+    def test_claim_rechecks_reduced_global_ceiling(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(109))
+        self.assertEqual("reserved", reserved.outcome)
+
+        connection = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            connection.execute(
+                "UPDATE global_usage SET limit_units = ? WHERE singleton = 1",
+                (self.PRICE - 1,),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        refused = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("global_limit_exceeded", refused.reason)
+        self.assertEqual("released", refused.state)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_global_usage()["held_units"])
+
+    def test_reserve_connect_failure_is_stable_store_failure(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+
+        def unavailable():
+            raise sqlite3.OperationalError("synthetic store unavailable")
+
+        gateway._connect = unavailable
+        result = gateway.reserve(self.credential, self.payload(110))
+        self.assertEqual("denied", result.outcome)
+        self.assertEqual("store_failure", result.reason)
+        self.assertEqual(0, self.upstream.calls)
+
+    def test_claim_connect_failure_is_stable_store_failure(self) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(111))
+        original = gateway._connect
+
+        def unavailable():
+            raise sqlite3.OperationalError("synthetic store unavailable")
+
+        gateway._connect = unavailable
+        refused = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("denied", refused.outcome)
+        self.assertEqual("store_failure", refused.reason)
+        self.assertEqual(0, self.upstream.calls)
+
+        gateway._connect = original
+        self.assertEqual(
+            "reserved",
+            gateway.inspect_request(self.account, self.rid(111))["state"],
+        )
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_settlement_connect_failure_keeps_charged_hold_and_returns_uncertain(
+        self,
+    ) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(112))
+        original = gateway._connect
+        calls = {"count": 0}
+
+        def flaky():
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise sqlite3.OperationalError("synthetic settlement store unavailable")
+            return original()
+
+        gateway._connect = flaky
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+        self.assertEqual("settlement_failed", claimed.reason)
+        self.assertEqual("dispatched", claimed.state)
+        self.assertEqual(1, self.upstream.calls)
+
+        gateway._connect = original
+        row = gateway.inspect_request(self.account, self.rid(112))
+        self.assertEqual("dispatched", row["state"])
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(0, gateway.inspect_usage(self.account)["spent_units"])
+        again = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("already_final", again.outcome)
+        self.assertEqual("dispatched", again.state)
+        self.assertEqual(1, self.upstream.calls)
+
+    def test_integer_configuration_is_bounded_to_sqlite_range(self) -> None:
+        too_large = 2**63
+        with self.assertRaises(ValueError):
+            self.make_gateway(global_limit=too_large)
+        with self.assertRaises(ValueError):
+            self.make_gateway(prices={self.MODEL: too_large})
+        with self.assertRaises(ValueError):
+            self.make_gateway(reservation_ttl=too_large)
+
+        gateway = self.make_gateway()
+        with self.assertRaises(ValueError):
+            gateway.register_credential(
+                "cred-range-0000-0001",
+                "acct-range-0001",
+                expires_at=too_large,
+            )
+        gateway.register_credential("cred-range-0000-0002", "acct-range-0002")
+        with self.assertRaises(ValueError):
+            gateway.grant(
+                "acct-range-0002",
+                limit_units=too_large,
+                expires_at=self.clock.now + 1,
+            )
+        with self.assertRaises(ValueError):
+            gateway.grant(
+                "acct-range-0002",
+                limit_units=1,
+                expires_at=too_large,
+            )
+
+    def test_global_limit_conflict_on_reopen_is_rejected(self) -> None:
+        self.make_gateway(global_limit=1000)
+        self.make_gateway(global_limit=1000)
+        with self.assertRaises(ValueError):
+            self.make_gateway(global_limit=999)
+
+    def test_opportunistic_sweep_releases_abandoned_hold_before_new_request(
+        self,
+    ) -> None:
+        gateway = self.make_gateway(global_limit=self.PRICE)
+        self.seed(gateway, limit=self.PRICE)
+        abandoned = gateway.reserve(self.credential, self.payload(113))
+        self.assertEqual("reserved", abandoned.outcome)
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+
+        self.clock.advance(61)
+        fresh = gateway.reserve(self.credential, self.payload(114))
+        self.assertEqual("reserved", fresh.outcome)
+        self.assertEqual(
+            "released",
+            gateway.inspect_request(self.account, self.rid(113))["state"],
+        )
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(0, self.upstream.calls)
+
+    def test_explicit_sweep_releases_abandoned_hold_and_retains_tombstone(
+        self,
+    ) -> None:
+        gateway = self.make_gateway(global_limit=self.PRICE)
+        self.seed(gateway, limit=self.PRICE)
+        reserved = gateway.reserve(self.credential, self.payload(115))
+        self.assertEqual("reserved", reserved.outcome)
+
+        self.clock.advance(61)
+        self.assertEqual(1, gateway.sweep_expired())
+        self.assertEqual(
+            "released",
+            gateway.inspect_request(self.account, self.rid(115))["state"],
+        )
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+        replay = gateway.reserve(self.credential, self.payload(115))
+        self.assertEqual("duplicate", replay.outcome)
+        self.assertEqual("released", replay.state)
+        self.assertIsNone(replay.reservation)
+        fresh = gateway.reserve(self.credential, self.payload(116))
+        self.assertEqual("reserved", fresh.outcome)
+
+    def test_sweep_does_not_release_dispatched_or_uncertain_hold(self) -> None:
+        def fault(stage: str) -> None:
+            if stage == "settlement.before_commit":
+                raise StoreFailure(stage)
+
+        upstream = CountingUpstream()
+        gateway = self.make_gateway(fault_hook=fault, upstream=upstream)
+        self.seed(gateway)
+        dispatched = gateway.reserve(self.credential, self.payload(117))
+        failed = gateway.claim(self.credential, dispatched.reservation)
+        self.assertEqual("uncertain", failed.outcome)
+        self.assertEqual("dispatched", failed.state)
+
+        upstream.usage_units = None
+        uncertain = gateway.reserve(self.credential, self.payload(118))
+        claimed = gateway.claim(self.credential, uncertain.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+        self.assertEqual("uncertain", claimed.state)
+
+        self.clock.advance(61)
+        self.assertEqual(0, gateway.sweep_expired())
+        self.assertEqual(
+            "dispatched",
+            gateway.inspect_request(self.account, self.rid(117))["state"],
+        )
+        self.assertEqual(
+            "uncertain",
+            gateway.inspect_request(self.account, self.rid(118))["state"],
+        )
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["spent_units"])
+        self.assertEqual(2, upstream.calls)
+
+    def test_claim_rejects_wrong_account_tampered_reservation_and_missing_row(
+        self,
+    ) -> None:
+        gateway = self.make_gateway()
+        other_credential = "cred-beta-0000-0001"
+        other_account = "acct-beta-0001"
+        self.seed(gateway)
+        self.seed(gateway, credential=other_credential, account=other_account)
+        reserved = gateway.reserve(self.credential, self.payload(119))
+        self.assertEqual("reserved", reserved.outcome)
+        self.assertIsNotNone(reserved.reservation)
+        original = reserved.reservation
+        before = gateway.inspect_usage(self.account)
+        cases = [
+            ("wrong account", other_credential, original, "not_owner"),
+            (
+                "tampered text",
+                self.credential,
+                replace(original, text="changed"),
+                "not_owner",
+            ),
+            (
+                "tampered model",
+                self.credential,
+                replace(original, model="synthetic-other"),
+                "not_owner",
+            ),
+            (
+                "tampered units",
+                self.credential,
+                replace(original, units=self.PRICE - 1),
+                "not_owner",
+            ),
+            (
+                "tampered token",
+                self.credential,
+                replace(original, token="0" * 64),
+                "not_owner",
+            ),
+            (
+                "missing row",
+                self.credential,
+                replace(original, request_id=self.rid(999)),
+                "no_reservation",
+            ),
+            ("malformed none", self.credential, None, "invalid_reservation"),
+            (
+                "malformed object",
+                self.credential,
+                object(),
+                "invalid_reservation",
+            ),
+        ]
+        for label, credential, reservation, reason in cases:
+            with self.subTest(label=label):
+                refused = gateway.claim(credential, reservation)
+                self.assertEqual("denied", refused.outcome)
+                self.assertEqual(reason, refused.reason)
+                self.assertEqual(0, self.upstream.calls)
+                self.assertEqual(before, gateway.inspect_usage(self.account))
+                self.assertEqual(
+                    "reserved",
+                    gateway.inspect_request(self.account, self.rid(119))["state"],
+                )
+
+    def test_reconcile_uncertain_settles_once_and_rejects_invalid_or_duplicate(
+        self,
+    ) -> None:
+        upstream = CountingUpstream(usage_units=None)
+        gateway = self.make_gateway(upstream=upstream)
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(120))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["spent_units"])
+
+        too_large = gateway.reconcile_uncertain(
+            self.account,
+            self.rid(120),
+            self.PRICE + 1,
+        )
+        self.assertEqual("rejected", too_large.outcome)
+        self.assertEqual("invalid_amount", too_large.reason)
+        negative = gateway.reconcile_uncertain(self.account, self.rid(120), -1)
+        self.assertEqual("rejected", negative.outcome)
+        self.assertEqual("invalid_amount", negative.reason)
+        wrong_account = gateway.reconcile_uncertain("acct-other-0001", self.rid(120), 1)
+        self.assertEqual("rejected", wrong_account.outcome)
+        self.assertEqual("not_found", wrong_account.reason)
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["spent_units"])
+
+        reconciled = gateway.reconcile_uncertain(self.account, self.rid(120), 2)
+        self.assertEqual("reconciled", reconciled.outcome)
+        self.assertEqual("settled", reconciled.state)
+        self.assertEqual(2, reconciled.settled_units)
+        self.assertEqual(2, gateway.inspect_usage(self.account)["spent_units"])
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+        duplicate = gateway.reconcile_uncertain(self.account, self.rid(120), 0)
+        self.assertEqual("rejected", duplicate.outcome)
+        self.assertEqual("not_uncertain", duplicate.reason)
+        self.assertEqual(2, gateway.inspect_usage(self.account)["spent_units"])
+        self.assertEqual(1, upstream.calls)
+
+    def test_reconcile_uncertain_rejects_wrong_state_and_missing_row_without_refund(
+        self,
+    ) -> None:
+        gateway = self.make_gateway()
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(121))
+        pending = gateway.reconcile_uncertain(self.account, self.rid(121), 0)
+        self.assertEqual("rejected", pending.outcome)
+        self.assertEqual("not_uncertain", pending.reason)
+        self.assertEqual(
+            "reserved",
+            gateway.inspect_request(self.account, self.rid(121))["state"],
+        )
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(0, gateway.inspect_usage(self.account)["spent_units"])
+
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+        settled = gateway.reconcile_uncertain(self.account, self.rid(121), 0)
+        self.assertEqual("rejected", settled.outcome)
+        self.assertEqual("not_uncertain", settled.reason)
+        self.assertEqual(3, gateway.inspect_usage(self.account)["spent_units"])
+
+        missing = gateway.reconcile_uncertain(self.account, self.rid(999), 0)
+        self.assertEqual("rejected", missing.outcome)
+        self.assertEqual("not_found", missing.reason)
+        invalid_account = gateway.reconcile_uncertain("bad account", self.rid(121), 0)
+        self.assertEqual("rejected", invalid_account.outcome)
+        self.assertEqual("invalid_request", invalid_account.reason)
+        invalid_request = gateway.reconcile_uncertain(
+            self.account,
+            "not-a-uuid",
+            0,
+        )
+        self.assertEqual("rejected", invalid_request.outcome)
+        self.assertEqual("invalid_request", invalid_request.reason)
+
+    def test_reconcile_uncertain_store_failure_keeps_conservative_count(self) -> None:
+        upstream = CountingUpstream(usage_units=None)
+
+        def fault(stage: str) -> None:
+            if stage == "reconciliation.before_commit":
+                raise StoreFailure(stage)
+
+        gateway = self.make_gateway(upstream=upstream, fault_hook=fault)
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(122))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+
+        failed = gateway.reconcile_uncertain(self.account, self.rid(122), 2)
+        self.assertEqual("rejected", failed.outcome)
+        self.assertEqual("store_failure", failed.reason)
+        self.assertEqual(
+            "uncertain",
+            gateway.inspect_request(self.account, self.rid(122))["state"],
+        )
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["spent_units"])
+
+        recovered = self.make_gateway(upstream=upstream)
+        reconciled = recovered.reconcile_uncertain(self.account, self.rid(122), 2)
+        self.assertEqual("reconciled", reconciled.outcome)
+        self.assertEqual(2, recovered.inspect_usage(self.account)["spent_units"])
+        self.assertEqual(1, upstream.calls)
+
+    def test_uncertainty_store_failure_keeps_dispatched_hold_and_returns_uncertain(
+        self,
+    ) -> None:
+        upstream = CountingUpstream()
+        upstream.error = RuntimeError("synthetic upstream failure")
+
+        def fault(stage: str) -> None:
+            if stage == "uncertainty.before_commit":
+                raise StoreFailure(stage)
+
+        gateway = self.make_gateway(upstream=upstream, fault_hook=fault)
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(123))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("uncertain", claimed.outcome)
+        self.assertEqual("upstream_error", claimed.reason)
+        self.assertEqual("dispatched", claimed.state)
+        self.assertEqual(1, upstream.calls)
+
+        row = gateway.inspect_request(self.account, self.rid(123))
+        self.assertEqual("dispatched", row["state"])
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(0, gateway.inspect_usage(self.account)["spent_units"])
+        again = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("already_final", again.outcome)
+        self.assertEqual("dispatched", again.state)
+        self.assertEqual(1, upstream.calls)
+
+    def test_settlement_timestamp_is_sampled_under_settlement_lock(self) -> None:
+        start = self.clock.now
+        upstream = CountingUpstream()
+        upstream.on_call = lambda: self.clock.advance(50)
+        gateway = self.make_gateway(upstream=upstream)
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(124))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+
+        row = gateway.inspect_request(self.account, self.rid(124))
+        self.assertEqual(start, row["created_at"])
+        self.assertEqual(start, row["dispatched_at"])
+        self.assertEqual(start + 50, row["updated_at"])
+
+    def test_prompt_credential_and_dispatch_token_are_absent_from_store_and_logs(
+        self,
+    ) -> None:
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        root = logging.getLogger()
+        previous_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        prompt_canary = "SYNTHETIC-PROMPT-a9f3"
+        try:
+            gateway = self.make_gateway()
+            self.seed(gateway)
+            reserved = gateway.reserve(
+                self.credential,
+                self.payload(64, text=prompt_canary),
+            )
+            self.assertEqual("reserved", reserved.outcome)
+            claimed = gateway.claim(self.credential, reserved.reservation)
+            self.assertEqual("dispatched", claimed.outcome)
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(previous_level)
+
+        token = reserved.reservation.token
+        self.assertNotIn(prompt_canary, repr(reserved))
+        self.assertNotIn(self.credential, repr(reserved))
+        self.assertNotIn(token, repr(reserved))
+
+        blobs = b"\0".join(
+            path.read_bytes() for path in self.root.glob("gateway.sqlite3*")
+        )
+        self.assertNotIn(prompt_canary.encode(), blobs)
+        self.assertNotIn(self.credential.encode(), blobs)
+        self.assertNotIn(token.encode(), blobs)
+
+        logs = stream.getvalue()
+        self.assertNotIn(prompt_canary, logs)
+        self.assertNotIn(self.credential, logs)
+        self.assertNotIn(token, logs)
+
+    def test_free_only_policy_allows_zero_and_denies_positive_or_unknown(self) -> None:
+        upstream = CountingUpstream(usage_units=0)
+        gateway = self.make_gateway(
+            prices={"synthetic-free-1": 0, "synthetic-paid-1": 3},
+            allow_positive=False,
+            upstream=upstream,
+        )
+        self.seed(gateway)
+
+        free = gateway.reserve(
+            self.credential,
+            self.payload(65, model="synthetic-free-1"),
+        )
+        self.assertEqual("reserved", free.outcome)
+        paid = gateway.reserve(
+            self.credential,
+            self.payload(66, model="synthetic-paid-1"),
+        )
+        self.assertDenied(paid, "price_not_free", upstream=upstream)
+        unknown = gateway.reserve(
+            self.credential,
+            self.payload(67, model="synthetic-unknown-1"),
+        )
+        self.assertDenied(unknown, "unknown_price", upstream=upstream)
+
+        claimed = gateway.claim(self.credential, free.reservation)
+        self.assertEqual("dispatched", claimed.outcome)
+        self.assertEqual("settled", claimed.state)
+        self.assertEqual(0, claimed.usage_units)
+        self.assertEqual(1, upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["spent_units"])
+
+    def test_reservation_repr_does_not_echo_prompt_or_token(self) -> None:
+        reservation = Reservation(
+            account_id=self.account,
+            request_id=self.rid(68),
+            model=self.MODEL,
+            text="hidden prompt",
+            units=self.PRICE,
+            token="hidden-token",
+            expires_at=self.clock.now + 60,
+        )
+        rendered = repr(reservation)
+        self.assertNotIn("hidden prompt", rendered)
+        self.assertNotIn("hidden-token", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()
