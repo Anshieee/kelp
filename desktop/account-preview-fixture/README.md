@@ -28,6 +28,26 @@ The private Linux preview remains no-key for testers, with temporary
 Kelp-managed model access. Paying users will bring their own provider key.
 Neither key input nor the model gateway is in this crate.
 
+## Inference credential boundary
+
+`src/inference_boundary.rs` is compiled only for tests. It models separate
+preview and BYOK authority with invented credentials, an in-memory vault,
+and a fake sender. A denied scope or stale session must stop the request
+before any vault read or send. Preview authority cannot open the BYOK
+vault. For BYOK, only the fake sender's authentication-header parameter
+can receive the credential; it is not part of the model request body or
+the returned error. The fixture denies a BYOK prompt containing the exact
+known canary before either reading the vault or sending the prompt.
+If that canary appears in a complete fake reply, the fixture rejects the
+output and records that the send already happened. The fake sender records
+the authorized operation, model and destination separately from the body
+and header.
+
+This is not a live provider client, a stream filter, a product credential
+manager, or an integration between sign-in and the preview gateway.
+It does not detect arbitrary secrets pasted into chat or prove that the
+existing Hosted or Local paths enforce these rules.
+
 ## Running the checks
 
 On Linux with cached Cargo dependencies and the libsecret/GLib development

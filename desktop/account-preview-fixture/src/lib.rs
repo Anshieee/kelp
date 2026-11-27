@@ -8,3 +8,6 @@
 
 pub mod auth;
 pub mod session;
+
+#[cfg(test)]
+mod inference_boundary;
