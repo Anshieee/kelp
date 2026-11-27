@@ -48,6 +48,20 @@ manager, or an integration between sign-in and the preview gateway.
 It does not detect arbitrary secrets pasted into chat or prove that the
 existing Hosted or Local paths enforce these rules.
 
+## Streamed output boundary
+
+`src/stream_boundary.rs` is also compiled only for tests. It withholds
+possible prefixes of one fixed fictional ASCII marker across UTF-8 text
+deltas and replaces a complete match with `[filtered]` before emitting
+anything to the fake UI, assistant message, or replay log. Ordinary text
+streams as soon as it can be classified. Success, cancel, and failure
+drop a still-ambiguous trailing prefix and close the stream; a duplicate
+terminal event or a late delta has no effect.
+
+This verifies in-memory event delivery for one exact marker. The fixture
+does not discover unknown secrets, scan earlier records, or test production
+streaming, persistence, or network behavior.
+
 ## Running the checks
 
 On Linux with cached Cargo dependencies and the libsecret/GLib development
