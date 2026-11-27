@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kelp Setup</title>
+    <link rel="stylesheet" href="./setup.css" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- The setup window is its own entry: it mounts only Setup.tsx and never
+         loads the chat app, the desk pet, the viewer, or the hosted API. -->
+    <script type="module">
+      import { StrictMode, createElement } from "react";
+      import { createRoot } from "react-dom/client";
+      import Setup from "./Setup.tsx";
+
+      const host = document.getElementById("root");
+      if (!host) throw new Error("missing #root");
+
+      createRoot(host).render(
+        createElement(StrictMode, null, createElement(Setup)),
+      );
+    </script>
+  </body>
+</html>

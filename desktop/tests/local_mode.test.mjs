@@ -574,13 +574,40 @@ describe("main window close semantics", () => {
 
   it("each backend installs its own main-close policy through the shared effects", () => {
     const main = read("src-tauri/src/main.rs");
+    const setup = read("src-tauri/src/setup_desktop.rs");
     const effects = fnBody(main, "install_window_effects");
     assert.match(effects, /DesktopBackend::Hosted\s*=>\s*keep_main_alive\(app\)/);
     assert.match(effects, /DesktopBackend::Local\s*=>\s*close_local_on_main_exit\(app\)/);
     assert.match(main, /install_window_effects\(app\.handle\(\), DesktopBackend::Hosted\)/);
     assert.match(main, /install_window_effects\(app\.handle\(\), DesktopBackend::Local\)/);
+
+    // Teardown was extracted into one helper, but both RunEvent::Exit handlers
+    // must still reach it: the legacy Local path and the bundled setup shell.
     const local = fnBody(main, "run_local");
-    assert.match(local, /RunEvent::Exit/);
-    assert.match(local, /runtime\.shutdown\(\)/);
+    assert.match(local, /RunEvent::Exit/, "legacy Local must handle RunEvent::Exit");
+    assert.match(local, /drain_local\(handle\)/, "legacy Local must call drain_local");
+    assert.doesNotMatch(
+      local,
+      /runtime\.shutdown\(\)/,
+      "Local teardown must stay centralized in drain_local",
+    );
+
+    assert.match(setup, /RunEvent::Exit/, "bundled shell must handle RunEvent::Exit");
+    assert.match(setup, /drain_local\(handle\)/, "bundled shell must call drain_local");
+
+    // The shared helper preserves the original order: set the closed flag,
+    // cancel/drain stream registrations, then close and reap the owned child.
+    const drain = fnBody(main, "drain_local");
+    const markClosed = drain.indexOf("mark_closed()");
+    const cancelAll = drain.indexOf("cancel_all_streams()");
+    const shutdown = drain.indexOf("shutdown()");
+    assert.notEqual(markClosed, -1, "drain_local must mark the child closed");
+    assert.notEqual(cancelAll, -1, "drain_local must cancel stream registrations");
+    assert.notEqual(shutdown, -1, "drain_local must close and reap the child");
+    assert.ok(
+      markClosed < cancelAll && cancelAll < shutdown,
+      "drain_local order must be mark_closed -> cancel_all_streams -> shutdown",
+    );
+    assert.doesNotMatch(drain, /\.exit\(/, "exit stays with the event handlers");
   });
 });

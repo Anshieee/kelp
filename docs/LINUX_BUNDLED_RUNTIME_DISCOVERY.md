@@ -1,11 +1,10 @@
 # Linux bundled runtime discovery — developer verification
 
-This is an opt-in packaging and verification slice, not the Linux preview.
-It adds no runtime Python launch, remembered setup, account sign-in, model
-access, signed installer, or public release. The default Hosted build and
-the synthetic `local-dev` build keep their existing behavior. An x86-64
-Linux build with `bundled-runtime` verifies its bundled files automatically,
-before Tauri creates a window. It does not select Local.
+This describes opt-in packaging and verification, not the Linux preview.
+The default Hosted build and synthetic `local-dev` build keep their existing
+behavior. A Linux x86-64 build with `bundled-runtime` verifies its bundled
+files automatically. See [remembered Local setup](./LINUX_REMEMBERED_LOCAL_SETUP.md)
+for ordinary startup and what verification does not authorize.
 
 ## Release input versus the embedded pin
 
@@ -31,8 +30,8 @@ special files in the runtime tree.
 
 The package must still protect the verified tree against later writes.
 Verification is not OS confinement or protection against a concurrent
-writer changing a file after verification. Once actual Local launch is added,
-it must keep the verified path private to Rust and account for that boundary.
+writer changing a file after verification. The verified path remains
+private to Rust.
 
 ## Reproduce the internal build
 
@@ -79,15 +78,13 @@ to select an alternative tree; AppImage is a separate verification gate.
 Within a displayless, loopback-only disposable namespace, launch the
 extracted executable with `--check-bundled-runtime` as its only argument.
 If combined with another argument, it exits `2` without starting the app.
-This diagnostic exits
-after the same verification ordinary startup runs, without creating windows,
-starting Python, or selecting a backend. It prints
-`kelp desktop: bundled runtime verified` on success. If the bundle cannot be
-verified, both the diagnostic and ordinary startup exit `2` before any
-window or Hosted fallback. A successfully verified ordinary startup then
-follows the existing backend selection (Hosted by default in this slice).
+The diagnostic runs the same integrity checks as ordinary startup, without
+creating windows, starting Python, or selecting a backend. It prints
+`kelp desktop: bundled runtime verified` on success; a failed verification
+prints `kelp desktop: bundled runtime verification failed` and exits `2`.
+Ordinary startup shows a recovery window when verification fails. Neither
+path falls back to Hosted.
 
 Release still needs trusted reproducible inputs, a supported distro baseline,
 AppImage and installed `.deb` coverage, signed distribution/update, and
-real model access for invited testers. Remember the Local choice only after
-a later setup flow completes a genuine guarded Local start.
+real model access for invited testers.

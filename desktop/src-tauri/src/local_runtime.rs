@@ -37,36 +37,56 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(test, feature = "local-dev", feature = "bundled-runtime"))]
+use std::path::PathBuf;
+use std::path::{Component, Path};
+#[cfg(any(test, feature = "local-dev", feature = "bundled-runtime"))]
 use std::time::Duration;
 
 use reqwest::Url;
 
 #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
 use std::num::NonZeroU16;
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use std::sync::{Arc, Mutex};
 
 #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
-use crate::local_supervisor::{ShutdownOutcome, Supervisor, SupervisorSettings};
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+use crate::local_supervisor::SupervisorSettings;
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
+use crate::local_supervisor::{ShutdownOutcome, Supervisor};
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use crate::local_transport::LocalTransport;
 
-/// The only environment selector for the desktop backend.
+/// The only environment selector for the desktop backend. Compiled for the
+/// default and explicit `local-dev` builds, and for tests, but never for the
+/// bundled binary.
+#[cfg(any(test, not(feature = "bundled-runtime")))]
 pub(crate) const BACKEND_ENV: &str = "KELP_DESKTOP_BACKEND";
 /// Trusted absolute interpreter path.
-#[cfg_attr(not(feature = "local-dev"), allow(dead_code))]
+#[cfg(any(test, feature = "local-dev"))]
 pub(crate) const PYTHON_ENV: &str = "KELP_LOCAL_PYTHON";
 /// Disposable absolute state root.
-#[cfg_attr(not(feature = "local-dev"), allow(dead_code))]
+#[cfg(any(test, feature = "local-dev"))]
 pub(crate) const STATE_DIR_ENV: &str = "KELP_LOCAL_STATE_DIR";
 /// Required loopback v1 provider endpoint.
-#[cfg_attr(not(feature = "local-dev"), allow(dead_code))]
+#[cfg(any(test, feature = "local-dev"))]
 pub(crate) const PROVIDER_BASE_URL_ENV: &str = "KELP_LOCAL_PROVIDER_BASE_URL";
 /// Optional nonsecret model label.
-#[cfg_attr(not(feature = "local-dev"), allow(dead_code))]
+#[cfg(any(test, feature = "local-dev"))]
 pub(crate) const PRIMARY_MODEL_ENV: &str = "KELP_LOCAL_PRIMARY_MODEL";
 
 /// Fixed synthetic provider key for the Local development fixture.
@@ -74,6 +94,7 @@ pub(crate) const PRIMARY_MODEL_ENV: &str = "KELP_LOCAL_PRIMARY_MODEL";
 /// This module never reads `KELP_PROVIDER_API_KEY` or any other provider
 /// credential. Local development points the sidecar at a fake provider; a real
 /// provider credential has no path into this build.
+#[cfg(any(test, feature = "local-dev"))]
 pub(crate) const LOCAL_FIXTURE_PROVIDER_KEY: &str = "kelp-local-provider-fixture-key";
 
 /// How the desktop binary was asked to run.
@@ -110,6 +131,8 @@ pub(crate) enum RuntimeError {
     SidecarStart,
     Transport,
     GuardProbe,
+    #[cfg(any(test, feature = "bundled-runtime"))]
+    ModelAccessUnavailable,
 }
 
 impl fmt::Display for RuntimeError {
@@ -133,6 +156,8 @@ impl fmt::Display for RuntimeError {
             Self::SidecarStart => "local sidecar could not be started",
             Self::Transport => "local transport could not be built",
             Self::GuardProbe => "local sidecar did not pass guard verification",
+            #[cfg(any(test, feature = "bundled-runtime"))]
+            Self::ModelAccessUnavailable => "local model access is unavailable in this build",
         })
     }
 }
@@ -140,6 +165,7 @@ impl fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {}
 
 /// The unvalidated backend request.
+#[cfg(any(test, not(feature = "bundled-runtime")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
     Hosted,
@@ -150,6 +176,7 @@ enum BackendKind {
 ///
 /// An absent variable is the hosted default. Only the exact lowercase words
 /// are accepted; empty, padded, non-UTF-8, or unknown values are errors.
+#[cfg(any(test, not(feature = "bundled-runtime")))]
 fn parse_backend(value: Option<&OsStr>) -> Result<BackendKind, RuntimeError> {
     let Some(value) = value else {
         return Ok(BackendKind::Hosted);
@@ -163,6 +190,7 @@ fn parse_backend(value: Option<&OsStr>) -> Result<BackendKind, RuntimeError> {
 
 /// Resolve a parsed request against whether this binary actually compiled the
 /// Local path. Split from environment access so tests need no env mutation.
+#[cfg(any(test, not(feature = "bundled-runtime")))]
 fn resolve_backend(
     kind: BackendKind,
     local_compiled: bool,
@@ -175,13 +203,20 @@ fn resolve_backend(
 }
 
 /// Read `KELP_DESKTOP_BACKEND` once with `var_os`.
+#[cfg(any(test, not(feature = "bundled-runtime")))]
 pub(crate) fn select_backend() -> Result<DesktopBackend, RuntimeError> {
     let value = std::env::var_os(BACKEND_ENV);
     let kind = parse_backend(value.as_deref())?;
     resolve_backend(kind, cfg!(all(feature = "local-dev", target_os = "linux")))
 }
 
-/// Validated Local launch configuration. Holds no credential.
+/// Validated Local launch configuration for the explicit `local-dev` path.
+/// Holds no credential.
+///
+/// This environment-selected configuration is compiled only for Linux tests
+/// and the non-default `local-dev` feature. The bundled binary never contains
+/// `from_env`, a provider URL variable, or the synthetic fixture key path.
+#[cfg(any(test, feature = "local-dev"))]
 #[derive(Debug)]
 pub(crate) struct LocalConfig {
     pub(crate) python: PathBuf,
@@ -192,6 +227,7 @@ pub(crate) struct LocalConfig {
     pub(crate) shutdown_timeout: Duration,
 }
 
+#[cfg(any(test, feature = "local-dev"))]
 impl LocalConfig {
     /// Read the four explicit Local variables with `var_os`.
     #[cfg_attr(not(feature = "local-dev"), allow(dead_code))]
@@ -290,6 +326,7 @@ fn validate_state_dir(path: &Path) -> Result<(), RuntimeError> {
 /// The raw string must equal the re-serialized canonical form, so alternate
 /// IPv4 spellings, uppercase hosts, default ports, duplicate slashes, and
 /// encoded forms are refused even when the URL parser would normalize them.
+#[cfg(any(test, not(feature = "bundled-runtime")))]
 pub(crate) fn validate_provider_base_url(value: &str) -> Result<(), RuntimeError> {
     let url = Url::parse(value).map_err(|_| RuntimeError::InvalidProviderBaseUrl)?;
     if url.scheme() != "http"
@@ -315,6 +352,7 @@ pub(crate) fn validate_provider_base_url(value: &str) -> Result<(), RuntimeError
 
 /// Optional model label: blank is absent; otherwise a bounded printable ASCII
 /// string with no surrounding whitespace or control bytes.
+#[cfg(any(test, feature = "local-dev"))]
 fn validate_primary_model(value: &str) -> Result<Option<String>, RuntimeError> {
     if value.trim().is_empty() {
         return Ok(None);
@@ -329,13 +367,19 @@ fn validate_primary_model(value: &str) -> Result<Option<String>, RuntimeError> {
 }
 
 /// The owned sidecar child. `shutdown` is idempotent and `Drop` repeats it.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 pub(crate) struct LocalRuntime {
     child: Mutex<Option<Supervisor>>,
     closed: Arc<AtomicBool>,
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 impl LocalRuntime {
     /// Best-effort liveness flag shared with the bridge. It is set on explicit
     /// shutdown only; a spontaneous child death is discovered by the failed
@@ -364,7 +408,10 @@ impl LocalRuntime {
     }
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 impl Drop for LocalRuntime {
     fn drop(&mut self) {
         let _ = self.shutdown();
@@ -372,21 +419,148 @@ impl Drop for LocalRuntime {
 }
 
 /// A ready Local sidecar: owned child plus its loopback transport.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 pub(crate) struct LocalSession {
     pub(crate) runtime: LocalRuntime,
     pub(crate) transport: LocalTransport,
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+/// Provider access for a bundled Local launch.
+///
+/// The packaged build has no provider credential, endpoint, key, or
+/// environment fallback. `Unavailable` is the only production construction,
+/// and it fails closed before the supervisor can spawn a child. A synthetic
+/// access exists only in the test binary so the exact supervisor, guard, and
+/// setup flow can be exercised against a verified package.
+#[cfg(any(test, feature = "bundled-runtime"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalProviderAccess<'a> {
+    /// Production bundled builds: model access is explicitly unavailable.
+    /// The marker keeps the lifetime used in non-test builds, where the
+    /// synthetic variant below does not exist.
+    Unavailable(std::marker::PhantomData<&'a ()>),
+    /// Test-only synthetic provider. Never compiled into a non-test binary.
+    #[cfg(test)]
+    Synthetic {
+        provider_key: &'a str,
+        provider_base_url: &'a str,
+    },
+}
+
+#[cfg(any(test, feature = "bundled-runtime"))]
+impl<'a> LocalProviderAccess<'a> {
+    /// The production bundled access value. No environment is consulted.
+    pub(crate) fn unavailable() -> Self {
+        Self::Unavailable(std::marker::PhantomData)
+    }
+
+    /// Test-only constructor for the guarded bundled fixture.
+    #[cfg(test)]
+    pub(crate) fn synthetic(provider_key: &'a str, provider_base_url: &'a str) -> Self {
+        Self::Synthetic {
+            provider_key,
+            provider_base_url,
+        }
+    }
+}
+
+/// Validated bundled Local launch inputs: a freshly verified interpreter and a
+/// private data directory derived from Tauri application data. No provider
+/// URL, model label, or credential comes from the environment.
+#[cfg(all(any(test, feature = "bundled-runtime"), target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BundledLocalConfig {
+    python: PathBuf,
+    state_dir: PathBuf,
+    handshake_timeout: Duration,
+    shutdown_timeout: Duration,
+}
+
+#[cfg(all(any(test, feature = "bundled-runtime"), target_os = "linux"))]
+impl BundledLocalConfig {
+    /// Accept only an absolute interpreter and a private absolute state root.
+    /// The caller supplies the freshly verified interpreter; this constructor
+    /// does not consult the environment and does not spawn anything.
+    pub(crate) fn new(python: PathBuf, state_dir: PathBuf) -> Result<Self, RuntimeError> {
+        if python.as_os_str().is_empty() {
+            return Err(RuntimeError::MissingPython);
+        }
+        if !python.is_absolute() {
+            return Err(RuntimeError::InvalidPython);
+        }
+        validate_state_dir(&state_dir)?;
+        Ok(Self {
+            python,
+            state_dir,
+            handshake_timeout: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(2),
+        })
+    }
+}
+
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 impl LocalSession {
+    /// Explicit `local-dev` entrypoint. The environment-selected configuration
+    /// and its fixed synthetic fixture are compiled only for tests and that
+    /// non-default feature.
+    #[cfg(any(test, feature = "local-dev"))]
+    pub(crate) fn start(config: &LocalConfig) -> Result<Self, RuntimeError> {
+        Self::start_with_settings(&config.settings())
+    }
+
+    /// Bundled entrypoint. Provider access is a typed input, not an
+    /// environment read: production passes [`LocalProviderAccess::Unavailable`]
+    /// and fails before spawning, while the test-only synthetic value runs the
+    /// exact same supervisor and guard path against a verified interpreter.
+    #[cfg(all(not(test), feature = "bundled-runtime"))]
+    pub(crate) fn start_bundled(
+        config: &BundledLocalConfig,
+        access: LocalProviderAccess<'_>,
+    ) -> Result<Self, RuntimeError> {
+        // The production bundled binary has no provider contract. This branch
+        // is the only non-test construction, so it fails before touching the
+        // supervisor or any process environment.
+        let _ = (config, access);
+        Err(RuntimeError::ModelAccessUnavailable)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_bundled(
+        config: &BundledLocalConfig,
+        access: LocalProviderAccess<'_>,
+    ) -> Result<Self, RuntimeError> {
+        let settings = match access {
+            LocalProviderAccess::Unavailable(_) => {
+                return Err(RuntimeError::ModelAccessUnavailable);
+            }
+            LocalProviderAccess::Synthetic {
+                provider_key,
+                provider_base_url,
+            } => {
+                validate_provider_base_url(provider_base_url)?;
+                let mut settings =
+                    SupervisorSettings::new(&config.python, &config.state_dir, provider_key);
+                settings.provider_base_url = Some(provider_base_url);
+                settings.handshake_timeout = config.handshake_timeout;
+                settings.shutdown_timeout = config.shutdown_timeout;
+                settings
+            }
+        };
+        Self::start_with_settings(&settings)
+    }
+
     /// Spawn the sidecar, bind the transport to its reported port, and require
     /// the bounded guard probe to pass. Every failure path drops the owned
     /// child, which closes the channel and reaps it.
-    pub(crate) fn start(config: &LocalConfig) -> Result<Self, RuntimeError> {
-        let settings = config.settings();
-        let mut supervisor =
-            Supervisor::spawn(&settings).map_err(|_| RuntimeError::SidecarStart)?;
+    #[cfg(any(test, feature = "local-dev"))]
+    fn start_with_settings(settings: &SupervisorSettings<'_>) -> Result<Self, RuntimeError> {
+        let mut supervisor = Supervisor::spawn(settings).map_err(|_| RuntimeError::SidecarStart)?;
 
         let port = match NonZeroU16::new(supervisor.endpoint().port()) {
             Some(port) => port,
@@ -428,7 +602,10 @@ impl LocalSession {
 /// Run the read-only guard probe on Tauri's global async runtime. Tauri serves
 /// the IPC commands on that same runtime, so the transport's pooled connection
 /// stays valid after startup; no short-lived runtime can invalidate it.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 fn verify_guard(transport: &LocalTransport) -> Result<(), RuntimeError> {
     tauri::async_runtime::block_on(transport.verify_guard()).map_err(|_| RuntimeError::GuardProbe)
 }

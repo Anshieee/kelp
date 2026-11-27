@@ -8,7 +8,10 @@
 //! No chat logic lives here. Unsigned dev builds only: no updater keys, no
 //! signing step. No telemetry.
 
-#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod bridge;
 #[cfg(all(
@@ -18,22 +21,61 @@ mod bridge;
 ))]
 mod bundled_runtime;
 mod local_runtime;
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 mod local_supervisor;
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 mod local_transport;
+#[cfg(all(
+    any(test, feature = "bundled-runtime"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod setup_desktop;
+#[cfg(all(
+    any(test, feature = "bundled-runtime"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod setup_flow;
+#[cfg(all(
+    any(test, feature = "bundled-runtime"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod setup_state;
 
+use local_runtime::DesktopBackend;
 #[cfg(all(feature = "local-dev", target_os = "linux"))]
-use local_runtime::{LocalConfig, LocalRuntime, LocalSession};
-use local_runtime::{DesktopBackend, RuntimeError};
+use local_runtime::{LocalConfig, LocalSession};
 
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
+#[cfg(not(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
 use mouse_position::mouse_position::Mouse;
+#[cfg(not(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
 use serde::Serialize;
 
 /// Where the eyes should look, normalised to -1..1 relative to the orb.
+#[cfg(not(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
 #[derive(Clone, Serialize)]
 struct Gaze {
     x: f32,
@@ -51,7 +93,12 @@ const PET_SIZE: f64 = 96.0;
 /// Park the panel to the left of the orb with the bottom edges aligned, inside
 /// the pet's monitor. Falls back to the right side only when the left is out of
 /// room (a pet parked against the left edge).
-fn place_beside_pet(app: &tauri::AppHandle, window: &tauri::WebviewWindow, width: f64, height: f64) {
+fn place_beside_pet(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+) {
     let Some(pet) = app.get_webview_window("pet") else {
         return;
     };
@@ -260,6 +307,11 @@ fn close_local_on_main_exit(app: &tauri::AppHandle) {
 /// Feed the orb the cursor position from anywhere on screen. A webview only
 /// sees pointer events inside its own window, so without this the eyes freeze
 /// the moment the cursor leaves the 96px orb.
+#[cfg(not(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
 fn spawn_gaze_emitter(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(60));
@@ -299,10 +351,23 @@ fn spawn_gaze_emitter(app: tauri::AppHandle) {
                     (origin.y + monitor_size.height as i32) as f32,
                 )
             })
-            .unwrap_or((centre_x - half_w * 3.0, centre_y - half_h * 3.0, centre_x + half_w * 3.0, centre_y + half_h * 3.0));
+            .unwrap_or((
+                centre_x - half_w * 3.0,
+                centre_y - half_h * 3.0,
+                centre_x + half_w * 3.0,
+                centre_y + half_h * 3.0,
+            ));
 
-        let span_x = if (x as f32) < centre_x { centre_x - left } else { right - centre_x };
-        let span_y = if (y as f32) < centre_y { centre_y - top } else { bottom - centre_y };
+        let span_x = if (x as f32) < centre_x {
+            centre_x - left
+        } else {
+            right - centre_x
+        };
+        let span_y = if (y as f32) < centre_y {
+            centre_y - top
+        } else {
+            bottom - centre_y
+        };
 
         let nx = ((x as f32 - centre_x) / span_x.max(1.0)).clamp(-1.0, 1.0);
         let ny = ((y as f32 - centre_y) / span_y.max(1.0)).clamp(-1.0, 1.0);
@@ -314,7 +379,7 @@ fn spawn_gaze_emitter(app: tauri::AppHandle) {
 /// Window, shortcut, and focus effects shared by both backends. The Local
 /// path deliberately omits the live pointer poll, which is a hosted-only
 /// desk-pet effect.
-fn install_window_effects(
+pub(crate) fn install_window_effects(
     app: &tauri::AppHandle,
     backend: DesktopBackend,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -337,7 +402,7 @@ fn install_window_effects(
     Ok(())
 }
 
-fn backend_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+pub(crate) fn backend_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app, _shortcut, event| {
             if event.state() == ShortcutState::Pressed {
@@ -347,23 +412,29 @@ fn backend_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
+/// Bundled Linux: the headless check keeps its old fixed messages/status;
+/// ordinary startup is the dedicated setup/recovery shell. This build never
+/// consults `KELP_DESKTOP_BACKEND` or the Local environment.
+#[cfg(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
 fn main() {
-    #[cfg(all(feature = "bundled-runtime", target_os = "linux", target_arch = "x86_64"))]
-    {
-        verify_bundled_startup();
-        if std::env::args_os()
-            .skip(1)
-            .any(|arg| arg == "--check-bundled-runtime")
-        {
-            if std::env::args_os().len() != 2 {
-                eprintln!("kelp desktop: bundled runtime check must be used alone");
-                std::process::exit(2);
-            }
-            println!("kelp desktop: bundled runtime verified");
-            return;
-        }
+    if setup_desktop::handle_check_flag() {
+        return;
     }
+    setup_desktop::run();
+}
 
+/// Default hosted build and the explicit `local-dev` build: unchanged backend
+/// selection, IPC surface, and pet close behaviour.
+#[cfg(not(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn main() {
     let backend = match local_runtime::select_backend() {
         Ok(backend) => backend,
         Err(error) => fail_startup(error),
@@ -374,40 +445,47 @@ fn main() {
         #[cfg(all(feature = "local-dev", target_os = "linux"))]
         DesktopBackend::Local => run_local(),
         #[cfg(not(all(feature = "local-dev", target_os = "linux")))]
-        DesktopBackend::Local => fail_startup(RuntimeError::LocalUnsupported),
+        DesktopBackend::Local => fail_startup(local_runtime::RuntimeError::LocalUnsupported),
     }
 }
 
-/// This slice verifies the Debian-style package before building a window. It
-/// does not select Local, start Python, or enable a model provider.
-#[cfg(all(feature = "bundled-runtime", target_os = "linux", target_arch = "x86_64"))]
-fn verify_bundled_startup() {
-    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
-    // AppImage discovery has a separate validation gate. In this Debian
-    // slice, don't let process environment select another resource root.
-    let mut layout = tauri::Env::default();
-    layout.appdir = None;
-    layout.appimage = None;
-    let verified = tauri::utils::platform::resource_dir(context.package_info(), &layout)
-        .ok()
-        .and_then(|root| {
-            bundled_runtime::verify_resource_dir(&root, env!("KELP_BUNDLED_RUNTIME_MANIFEST_SHA256"))
-                .ok()
-        });
-    if verified.is_none() {
-        eprintln!("kelp desktop: bundled runtime verification failed");
-        std::process::exit(2);
+/// Shared Local teardown order for both the explicit `local-dev` path and the
+/// bundled setup shell: mark closed first, drain/cancel bridge registrations,
+/// then close and reap the owned child.
+#[cfg(all(
+    any(feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
+pub(crate) fn drain_local(handle: &tauri::AppHandle) {
+    if let Some(runtime) = handle.try_state::<local_runtime::LocalRuntime>() {
+        runtime.mark_closed();
+    }
+    if let Some(bridge) = handle.try_state::<bridge::Bridge>() {
+        bridge.cancel_all_streams();
+    }
+    if let Some(runtime) = handle.try_state::<local_runtime::LocalRuntime>() {
+        runtime.shutdown();
     }
 }
 
 /// One fixed startup failure. It runs before Tauri setup and before any
 /// hosted client or fallback can be constructed.
-fn fail_startup(error: RuntimeError) -> ! {
+#[cfg(not(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn fail_startup(error: local_runtime::RuntimeError) -> ! {
     eprintln!("kelp desktop: {error}");
     std::process::exit(2);
 }
 
 /// The default hosted path, preserved from the first bridge.
+#[cfg(not(all(
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
 fn run_hosted() {
     tauri::Builder::default()
         .manage(bridge::Bridge::new())
@@ -487,14 +565,6 @@ fn run_local() {
         // Idempotent: mark closed first, then drain/cancel local streams, then
         // close and reap the child. LocalRuntime::Drop repeats the teardown if
         // the event never fires.
-        if let Some(runtime) = handle.try_state::<LocalRuntime>() {
-            runtime.mark_closed();
-        }
-        if let Some(bridge) = handle.try_state::<bridge::Bridge>() {
-            bridge.cancel_all_streams();
-        }
-        if let Some(runtime) = handle.try_state::<LocalRuntime>() {
-            runtime.shutdown();
-        }
+        drain_local(handle);
     });
 }

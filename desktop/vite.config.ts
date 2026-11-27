@@ -1,8 +1,10 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
-// Three windows, three entry points: the full app, the overlay panel, and the
-// untouched vanilla desk pet. The pet is deliberately not a React entry.
+// Four windows, four entry points: the full app, the overlay panel, the
+// untouched vanilla desk pet, and the isolated setup/recovery window. The pet
+// is deliberately not a React entry; the setup window is deliberately its own
+// bundle so a broken app surface cannot take the recovery UI down with it.
 export default defineConfig({
   root: "src",
   plugins: [react()],
@@ -23,6 +25,7 @@ export default defineConfig({
         main: "src/index.html",
         overlay: "src/overlay.html",
         pet: "src/pet.html",
+        setup: "src/setup.html",
       },
     },
   },

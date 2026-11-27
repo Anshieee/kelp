@@ -1,0 +1,166 @@
+/* Setup window. The rest of the app is MUI; this surface is a single card, so
+   it uses the same palette and type from theme.ts as plain CSS and stays
+   readable with no JavaScript beyond the component. */
+
+:root {
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: #fbf9f5;
+  color: #191817;
+  font-family:
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.setup {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: clamp(16px, 6vw, 56px);
+}
+
+.setup-card {
+  width: min(100%, 460px);
+  background: #ffffff;
+  border: 1px solid #e5e0d6;
+  border-radius: 16px;
+  padding: clamp(20px, 4vw, 32px);
+  box-shadow: 0 1px 2px rgb(25 24 23 / 5%);
+}
+
+.setup-eyebrow {
+  margin: 0 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #5b5852;
+}
+
+.setup-title {
+  margin: 0;
+  font-size: clamp(20px, 3vw, 24px);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.setup-live {
+  margin: 12px 0 0;
+  font-size: 15px;
+  line-height: 1.45;
+  color: #5b5852;
+}
+
+.setup-live--busy {
+  color: #8a5a00;
+}
+
+.setup-live--error {
+  color: #8a2b1e;
+}
+
+.setup-detail {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #5b5852;
+}
+
+.setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 24px;
+}
+
+.setup-button {
+  flex: 1 1 auto;
+  min-height: 40px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.setup-button--primary {
+  background: #2e5b3f;
+  border-color: #2e5b3f;
+  color: #ffffff;
+}
+
+.setup-button--primary:hover:not(:disabled) {
+  background: #264b33;
+  border-color: #264b33;
+}
+
+.setup-button--secondary {
+  background: #ffffff;
+  border-color: #d8d2c4;
+  color: #191817;
+}
+
+.setup-button--secondary:hover:not(:disabled) {
+  border-color: #b9b1a0;
+}
+
+.setup-button--quiet {
+  flex: 0 0 auto;
+  background: transparent;
+  border-color: transparent;
+  color: #5b5852;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.setup-button--quiet:hover:not(:disabled) {
+  color: #191817;
+}
+
+.setup-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.setup-button:focus-visible {
+  outline: 3px solid #2e5b3f;
+  outline-offset: 2px;
+}
+
+.setup-note {
+  margin: 16px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #5b5852;
+}
+
+/* A narrow setup window should stack the actions instead of squeezing them. */
+@media (max-width: 420px) {
+  .setup-actions {
+    flex-direction: column;
+  }
+
+  .setup-button,
+  .setup-button--quiet {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+}

@@ -937,3 +937,233 @@ fn installed_wheel_local_runtime_lifecycle() {
         "shutdown must be idempotent"
     );
 }
+
+/// The bundled launch path has no provider contract in production: even with
+/// an otherwise valid interpreter and state path it must refuse before the
+/// supervisor can create the state root, open a child, or read any process
+/// environment.
+#[test]
+fn bundled_provider_access_is_unavailable_before_any_spawn() {
+    let dir = TempDir::new();
+    let interpreter = dir.path().join("bin/python3.12");
+    let state = dir.path().join("state");
+    let config =
+        BundledLocalConfig::new(interpreter, state.clone()).expect("path-only bundled config");
+
+    let error = match LocalSession::start_bundled(&config, LocalProviderAccess::unavailable()) {
+        Ok(_) => panic!("bundled start must fail closed without provider access"),
+        Err(error) => error,
+    };
+    assert_eq!(error, RuntimeError::ModelAccessUnavailable);
+    assert!(
+        !state.exists(),
+        "the supervisor must not run before provider access is refused"
+    );
+}
+
+/// The synthetic access exists only under `cfg(test)` and still validates the
+/// canonical loopback endpoint before any child is spawned. This keeps the
+/// guarded fixture on the exact same supervisor and guard path without adding
+/// a production fallback.
+#[test]
+fn bundled_synthetic_access_validates_the_endpoint_before_spawn() {
+    let dir = TempDir::new();
+    let interpreter = dir.path().join("bin/python3.12");
+    let state = dir.path().join("state");
+    let config =
+        BundledLocalConfig::new(interpreter, state.clone()).expect("path-only bundled config");
+
+    let error = match LocalSession::start_bundled(
+        &config,
+        LocalProviderAccess::synthetic("kelp-test-provider-key", "http://127.0.0.1:9/v2"),
+    ) {
+        Ok(_) => panic!("non-canonical synthetic endpoint must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error, RuntimeError::InvalidProviderBaseUrl);
+    assert!(
+        !state.exists(),
+        "endpoint validation runs before the supervisor"
+    );
+}
+
+#[test]
+fn bundled_config_requires_absolute_private_paths() {
+    let dir = TempDir::new();
+    let absolute_python = dir.path().join("bin/python3.12");
+    let absolute_state = dir.path().join("state");
+
+    assert_eq!(
+        BundledLocalConfig::new(PathBuf::new(), absolute_state.clone()),
+        Err(RuntimeError::MissingPython)
+    );
+    assert_eq!(
+        BundledLocalConfig::new(PathBuf::from("python3.12"), absolute_state.clone()),
+        Err(RuntimeError::InvalidPython)
+    );
+    assert_eq!(
+        BundledLocalConfig::new(absolute_python.clone(), PathBuf::from("state")),
+        Err(RuntimeError::InvalidStateDir)
+    );
+    assert_eq!(
+        BundledLocalConfig::new(absolute_python.clone(), PathBuf::from("/")),
+        Err(RuntimeError::InvalidStateDir)
+    );
+    assert_eq!(
+        BundledLocalConfig::new(absolute_python, dir.path().join("..").join("escaped-state")),
+        Err(RuntimeError::InvalidStateDir)
+    );
+    assert!(BundledLocalConfig::new(dir.path().join("bin/python3.12"), absolute_state).is_ok());
+}
+
+/// Exact-fixture acceptance for the bundled path. It is ignored by default
+/// because it requires the extracted package runtime and a loopback provider
+/// only the private build proof supplies. When it does run it uses the real
+/// `verify_resource_dir` pin, the real `SetupFlow`, the real `LocalSession`
+/// guard, the existing supervisor, and asserts the child count before, during,
+/// and after drop.
+///
+/// It also proves the remembered path: after the first successful guard, marker
+/// commit and reap, a fresh `SetupFlow` resumes with `Inspect`, starts the same
+/// verified interpreter again in a fresh child, and leaves the marker inode and
+/// bytes untouched before reaping the second child.
+#[cfg(feature = "bundled-runtime")]
+#[test]
+#[ignore = "requires KELP_TEST_BUNDLED_RUNTIME_DIR=<resource root containing brain/linux-x86_64>"]
+fn bundled_flow_synthetic_acceptance_verifies_start_and_reaps() {
+    use crate::setup_flow::{SetupAction, SetupFlow, SetupOutcome, SetupStatus};
+    use crate::setup_state::SetupStore;
+    use std::os::unix::fs::MetadataExt;
+
+    fn start_guarded(
+        runtime: PathBuf,
+        state_dir: &Path,
+        provider_url: &str,
+    ) -> Result<LocalSession, SetupStatus> {
+        let config = BundledLocalConfig::new(runtime, state_dir.to_path_buf())
+            .map_err(|_| SetupStatus::StartFailed)?;
+        LocalSession::start_bundled(
+            &config,
+            LocalProviderAccess::synthetic("kelp-test-provider-key", provider_url),
+        )
+        .map_err(|error| match error {
+            RuntimeError::ModelAccessUnavailable => SetupStatus::ModelAccessUnavailable,
+            _ => SetupStatus::StartFailed,
+        })
+    }
+
+    fn expect_local(outcome: SetupOutcome<LocalSession>, context: &str) -> LocalSession {
+        match outcome {
+            SetupOutcome::Local(session) => session,
+            SetupOutcome::Status(status) => panic!("{context} returned {status:?}"),
+            SetupOutcome::Hosted => panic!("{context} unexpectedly returned Hosted"),
+        }
+    }
+
+    let root = std::env::var_os("KELP_TEST_BUNDLED_RUNTIME_DIR").unwrap_or_else(|| {
+        panic!(
+            "KELP_TEST_BUNDLED_RUNTIME_DIR must name the extracted resource root; \
+             this ignored test fails closed instead of skipping"
+        )
+    });
+    let root = PathBuf::from(root);
+    assert!(root.is_absolute(), "runtime fixture root must be absolute");
+    let pin = env!("KELP_BUNDLED_RUNTIME_MANIFEST_SHA256");
+    let interpreter = crate::bundled_runtime::verify_resource_dir(&root, pin)
+        .expect("the exact bundled runtime fixture must verify against the compiled pin");
+
+    let provider = FakeProvider::start();
+    let provider_url = provider.base_url();
+    let dir = TempDir::new();
+    let state_dir = dir.path().join("state");
+    let config_dir = dir.path().join("config");
+    let marker = config_dir.join("local-setup.json");
+
+    let mut flow = SetupFlow::new(config_dir.clone(), pin);
+    let before_first = child_pids();
+    let session = expect_local(
+        flow.run(
+            SetupAction::ChooseLocal,
+            || Ok(interpreter.clone()),
+            |runtime| start_guarded(runtime, &state_dir, &provider_url),
+        ),
+        "first guarded start",
+    );
+
+    let spawned: Vec<i32> = child_pids().difference(&before_first).copied().collect();
+    assert_eq!(
+        spawned.len(),
+        1,
+        "expected exactly one owned child, before {before_first:?} after {:?}",
+        child_pids()
+    );
+    let first_child = spawned[0];
+    assert!(
+        marker.is_file(),
+        "the marker is committed only after the guarded start"
+    );
+    let marker_bytes = std::fs::read(&marker).expect("read committed marker");
+    let marker_inode = std::fs::metadata(&marker).expect("marker metadata").ino();
+
+    drop(session);
+    assert!(
+        !Path::new(&format!("/proc/{first_child}")).exists(),
+        "dropping the first owned session must reap child {first_child}"
+    );
+    drop(flow);
+
+    // Remembered launch: a fresh flow sees the matching marker, runs the same
+    // verification and guard again, and must not rewrite the marker.
+    let mut flow = SetupFlow::new(config_dir.clone(), pin);
+    let before_second = child_pids();
+    let session = expect_local(
+        flow.run(
+            SetupAction::Inspect,
+            || Ok(interpreter.clone()),
+            |runtime| start_guarded(runtime, &state_dir, &provider_url),
+        ),
+        "remembered Inspect start",
+    );
+
+    let spawned_second: Vec<i32> = child_pids().difference(&before_second).copied().collect();
+    assert_eq!(
+        spawned_second.len(),
+        1,
+        "expected one fresh child on the remembered launch, before {before_second:?} after {:?}",
+        child_pids()
+    );
+    let second_child = spawned_second[0];
+    assert!(
+        !Path::new(&format!("/proc/{first_child}")).exists(),
+        "first child {first_child} must stay reaped"
+    );
+    assert_eq!(
+        std::fs::read(&marker).expect("marker after remembered start"),
+        marker_bytes,
+        "Inspect must not rewrite the committed marker bytes"
+    );
+    assert_eq!(
+        std::fs::metadata(&marker).expect("marker metadata").ino(),
+        marker_inode,
+        "Inspect must not replace the committed marker inode"
+    );
+
+    drop(session);
+    assert!(
+        !Path::new(&format!("/proc/{second_child}")).exists(),
+        "dropping the remembered session must reap child {second_child}"
+    );
+    assert_eq!(
+        std::fs::read(&marker).expect("marker after remember reap"),
+        marker_bytes
+    );
+    assert_eq!(
+        std::fs::metadata(&marker).expect("marker metadata").ino(),
+        marker_inode
+    );
+    drop(flow);
+
+    let store = SetupStore::open(&config_dir).expect("reopen setup store");
+    let saved = store.load().expect("load marker").expect("saved marker");
+    assert_eq!(saved.manifest_sha256, pin);
+}

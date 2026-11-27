@@ -10,9 +10,15 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -20,15 +26,24 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{Emitter, State};
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use crate::local_transport::{LocalTransport, LocalTransportError};
 
 const SERVER_ENV: &str = "KELP_SERVER_URL";
 /// The fixed non-URL label the Local backend reports to the webview.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 const LOCAL_SERVER_LABEL: &str = "local";
 /// Bound for one incomplete Local SSE frame held across reads.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 const LOCAL_STREAM_FRAME_LIMIT: usize = 1024 * 1024;
 /// Debug builds talk to a local `make serve` instance. Release builds default
 /// to the https placeholder and fail closed (a connection error, not a silent
@@ -82,7 +97,10 @@ impl ApiError {
 
 /// Fixed Local refusals. None of these ever includes a URL, transport error,
 /// credential, or header value.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 impl ApiError {
     fn fixed(status: u16, code: &str, message: &str, retryable: bool) -> Self {
         Self {
@@ -200,7 +218,10 @@ struct HostedBridge {
 /// command can select, construct, or fall back to the other one.
 enum Backend {
     Hosted(HostedBridge),
-    #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "local-dev", feature = "bundled-runtime"),
+        target_os = "linux"
+    ))]
     Local {
         transport: Arc<LocalTransport>,
         /// Best-effort child liveness set by `LocalRuntime::shutdown`.
@@ -210,7 +231,10 @@ enum Backend {
 
 /// One local stream registration. `generation` distinguishes the current
 /// owner of a thread id from an older task that has not wound down yet.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 struct LocalStreamRegistration {
     generation: u64,
     cancel: tokio::sync::watch::Sender<bool>,
@@ -220,13 +244,19 @@ struct LocalStreamRegistration {
 /// and terminal cleanup check that generation under the same lock, so a
 /// replaced task can never write to the thread map or emit into the new
 /// stream's lifetime.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 struct LocalStreams {
     next_generation: AtomicU64,
     current: Mutex<HashMap<String, LocalStreamRegistration>>,
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 impl LocalStreams {
     fn new() -> Self {
         Self {
@@ -334,7 +364,10 @@ pub struct Bridge {
     /// Hosted per-thread cancellation senders. Hosted semantics are unchanged.
     streams: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     /// Local-only generation-checked registrations.
-    #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "local-dev", feature = "bundled-runtime"),
+        target_os = "linux"
+    ))]
     local_streams: Arc<LocalStreams>,
     reachable: Mutex<Option<bool>>,
 }
@@ -373,7 +406,10 @@ impl Bridge {
         Self {
             backend: Backend::Hosted(HostedBridge::new()),
             streams: Mutex::new(HashMap::new()),
-            #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+            #[cfg(all(
+                any(test, feature = "local-dev", feature = "bundled-runtime"),
+                target_os = "linux"
+            ))]
             local_streams: Arc::new(LocalStreams::new()),
             reachable: Mutex::new(None),
         }
@@ -381,7 +417,10 @@ impl Bridge {
 
     /// A bridge bound to one verified Local transport and its owned child's
     /// liveness flag. Never constructed unless the guard already passed.
-    #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "local-dev", feature = "bundled-runtime"),
+        target_os = "linux"
+    ))]
     pub(crate) fn local(transport: LocalTransport, closed: Arc<AtomicBool>) -> Self {
         Self {
             backend: Backend::Local {
@@ -397,7 +436,10 @@ impl Bridge {
     fn hosted(&self) -> Option<&HostedBridge> {
         match &self.backend {
             Backend::Hosted(hosted) => Some(hosted),
-            #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+            #[cfg(all(
+                any(test, feature = "local-dev", feature = "bundled-runtime"),
+                target_os = "linux"
+            ))]
             Backend::Local { .. } => None,
         }
     }
@@ -405,7 +447,10 @@ impl Bridge {
     fn is_local(&self) -> bool {
         match &self.backend {
             Backend::Hosted(_) => false,
-            #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+            #[cfg(all(
+                any(test, feature = "local-dev", feature = "bundled-runtime"),
+                target_os = "linux"
+            ))]
             Backend::Local { .. } => true,
         }
     }
@@ -421,7 +466,10 @@ impl Bridge {
     fn server_label(&self) -> &str {
         match &self.backend {
             Backend::Hosted(hosted) => hosted.server.as_str(),
-            #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+            #[cfg(all(
+                any(test, feature = "local-dev", feature = "bundled-runtime"),
+                target_os = "linux"
+            ))]
             Backend::Local { .. } => LOCAL_SERVER_LABEL,
         }
     }
@@ -443,7 +491,10 @@ impl Bridge {
                 let _ = tx.send(true);
             }
         }
-        #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "local-dev", feature = "bundled-runtime"),
+            target_os = "linux"
+        ))]
         self.local_streams.cancel_all();
     }
 
@@ -561,7 +612,10 @@ impl Bridge {
 /// A 401 becomes the fixed non-401 `local_auth_failed`; transport failures are
 /// never rendered here at all. HTTP envelopes come from the local server and
 /// contain fixed text only.
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 fn local_error(status: u16, body: &[u8]) -> ApiError {
     // Redirects are never part of the Local profile: the transport does not
     // follow them, and the bridge must not read the redirect body as a
@@ -576,7 +630,10 @@ fn local_error(status: u16, body: &[u8]) -> ApiError {
     ApiError::from_body(status, &value)
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 fn emit_local_state(
     streams: &LocalStreams,
     handle: &tauri::AppHandle,
@@ -589,7 +646,10 @@ fn emit_local_state(
     });
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 fn finish_local_stream(
     streams: &LocalStreams,
     handle: &tauri::AppHandle,
@@ -604,7 +664,10 @@ fn finish_local_stream(
     });
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 fn is_local_approval_decision(method: &reqwest::Method, path: &str) -> bool {
     if *method != reqwest::Method::POST {
         return false;
@@ -616,7 +679,10 @@ fn is_local_approval_decision(method: &reqwest::Method, path: &str) -> bool {
     )
 }
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 impl Bridge {
     fn local_closed(&self) -> bool {
         self.local_closed_flag()
@@ -842,7 +908,10 @@ pub async fn bridge_sign_in(
     bearer: String,
     device_label: String,
 ) -> Result<Value, ApiError> {
-    #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "local-dev", feature = "bundled-runtime"),
+        target_os = "linux"
+    ))]
     if bridge.is_local() {
         // Local mode never mints a hosted session and never reads the UI
         // bearer. The owner credential is Rust-owned and never crosses this
@@ -899,7 +968,10 @@ pub async fn bridge_sign_out(
     app: tauri::AppHandle,
     bridge: State<'_, Bridge>,
 ) -> Result<Value, ApiError> {
-    #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+    #[cfg(all(
+        any(test, feature = "local-dev", feature = "bundled-runtime"),
+        target_os = "linux"
+    ))]
     if bridge.is_local() {
         // No hosted session exists to revoke. Cancel local subscriptions and
         // return the fixed refusal; the Rust-owned child stays owned.
@@ -936,15 +1008,24 @@ pub async fn bridge_api(
     if bridge.is_local() {
         // Local has no approval surface. Refuse a decision explicitly rather
         // than smuggling it into the LocalTransport allowlist.
-        #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "local-dev", feature = "bundled-runtime"),
+            target_os = "linux"
+        ))]
         if is_local_approval_decision(&method, &path) {
             return Err(ApiError::local_approvals_unavailable());
         }
-        #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "local-dev", feature = "bundled-runtime"),
+            target_os = "linux"
+        ))]
         {
             return bridge.local_request(method, &path, body).await;
         }
-        #[cfg(not(all(any(test, feature = "local-dev"), target_os = "linux")))]
+        #[cfg(not(all(
+            any(test, feature = "local-dev", feature = "bundled-runtime"),
+            target_os = "linux"
+        )))]
         {
             return Err(ApiError::transport("Unsupported bridge request"));
         }
@@ -965,11 +1046,17 @@ pub async fn bridge_open_stream(
         return Err(ApiError::transport("Unsupported bridge request"));
     }
     if bridge.is_local() {
-        #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "local-dev", feature = "bundled-runtime"),
+            target_os = "linux"
+        ))]
         {
             return bridge.open_local_stream(&app, thread_id, after).await;
         }
-        #[cfg(not(all(any(test, feature = "local-dev"), target_os = "linux")))]
+        #[cfg(not(all(
+            any(test, feature = "local-dev", feature = "bundled-runtime"),
+            target_os = "linux"
+        )))]
         {
             return Err(ApiError::transport("Unsupported bridge request"));
         }
@@ -1063,7 +1150,10 @@ pub async fn bridge_open_stream(
 #[tauri::command]
 pub fn bridge_close_stream(bridge: State<'_, Bridge>, thread_id: String) {
     if bridge.is_local() {
-        #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+        #[cfg(all(
+            any(test, feature = "local-dev", feature = "bundled-runtime"),
+            target_os = "linux"
+        ))]
         bridge.close_local_stream(&thread_id);
         return;
     }
