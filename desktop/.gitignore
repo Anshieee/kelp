@@ -3,6 +3,11 @@ node_modules/
 target/
 gen/
 *.log
+
+# Linux runtime staging output produced by tools/stage_linux_runtime.py.
+# Packaging copies it into the .deb; it is never committed.
+src-tauri/bundle-stage/
+
 # Never commit secrets: keychain material stays in the OS keychain,
 # server URLs stay in runtime app config, and no .env ships with the tree.
 .env

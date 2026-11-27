@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "bundle-stage/brain/linux-x86_64/": "brain/linux-x86_64/"
+    }
+  }
+}

@@ -11,6 +11,12 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod bridge;
+#[cfg(all(
+    any(test, feature = "bundled-runtime"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod bundled_runtime;
 mod local_runtime;
 #[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
 mod local_supervisor;
@@ -342,6 +348,22 @@ fn backend_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 fn main() {
+    #[cfg(all(feature = "bundled-runtime", target_os = "linux", target_arch = "x86_64"))]
+    {
+        verify_bundled_startup();
+        if std::env::args_os()
+            .skip(1)
+            .any(|arg| arg == "--check-bundled-runtime")
+        {
+            if std::env::args_os().len() != 2 {
+                eprintln!("kelp desktop: bundled runtime check must be used alone");
+                std::process::exit(2);
+            }
+            println!("kelp desktop: bundled runtime verified");
+            return;
+        }
+    }
+
     let backend = match local_runtime::select_backend() {
         Ok(backend) => backend,
         Err(error) => fail_startup(error),
@@ -353,6 +375,28 @@ fn main() {
         DesktopBackend::Local => run_local(),
         #[cfg(not(all(feature = "local-dev", target_os = "linux")))]
         DesktopBackend::Local => fail_startup(RuntimeError::LocalUnsupported),
+    }
+}
+
+/// This slice verifies the Debian-style package before building a window. It
+/// does not select Local, start Python, or enable a model provider.
+#[cfg(all(feature = "bundled-runtime", target_os = "linux", target_arch = "x86_64"))]
+fn verify_bundled_startup() {
+    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    // AppImage discovery has a separate validation gate. In this Debian
+    // slice, don't let process environment select another resource root.
+    let mut layout = tauri::Env::default();
+    layout.appdir = None;
+    layout.appimage = None;
+    let verified = tauri::utils::platform::resource_dir(context.package_info(), &layout)
+        .ok()
+        .and_then(|root| {
+            bundled_runtime::verify_resource_dir(&root, env!("KELP_BUNDLED_RUNTIME_MANIFEST_SHA256"))
+                .ok()
+        });
+    if verified.is_none() {
+        eprintln!("kelp desktop: bundled runtime verification failed");
+        std::process::exit(2);
     }
 }
 

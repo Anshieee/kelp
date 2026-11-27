@@ -16,7 +16,16 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "coo
 futures-util = "0.3"
 tokio = { version = "1", features = ["time", "sync", "macros"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = { version = "0.2", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+libc = "0.2"
+sha2 = "0.10"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 local-dev = []
+bundled-runtime = ["dep:libc", "dep:sha2"]
