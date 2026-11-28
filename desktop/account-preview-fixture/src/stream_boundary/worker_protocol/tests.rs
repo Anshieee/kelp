@@ -2,6 +2,41 @@ use super::*;
 use crate::stream_boundary::{Event, CANARY};
 
 #[test]
+fn finalized_replay_requires_rejection_of_the_ungranted_account() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("kelp-preview-replay-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .expect("private replay scratch directory");
+    let scratch = Scratch(dir);
+    let granted = "account-granted";
+    let scope = replay_journal::Scope::new(granted, PREVIEW_LAUNCH, PREVIEW_REQUEST).unwrap();
+    let mut stream = StreamBoundary::default();
+    stream.push_delta("Hello, ");
+    stream.push_delta(CANARY);
+    stream.finish(Terminal::Success);
+    replay_journal::store(&scratch.0, scope, &stream).expect("store finalized synthetic snapshot");
+
+    assert_eq!(
+        verify_finalized_preview_replay(&scratch.0, granted, "account-ungranted"),
+        Ok(())
+    );
+    // If the ungranted probe is omitted, these two invocations both succeed.
+    // Aliasing the stored account makes that probe return records, not a rejection.
+    assert_eq!(
+        verify_finalized_preview_replay(&scratch.0, granted, granted),
+        Err("expected replay rejection for ungranted account")
+    );
+}
+
+#[test]
 fn validates_exact_v1_response_shapes_without_losing_duplicates() {
     for good in [
         &b"{\"v\":1,\"type\":\"ready\",\"fake_sends\":0}\n"[..],

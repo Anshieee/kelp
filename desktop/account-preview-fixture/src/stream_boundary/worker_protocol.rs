@@ -1,5 +1,6 @@
 //! Private protocol adapter for the frozen Python stdio fixture. Not a production transport.
 
+use super::replay_journal::{self, JournalError, Scope};
 use super::{Event, StreamBoundary, Terminal, CANARY};
 use crate::auth::AccountId;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Sender};
@@ -21,6 +23,11 @@ const WORKER: &str = "/fixture/worker/stream_worker.py";
 const GATEWAY: &str = "/fixture/worker/gateway.py";
 const WORK_DIR: &str = "/work/worker";
 const HOME: &str = "/work/home";
+const PREVIEW_REPLAY_DIR: &str = "/work/preview-replay";
+// Fixed harness-owned ID in the combined run's disposable /work, never from Python.
+const PREVIEW_LAUNCH: &str = "combined-preview-fixture-launch";
+const PREVIEW_REQUEST: &str = "550e8400-e29b-41d4-a716-446655440020";
+const PREVIEW_PROBE: &str = "550e8400-e29b-41d4-a716-446655440021";
 
 // These are intentionally the only diagnostics crossing the adapter. Do not
 // derive Debug for command structs or responses that can contain frame bodies.
@@ -375,11 +382,9 @@ pub(crate) fn verify_bound_preview_round_trip(
     granted: Account<'_>,
     denied: Account<'_>,
 ) -> Result<(), &'static str> {
-    const REQUEST: &str = "550e8400-e29b-41d4-a716-446655440020";
-    const PROBE: &str = "550e8400-e29b-41d4-a716-446655440021";
     const PROMPT: &str = "An invented account preview fixture prompt.";
     let accounts = [granted, denied];
-    let [granted, denied] = accounts.each_ref().map(|account| account.credential);
+    let [granted, denied] = &accounts;
     let mut worker = Worker::start().map_err(|_| "isolated worker start")?;
     worker.setup(&accounts).map_err(|_| "setup command")?;
     if !matches!(worker.next(), Ok(Observation::Ready)) {
@@ -389,19 +394,19 @@ pub(crate) fn verify_bound_preview_round_trip(
     // No Rust-side admission check: the denied browser's capability is sent
     // to Python and must resolve to an authenticated but ungranted account.
     worker
-        .infer(denied, REQUEST, PROMPT)
+        .infer(denied.credential, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "denied infer command")?;
     expect_no_dispatch(&mut worker, Status::PreviewNotEnabled, 0)?;
 
     // Exercise the frozen worker's model-input rejection separately from
     // Rust's delta filter. The fixture marker must not cause a fake send.
     worker
-        .infer(granted, PROBE, CANARY)
+        .infer(granted.credential, PREVIEW_PROBE, CANARY)
         .map_err(|_| "marker probe command")?;
     expect_no_dispatch(&mut worker, Status::InvalidPayload, 0)?;
 
     worker
-        .infer(granted, REQUEST, PROMPT)
+        .infer(granted.credential, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "granted infer command")?;
     let partial = [Event::Text("Hello, ".to_owned())];
     expect_delta(&mut worker, &partial, "Hello, ")?;
@@ -419,13 +424,28 @@ pub(crate) fn verify_bound_preview_round_trip(
         "Hello, [filtered]",
     )?;
 
-    // An equivalent retry is rejected without redispatch. This is not
-    // reconnect/replay of the original response or a durable event journal.
+    // Preserve only the settled, filtered stream before the retry resets it.
+    // The combined harness disposes of /work, including this fresh private directory.
+    let replay_dir = Path::new(PREVIEW_REPLAY_DIR);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(replay_dir)
+        .map_err(|_| "create private replay directory")?;
+    let scope = Scope::new(granted.account_id, PREVIEW_LAUNCH, PREVIEW_REQUEST)
+        .map_err(|_| "invalid fixture replay scope")?;
+    replay_journal::store(replay_dir, scope, &worker.protocol.stream)
+        .map_err(|_| "store finalized preview")?;
+
+    // The same-worker duplicate is a separate check for no redispatch, not replay.
     worker
-        .infer(granted, REQUEST, PROMPT)
+        .infer(granted.credential, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "equivalent retry command")?;
     expect_no_dispatch(&mut worker, Status::Duplicate, 1)?;
-    worker.shutdown().map_err(|_| "clean worker EOF and exit")
+    worker.shutdown().map_err(|_| "clean worker EOF and exit")?;
+
+    // Reopen the finalized snapshot only after clean exit; this is neither
+    // in-flight resume nor crash recovery and does not start another worker.
+    verify_finalized_preview_replay(replay_dir, granted.account_id, denied.account_id)
 }
 
 fn expect_no_dispatch(worker: &mut Worker, status: Status, sends: u64) -> Result<(), &'static str> {
@@ -443,6 +463,60 @@ fn expect_no_dispatch(worker: &mut Worker, status: Status, sends: u64) -> Result
         &[Event::Terminal(Terminal::Failed)],
         "",
     )
+}
+
+fn verify_finalized_preview_replay(
+    dir: &Path,
+    granted_account: &str,
+    ungranted_account: &str,
+) -> Result<(), &'static str> {
+    const CURSOR: usize = 1;
+    let scope = |account, launch, request| {
+        Scope::new(account, launch, request).map_err(|_| "invalid fixture replay scope")
+    };
+    let matching = scope(granted_account, PREVIEW_LAUNCH, PREVIEW_REQUEST)?;
+    let suffix =
+        replay_journal::replay(dir, matching, CURSOR).map_err(|_| "reopen finalized preview")?;
+    if suffix
+        != [
+            Event::Text("[filtered]".to_owned()),
+            Event::Terminal(Terminal::Success),
+        ]
+    {
+        return Err("unexpected finalized preview replay suffix");
+    }
+
+    for (other, failure) in [
+        (
+            scope(ungranted_account, PREVIEW_LAUNCH, PREVIEW_REQUEST)?,
+            "expected replay rejection for ungranted account",
+        ),
+        (
+            scope(
+                "550e8400-e29b-41d4-a716-446655440022",
+                PREVIEW_LAUNCH,
+                PREVIEW_REQUEST,
+            )?,
+            "expected replay rejection for unrelated account",
+        ),
+        (
+            scope(granted_account, "other-fixture-launch", PREVIEW_REQUEST)?,
+            "expected replay rejection for wrong launch",
+        ),
+        (
+            scope(granted_account, PREVIEW_LAUNCH, PREVIEW_PROBE)?,
+            "expected replay rejection for wrong request",
+        ),
+    ] {
+        if replay_journal::replay(dir, other, CURSOR) != Err(JournalError::ScopeMismatch) {
+            return Err(failure);
+        }
+    }
+    // Two text records and one terminal: four consumed records is out of range.
+    if replay_journal::replay(dir, matching, 4) != Err(JournalError::InvalidCursor) {
+        return Err("expected replay rejection for out-of-range cursor");
+    }
+    Ok(())
 }
 
 fn expect_delta(worker: &mut Worker, events: &[Event], message: &str) -> Result<(), &'static str> {
