@@ -103,6 +103,8 @@ class GatewayTest(unittest.TestCase):
         prices: dict[str, int] | None = None,
         global_limit: int = 1000,
         allow_positive: bool = True,
+        free_account_limit: int | None = None,
+        free_global_limit: int | None = None,
         fault_hook=None,
         upstream: CountingUpstream | None = None,
         reservation_ttl: int = 60,
@@ -116,6 +118,28 @@ class GatewayTest(unittest.TestCase):
             prices={self.MODEL: self.PRICE} if prices is None else prices,
             reservation_ttl_seconds=reservation_ttl,
             allow_positive_prices=allow_positive,
+            free_account_request_limit=free_account_limit,
+            free_global_request_limit=free_global_limit,
+            fault_hook=fault_hook,
+        )
+
+    def make_free_gateway(
+        self,
+        *,
+        account_limit: int = 2,
+        request_limit: int = 10,
+        spend_limit: int = 1000,
+        prices: dict[str, int] | None = None,
+        upstream: CountingUpstream | None = None,
+        fault_hook=None,
+    ) -> Gateway:
+        return self.make_gateway(
+            prices={self.MODEL: 0} if prices is None else prices,
+            global_limit=spend_limit,
+            allow_positive=False,
+            free_account_limit=account_limit,
+            free_global_limit=request_limit,
+            upstream=upstream,
             fault_hook=fault_hook,
         )
 
@@ -560,6 +584,82 @@ class GatewayTest(unittest.TestCase):
             self.PRICE * 2,
             gateway.inspect_global_usage()["held_units"],
         )
+
+    def test_separate_gateways_race_two_accounts_for_one_free_request_slot(
+        self,
+    ) -> None:
+        other_credential = "cred-beta-0000-0001"
+        other_account = "acct-beta-0001"
+        other_upstream = CountingUpstream(usage_units=0)
+        left = self.make_free_gateway(
+            account_limit=3,
+            request_limit=1,
+            spend_limit=0,
+        )
+        right = self.make_free_gateway(
+            account_limit=3,
+            request_limit=1,
+            spend_limit=0,
+            upstream=other_upstream,
+        )
+        self.seed(left, limit=0)
+        self.seed(
+            left,
+            credential=other_credential,
+            account=other_account,
+            limit=0,
+        )
+
+        results = self.race(
+            lambda: left.reserve(self.credential, self.payload(71)),
+            lambda: right.reserve(other_credential, self.payload(72)),
+        )
+        self.assertEqual(
+            ["denied", "reserved"],
+            sorted(result.outcome for result in results),
+        )
+        admitted = next(result for result in results if result.outcome == "reserved")
+        denied = next(result for result in results if result.outcome == "denied")
+        self.assertEqual("request_limit_exceeded", denied.reason)
+        self.assertIsNone(denied.state)
+        self.assertIsNone(denied.reservation)
+        self.assertEqual(0, admitted.reservation.units)
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, other_upstream.calls)
+        self.assertEqual(
+            {
+                "limit_units": 0,
+                "held_units": 0,
+                "spent_units": 0,
+                "paused": False,
+            },
+            right.inspect_global_usage(),
+        )
+
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            rows = connection.execute(
+                "SELECT account_id, request_id, state, reserved_units FROM requests"
+            ).fetchall()
+        self.assertEqual(
+            [
+                (
+                    admitted.reservation.account_id,
+                    admitted.reservation.request_id,
+                    "reserved",
+                    0,
+                )
+            ],
+            [tuple(row) for row in rows],
+        )
+
+        denied_account = (
+            other_account
+            if admitted.reservation.account_id == self.account
+            else self.account
+        )
+        denied_request = self.rid(72 if denied_account == other_account else 71)
+        self.assertIsNone(right.inspect_request(denied_account, denied_request))
+        self.assertEqual(0, right.inspect_usage(denied_account)["held_units"])
 
     def test_pause_after_reservation_releases_without_dispatch(self) -> None:
         gateway = self.make_gateway()
@@ -1029,7 +1129,15 @@ class GatewayTest(unittest.TestCase):
                 "price_changed",
             ),
             ("unknown price", self.make_gateway(prices={}), "unknown_price"),
-            ("free-only", self.make_gateway(allow_positive=False), "price_not_free"),
+            (
+                "free-only",
+                self.make_gateway(
+                    allow_positive=False,
+                    free_account_limit=10,
+                    free_global_limit=10,
+                ),
+                "price_not_free",
+            ),
         ]
         for index, (label, reopened, reason) in enumerate(cases, start=104):
             with self.subTest(label=label):
@@ -1543,6 +1651,8 @@ class GatewayTest(unittest.TestCase):
         gateway = self.make_gateway(
             prices={"synthetic-free-1": 0, "synthetic-paid-1": 3},
             allow_positive=False,
+            free_account_limit=10,
+            free_global_limit=10,
             upstream=upstream,
         )
         self.seed(gateway)
@@ -1569,6 +1679,359 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(0, claimed.usage_units)
         self.assertEqual(1, upstream.calls)
         self.assertEqual(0, gateway.inspect_usage(self.account)["spent_units"])
+
+    def test_free_only_requires_explicit_bounded_request_limits(self) -> None:
+        zero_prices = {self.MODEL: 0}
+        missing = [
+            ("missing both", {}),
+            ("missing global", {"free_account_limit": 2}),
+            ("missing account", {"free_global_limit": 2}),
+            ("account zero", {"free_account_limit": 0, "free_global_limit": 2}),
+            ("global negative", {"free_account_limit": 2, "free_global_limit": -1}),
+            ("account bool", {"free_account_limit": True, "free_global_limit": 2}),
+            ("global bool", {"free_account_limit": 2, "free_global_limit": False}),
+            ("account float", {"free_account_limit": 2.0, "free_global_limit": 2}),
+            ("global string", {"free_account_limit": 2, "free_global_limit": "2"}),
+            (
+                "account too large",
+                {"free_account_limit": 2**63, "free_global_limit": 2},
+            ),
+            ("global too large", {"free_account_limit": 2, "free_global_limit": 2**63}),
+        ]
+        for label, limits in missing:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    self.make_gateway(
+                        prices=zero_prices,
+                        allow_positive=False,
+                        **limits,
+                    )
+
+        paid_limits = [
+            ("paid account", {"free_account_limit": 2}),
+            ("paid global", {"free_global_limit": 2}),
+            ("paid both", {"free_account_limit": 2, "free_global_limit": 2}),
+        ]
+        for label, limits in paid_limits:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    self.make_gateway(**limits)
+
+        self.assertIsNotNone(self.make_free_gateway())
+
+    def test_free_request_limits_refuse_exact_sqlite_maximum_per_field(self) -> None:
+        exact_maximum = 2**63 - 1
+        cases = (
+            ("free_account_limit", "free_account_request_limit", "free_global_limit"),
+            ("free_global_limit", "free_global_request_limit", "free_account_limit"),
+        )
+        for field_name, message, other_name in cases:
+            with self.subTest(field=field_name):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.make_gateway(
+                        prices={self.MODEL: 0},
+                        allow_positive=False,
+                        **{field_name: exact_maximum, other_name: 2},
+                    )
+
+    def test_free_request_limits_both_at_maximum_still_reserve(self) -> None:
+        maximum = 2**63 - 2
+        gateway = self.make_free_gateway(
+            account_limit=maximum,
+            request_limit=maximum,
+        )
+        self.seed(gateway)
+
+        admitted = gateway.reserve(self.credential, self.payload(73))
+        self.assertEqual(
+            ("reserved", None, "reserved"),
+            (admitted.outcome, admitted.reason, admitted.state),
+        )
+        self.assertIsNotNone(admitted.reservation)
+        self.assertEqual(
+            "reserved",
+            gateway.reserve(self.credential, self.payload(74)).outcome,
+        )
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM requests WHERE state <> 'released'"
+            ).fetchone()[0]
+        self.assertEqual(2, count)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(0, self.upstream.calls)
+
+    def test_free_account_request_limit_denies_without_row_or_call(self) -> None:
+        gateway = self.make_free_gateway(account_limit=2, request_limit=10)
+        self.seed(gateway)
+        for number in (200, 201):
+            admitted = gateway.reserve(self.credential, self.payload(number))
+            self.assertEqual("reserved", admitted.outcome)
+            self.assertIsNotNone(admitted.reservation)
+
+        denied = gateway.reserve(self.credential, self.payload(202))
+        self.assertEqual(
+            ("denied", "request_limit_exceeded", None),
+            (denied.outcome, denied.reason, denied.state),
+        )
+        self.assertIsNone(denied.reservation)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(202)))
+        self.assertEqual(0, self.upstream.calls)
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+        replay = gateway.reserve(self.credential, self.payload(200))
+        self.assertEqual(("duplicate", "reserved"), (replay.outcome, replay.state))
+        self.assertIsNone(replay.reservation)
+
+    def test_free_duplicate_and_conflict_at_ceiling_admit_no_new_row(self) -> None:
+        gateway = self.make_free_gateway(
+            account_limit=1,
+            request_limit=1,
+            upstream=CountingUpstream(usage_units=0),
+        )
+        self.seed(gateway)
+        first = gateway.reserve(self.credential, self.payload(203))
+        self.assertEqual("reserved", first.outcome)
+
+        duplicate = gateway.reserve(self.credential, self.payload(203))
+        self.assertEqual(
+            ("duplicate", "reserved"), (duplicate.outcome, duplicate.state)
+        )
+        conflict = gateway.reserve(
+            self.credential,
+            self.payload(203, text="changed synthetic text"),
+        )
+        self.assertEqual(
+            ("conflict", "request_id_conflict"),
+            (conflict.outcome, conflict.reason),
+        )
+        self.assertIsNone(conflict.reservation)
+
+        denied = gateway.reserve(self.credential, self.payload(204))
+        self.assertEqual("request_limit_exceeded", denied.reason)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(204)))
+        self.assertEqual(0, self.upstream.calls)
+
+        claimed = gateway.claim(self.credential, first.reservation)
+        self.assertEqual(
+            ("dispatched", "settled", 0),
+            (claimed.outcome, claimed.state, claimed.usage_units),
+        )
+        settled_duplicate = gateway.reserve(self.credential, self.payload(203))
+        self.assertEqual(
+            ("duplicate", "settled"),
+            (settled_duplicate.outcome, settled_duplicate.state),
+        )
+        still_denied = gateway.reserve(self.credential, self.payload(205))
+        self.assertEqual("request_limit_exceeded", still_denied.reason)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(205)))
+
+    def test_free_account_ceiling_is_isolated_per_account(self) -> None:
+        gateway = self.make_free_gateway(account_limit=1, request_limit=10)
+        other_credential = "cred-beta-0000-0001"
+        other_account = "acct-beta-0001"
+        self.seed(gateway)
+        self.seed(
+            gateway,
+            credential=other_credential,
+            account=other_account,
+        )
+
+        left = gateway.reserve(self.credential, self.payload(206))
+        self.assertEqual("reserved", left.outcome)
+        left_denied = gateway.reserve(self.credential, self.payload(207))
+        self.assertEqual(
+            ("denied", "request_limit_exceeded"),
+            (left_denied.outcome, left_denied.reason),
+        )
+        right = gateway.reserve(other_credential, self.payload(208))
+        self.assertEqual("reserved", right.outcome)
+        self.assertEqual(0, self.upstream.calls)
+
+    def test_free_global_ceiling_spans_accounts_with_one_refusal_reason(self) -> None:
+        gateway = self.make_free_gateway(account_limit=5, request_limit=2)
+        other_credential = "cred-beta-0000-0002"
+        other_account = "acct-beta-0002"
+        self.seed(gateway)
+        self.seed(
+            gateway,
+            credential=other_credential,
+            account=other_account,
+        )
+
+        left = gateway.reserve(self.credential, self.payload(209))
+        right = gateway.reserve(other_credential, self.payload(210))
+        self.assertEqual("reserved", left.outcome)
+        self.assertEqual("reserved", right.outcome)
+
+        denied = gateway.reserve(self.credential, self.payload(211))
+        self.assertEqual(
+            ("denied", "request_limit_exceeded", None),
+            (denied.outcome, denied.reason, denied.state),
+        )
+        self.assertIsNone(denied.reservation)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(211)))
+        self.assertIsNone(gateway.inspect_request(other_account, self.rid(211)))
+        self.assertEqual(0, self.upstream.calls)
+
+    def test_free_request_ceiling_persists_across_reopen_and_release_frees_slot(
+        self,
+    ) -> None:
+        gateway = self.make_free_gateway(
+            account_limit=2,
+            request_limit=2,
+            upstream=CountingUpstream(usage_units=0),
+        )
+        self.seed(gateway)
+        first = gateway.reserve(self.credential, self.payload(212))
+        second = gateway.reserve(self.credential, self.payload(213))
+        self.assertEqual("reserved", first.outcome)
+        self.assertEqual("reserved", second.outcome)
+
+        reopened = self.make_free_gateway(
+            account_limit=2,
+            request_limit=2,
+            upstream=CountingUpstream(usage_units=0),
+        )
+        denied = reopened.reserve(self.credential, self.payload(214))
+        self.assertEqual("request_limit_exceeded", denied.reason)
+        self.assertIsNone(reopened.inspect_request(self.account, self.rid(214)))
+
+        claimed = reopened.claim(self.credential, second.reservation)
+        self.assertEqual(
+            ("dispatched", "settled", 0),
+            (claimed.outcome, claimed.state, claimed.usage_units),
+        )
+        replay = reopened.reserve(self.credential, self.payload(213))
+        self.assertEqual(("duplicate", "settled"), (replay.outcome, replay.state))
+
+        self.clock.advance(61)
+        self.assertEqual(1, reopened.sweep_expired())
+        self.assertEqual(
+            "released",
+            reopened.inspect_request(self.account, self.rid(212))["state"],
+        )
+        fresh = reopened.reserve(self.credential, self.payload(215))
+        self.assertEqual("reserved", fresh.outcome)
+        denied_again = reopened.reserve(self.credential, self.payload(216))
+        self.assertEqual("request_limit_exceeded", denied_again.reason)
+        self.assertIsNone(reopened.inspect_request(self.account, self.rid(216)))
+
+    def test_free_released_row_frees_one_slot_but_settled_does_not(
+        self,
+    ) -> None:
+        gateway = self.make_free_gateway(
+            account_limit=2,
+            request_limit=2,
+            upstream=CountingUpstream(usage_units=0),
+        )
+        self.seed(gateway)
+        abandoned = gateway.reserve(self.credential, self.payload(215))
+        settled = gateway.reserve(self.credential, self.payload(216))
+        self.assertEqual("reserved", abandoned.outcome)
+        self.assertEqual("reserved", settled.outcome)
+
+        claimed = gateway.claim(self.credential, settled.reservation)
+        self.assertEqual(
+            ("dispatched", "settled", 0),
+            (claimed.outcome, claimed.state, claimed.usage_units),
+        )
+        denied = gateway.reserve(self.credential, self.payload(217))
+        self.assertEqual("request_limit_exceeded", denied.reason)
+
+        self.clock.advance(61)
+        self.assertEqual(1, gateway.sweep_expired())
+        self.assertEqual(
+            "released",
+            gateway.inspect_request(self.account, self.rid(215))["state"],
+        )
+        fresh = gateway.reserve(self.credential, self.payload(218))
+        self.assertEqual("reserved", fresh.outcome)
+        denied_again = gateway.reserve(self.credential, self.payload(219))
+        self.assertEqual("request_limit_exceeded", denied_again.reason)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(219)))
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(217)))
+
+    def test_free_uncertain_and_zero_reconciliation_consume_slots(self) -> None:
+        upstream = CountingUpstream(usage_units=None)
+        gateway = self.make_free_gateway(
+            account_limit=1,
+            request_limit=1,
+            upstream=upstream,
+        )
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(220))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual(("uncertain", "uncertain"), (claimed.outcome, claimed.state))
+        denied = gateway.reserve(self.credential, self.payload(221))
+        self.assertEqual("request_limit_exceeded", denied.reason)
+
+        reconciled = gateway.reconcile_uncertain(self.account, self.rid(220), 0)
+        self.assertEqual(
+            ("reconciled", "settled", 0),
+            (reconciled.outcome, reconciled.state, reconciled.settled_units),
+        )
+        denied_again = gateway.reserve(self.credential, self.payload(222))
+        self.assertEqual("request_limit_exceeded", denied_again.reason)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(221)))
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(222)))
+        self.assertEqual(1, upstream.calls)
+
+    def test_free_dispatched_hold_consumes_a_slot(self) -> None:
+        def fault(stage: str) -> None:
+            if stage == "settlement.before_commit":
+                raise StoreFailure(stage)
+
+        gateway = self.make_free_gateway(
+            account_limit=1,
+            request_limit=1,
+            upstream=CountingUpstream(usage_units=0),
+            fault_hook=fault,
+        )
+        self.seed(gateway)
+        reserved = gateway.reserve(self.credential, self.payload(223))
+        claimed = gateway.claim(self.credential, reserved.reservation)
+        self.assertEqual(("uncertain", "dispatched"), (claimed.outcome, claimed.state))
+        denied = gateway.reserve(self.credential, self.payload(224))
+        self.assertEqual("request_limit_exceeded", denied.reason)
+        self.assertIsNone(gateway.inspect_request(self.account, self.rid(224)))
+
+    def test_concurrent_distinct_free_reserves_serialize_at_request_ceiling(
+        self,
+    ) -> None:
+        gateway = self.make_free_gateway(account_limit=2, request_limit=2)
+        self.seed(gateway)
+        numbers = (225, 226, 227, 228)
+        results = self.race(
+            *(
+                lambda number=number: gateway.reserve(
+                    self.credential, self.payload(number)
+                )
+                for number in numbers
+            )
+        )
+        admitted = [result for result in results if result.outcome == "reserved"]
+        denied = [result for result in results if result.outcome == "denied"]
+        self.assertEqual(2, len(admitted))
+        self.assertEqual(
+            [], [result for result in results if result.outcome == "duplicate"]
+        )
+        self.assertEqual(2, len(denied))
+        for result in denied:
+            self.assertEqual("request_limit_exceeded", result.reason)
+            self.assertIsNone(result.reservation)
+        self.assertEqual(0, self.upstream.calls)
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM requests WHERE state <> 'released'"
+            ).fetchone()[0]
+        self.assertEqual(2, count)
+        admitted_numbers = {result.reservation.request_id for result in admitted}
+        for number in numbers:
+            row = gateway.inspect_request(self.account, self.rid(number))
+            if self.rid(number) in admitted_numbers:
+                self.assertEqual("reserved", row["state"])
+            else:
+                self.assertIsNone(row)
 
     def test_reservation_repr_does_not_echo_prompt_or_token(self) -> None:
         reservation = Reservation(

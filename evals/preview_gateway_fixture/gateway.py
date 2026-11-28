@@ -189,6 +189,8 @@ class Gateway:
         prices: Mapping[str, int],
         reservation_ttl_seconds: int = 60,
         allow_positive_prices: bool = True,
+        free_account_request_limit: int | None = None,
+        free_global_request_limit: int | None = None,
         fault_hook: Callable[[str], None] | None = None,
     ) -> None:
         if not isinstance(secret, bytes) or len(secret) < 16:
@@ -210,6 +212,28 @@ class Gateway:
             )
         if not isinstance(allow_positive_prices, bool):
             raise TypeError("allow_positive_prices must be a boolean")
+        if allow_positive_prices:
+            if (
+                free_account_request_limit is not None
+                or free_global_request_limit is not None
+            ):
+                raise ValueError(
+                    "free request limits require allow_positive_prices=False"
+                )
+        else:
+            for name, value in (
+                ("free_account_request_limit", free_account_request_limit),
+                ("free_global_request_limit", free_global_request_limit),
+            ):
+                if value is None:
+                    raise ValueError(
+                        "free-only mode requires both free_account_request_limit "
+                        "and free_global_request_limit"
+                    )
+                if type(value) is not int or not 1 <= value <= _SQLITE_MAX_INT - 1:
+                    raise ValueError(
+                        f"{name} must be a positive SQLite integer below the maximum"
+                    )
         if not isinstance(prices, Mapping):
             raise TypeError("prices must be a mapping")
         if fault_hook is not None and not callable(fault_hook):
@@ -231,6 +255,8 @@ class Gateway:
         self._prices = validated_prices
         self._reservation_ttl_seconds = reservation_ttl_seconds
         self._allow_positive_prices = allow_positive_prices
+        self._free_account_request_limit = free_account_request_limit
+        self._free_global_request_limit = free_global_request_limit
         self._fault_hook = fault_hook
         self._init_schema()
 
@@ -573,6 +599,9 @@ class Gateway:
             ):
                 self._rollback(connection)
                 return self._reserve_denial("budget_exceeded")
+            if self._exceeds_free_request_ceiling(connection, account["account_id"]):
+                self._rollback(connection)
+                return self._reserve_denial("request_limit_exceeded")
 
             connection.execute(
                 """
@@ -1042,6 +1071,50 @@ class Gateway:
         if not self._allow_positive_prices and price > 0:
             return "price_not_free"
         return None
+
+    def _exceeds_free_request_ceiling(
+        self,
+        connection: sqlite3.Connection,
+        account_id: str,
+    ) -> bool:
+        """Count committed non-released rows plus the inserted candidate.
+
+        Released rows are the only rows that stop consuming a request slot;
+        reserved, dispatched, settled and uncertain rows all count. The
+        subqueries count at most ``limit + 1`` matching rows, but may scan
+        released rows, so this is for a trial-sized fixture store. The caller
+        runs this inside the same ``BEGIN IMMEDIATE`` transaction that inserted
+        the candidate, so denial rolls it back and leaves no row or dispatch.
+        """
+        account_limit = self._free_account_request_limit
+        request_limit = self._free_global_request_limit
+        if account_limit is None or request_limit is None:
+            return False
+        row = connection.execute(
+            """
+            SELECT
+                (
+                    SELECT COUNT(*) FROM (
+                        SELECT 1 FROM requests
+                        WHERE account_id = ? AND state <> 'released'
+                        LIMIT ?
+                    )
+                ) AS account_count,
+                (
+                    SELECT COUNT(*) FROM (
+                        SELECT 1 FROM requests
+                        WHERE state <> 'released'
+                        LIMIT ?
+                    )
+                ) AS request_count
+            """,
+            (account_id, account_limit + 1, request_limit + 1),
+        ).fetchone()
+        if row is None:
+            raise sqlite3.DatabaseError("request ceiling probe returned no row")
+        return (
+            row["account_count"] > account_limit or row["request_count"] > request_limit
+        )
 
     def _release_reserved(
         self,

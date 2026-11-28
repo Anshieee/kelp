@@ -16,6 +16,40 @@ python3 -B -m unittest discover -s evals/preview_gateway_fixture \
   -p 'test_gateway.py' -v
 ```
 
+## Free-only request ceilings
+
+`allow_positive_prices=False` is free-only mode. A zero price reserves zero
+monetary units, so spend limits cannot bound the call count. Free-only mode
+therefore requires both `free_account_request_limit` and
+`free_global_request_limit` as explicit positive exact integers (booleans and
+non-integers are rejected) no greater than `2**63 - 2`. Supplying only one cap,
+or supplying either cap with `allow_positive_prices=True`, raises `ValueError`
+instead of half-applying a policy. Paid mode is unchanged.
+
+Inside `Gateway.reserve`, after duplicate/conflict handling and the monetary
+checks, and before the commit of the existing `BEGIN IMMEDIATE` transaction,
+the gateway counts committed request rows that are not `released`. That count
+includes the just-inserted candidate and covers `reserved`, `dispatched`,
+`settled` and `uncertain` rows. A `released` row is the only row that frees a
+request slot, because release happens only before dispatch. Each count stops
+after `limit + 1` matching rows, so the probe's returned count is bounded by
+the configured cap rather than the total store size. A count above either
+ceiling denies the reservation with the single fixed reason
+`request_limit_exceeded` and rolls back the candidate, leaving no request row
+and no upstream call. Equivalent retries and
+conflicting request ids still return `duplicate` or `conflict` at the ceiling
+instead of creating new work, and a zero-unit settlement or a reconciliation to
+zero still consumes its slot. Request rows are persisted, so a reopened gateway
+with the same limits counts prior admissions and denials identically.
+
+The limits are constructor policy fixed for the lifecycle of one fixture
+database; they are not persisted in the database, reopening with different
+limits is not guarded, and the fixture promises no behavior for that case. The
+ceilings are not a time-window or concurrency rate limit, do not bound the
+number of dispatches already admitted under an earlier policy, and do not
+enforce an upstream route. This remains a trial-sized offline proof, not a
+production quota service.
+
 A passing fixture does not establish production readiness, provider
 retention, live model pricing, streamed transport correctness, or safety
 under an externally shared database. The live OpenRouter trial is separate,
