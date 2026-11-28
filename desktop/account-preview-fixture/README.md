@@ -75,10 +75,13 @@ It supplies independently generated inference capabilities from the
 issuer's session record, not browser access or refresh tokens. The signed-in
 ungranted account must reach worker admission and cause no fake upstream
 dispatch; the granted account must stream through the filter and settle
-once. An equivalent retry must not dispatch again. After that same worker
-exits, the test reopens its finalized filtered transcript at a cursor and
-rejects replay with the wrong scope, including from the signed-in ungranted
-account. It does not test live resume, active revocation, crash recovery, or
+once. An equivalent retry must not dispatch again. A second request is
+cancelled after its first partial reply: the worker must report a
+cancelled terminal, not success, and an equivalent retry must not
+dispatch again. After that same worker exits, the test reopens the first
+request's finalized filtered transcript at a cursor and rejects replay
+with the wrong scope, including from the signed-in ungranted account.
+It does not test live resume, active revocation, crash recovery, or
 production account-to-chat integration.
 
 The separate test-only `stream_boundary/replay_journal.rs` writes one

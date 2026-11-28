@@ -28,6 +28,8 @@ const PREVIEW_REPLAY_DIR: &str = "/work/preview-replay";
 const PREVIEW_LAUNCH: &str = "combined-preview-fixture-launch";
 const PREVIEW_REQUEST: &str = "550e8400-e29b-41d4-a716-446655440020";
 const PREVIEW_PROBE: &str = "550e8400-e29b-41d4-a716-446655440021";
+const PREVIEW_CANCEL_REQUEST: &str = "550e8400-e29b-41d4-a716-446655440023";
+const PREVIEW_PARTIAL: &str = "Hello, ";
 
 // These are intentionally the only diagnostics crossing the adapter. Do not
 // derive Debug for command structs or responses that can contain frame bodies.
@@ -408,10 +410,10 @@ pub(crate) fn verify_bound_preview_round_trip(
     worker
         .infer(granted.credential, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "granted infer command")?;
-    let partial = [Event::Text("Hello, ".to_owned())];
-    expect_delta(&mut worker, &partial, "Hello, ")?;
+    let partial = [Event::Text(PREVIEW_PARTIAL.to_owned())];
+    expect_delta(&mut worker, &partial, PREVIEW_PARTIAL)?;
     worker.control(false).map_err(|_| "continue at barrier")?;
-    expect_delta(&mut worker, &partial, "Hello, ")?; // The first fragment must not reach any sink.
+    expect_delta(&mut worker, &partial, PREVIEW_PARTIAL)?; // The first fragment must not reach any sink.
     let filtered = [partial[0].clone(), Event::Text("[filtered]".to_owned())];
     expect_delta(&mut worker, &filtered, "Hello, [filtered]")?;
     if !matches!(worker.next(), Ok(Observation::Result(Status::Settled, 1))) {
@@ -441,11 +443,39 @@ pub(crate) fn verify_bound_preview_round_trip(
         .infer(granted.credential, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "equivalent retry command")?;
     expect_no_dispatch(&mut worker, Status::Duplicate, 1)?;
+
+    worker
+        .infer(granted.credential, PREVIEW_CANCEL_REQUEST, PROMPT)
+        .map_err(|_| "cancellation infer command")?;
+    expect_delta(&mut worker, &partial, PREVIEW_PARTIAL)?;
+    worker.control(true).map_err(|_| "cancel at barrier")?;
+    // The frozen worker emits Cancelled only after the uncertain accounting
+    // state is committed. Check through the protocol, not the worker database.
+    expect_cancelled(&mut worker)?;
+    worker
+        .infer(granted.credential, PREVIEW_CANCEL_REQUEST, PROMPT)
+        .map_err(|_| "cancelled request retry command")?;
+    expect_no_dispatch(&mut worker, Status::Duplicate, 2)?;
+
     worker.shutdown().map_err(|_| "clean worker EOF and exit")?;
 
     // Reopen the finalized snapshot only after clean exit; this is neither
     // in-flight resume nor crash recovery and does not start another worker.
     verify_finalized_preview_replay(replay_dir, granted.account_id, denied.account_id)
+}
+
+fn expect_cancelled(worker: &mut Worker) -> Result<(), &'static str> {
+    if !matches!(worker.next(), Ok(Observation::Result(Status::Cancelled, 2))) {
+        return Err("expected cancelled with two sends");
+    }
+    expect_sinks(
+        &worker.protocol.stream,
+        &[
+            Event::Text(PREVIEW_PARTIAL.to_owned()),
+            Event::Terminal(Terminal::Cancelled),
+        ],
+        PREVIEW_PARTIAL,
+    )
 }
 
 fn expect_no_dispatch(worker: &mut Worker, status: Status, sends: u64) -> Result<(), &'static str> {
@@ -475,14 +505,18 @@ fn verify_finalized_preview_replay(
         Scope::new(account, launch, request).map_err(|_| "invalid fixture replay scope")
     };
     let matching = scope(granted_account, PREVIEW_LAUNCH, PREVIEW_REQUEST)?;
+    let expected = [
+        Event::Text(PREVIEW_PARTIAL.to_owned()),
+        Event::Text("[filtered]".to_owned()),
+        Event::Terminal(Terminal::Success),
+    ];
+    let full = replay_journal::replay(dir, matching, 0).map_err(|_| "reopen finalized preview")?;
+    if full != expected {
+        return Err("unexpected finalized preview replay");
+    }
     let suffix =
-        replay_journal::replay(dir, matching, CURSOR).map_err(|_| "reopen finalized preview")?;
-    if suffix
-        != [
-            Event::Text("[filtered]".to_owned()),
-            Event::Terminal(Terminal::Success),
-        ]
-    {
+        replay_journal::replay(dir, matching, CURSOR).map_err(|_| "resume finalized preview")?;
+    if suffix != expected[CURSOR..] {
         return Err("unexpected finalized preview replay suffix");
     }
 

@@ -3,6 +3,8 @@ use crate::stream_boundary::{Event, CANARY};
 
 #[test]
 fn finalized_replay_requires_rejection_of_the_ungranted_account() {
+    use ring::rand::{SecureRandom, SystemRandom};
+
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -10,16 +12,29 @@ fn finalized_replay_requires_rejection_of_the_ungranted_account() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("kelp-preview-replay-{}", std::process::id()));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("private replay scratch directory");
-    let scratch = Scratch(dir);
+    let scratch = {
+        let random = SystemRandom::new();
+        let parent = env::temp_dir();
+        (0..8)
+            .find_map(|_| {
+                let mut bytes = [0; 16];
+                random.fill(&mut bytes).expect("replay scratch randomness");
+                let path = parent.join(format!(
+                    "kelp-preview-replay-{:032x}",
+                    u128::from_be_bytes(bytes)
+                ));
+                match fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => Some(Scratch(path)),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                    Err(_) => panic!("create private replay scratch directory"),
+                }
+            })
+            .expect("replay scratch directory name retries exhausted")
+    };
     let granted = "account-granted";
     let scope = replay_journal::Scope::new(granted, PREVIEW_LAUNCH, PREVIEW_REQUEST).unwrap();
     let mut stream = StreamBoundary::default();
-    stream.push_delta("Hello, ");
+    stream.push_delta(PREVIEW_PARTIAL);
     stream.push_delta(CANARY);
     stream.finish(Terminal::Success);
     replay_journal::store(&scratch.0, scope, &stream).expect("store finalized synthetic snapshot");
@@ -33,6 +48,19 @@ fn finalized_replay_requires_rejection_of_the_ungranted_account() {
     assert_eq!(
         verify_finalized_preview_replay(&scratch.0, granted, granted),
         Err("expected replay rejection for ungranted account")
+    );
+
+    // Recreate a valid snapshot with the same scope and suffix but a
+    // different first event. Suffix replay alone would miss the change.
+    fs::remove_file(scratch.0.join("replay.snapshot")).expect("remove synthetic snapshot");
+    let mut changed = StreamBoundary::default();
+    changed.push_delta("A different fictional first event.");
+    changed.push_delta(CANARY);
+    changed.finish(Terminal::Success);
+    replay_journal::store(&scratch.0, scope, &changed).expect("store replacement test snapshot");
+    assert_eq!(
+        verify_finalized_preview_replay(&scratch.0, granted, "account-ungranted"),
+        Err("unexpected finalized preview replay")
     );
 }
 
@@ -296,6 +324,50 @@ fn continued_worker(suffix: &[u8]) -> (Worker, io::PipeWriter, io::PipeWriter) {
     assert!(matches!(worker.next(), Ok(Observation::Delta)));
     assert!(worker.buffered.starts_with(SETTLED));
     (worker, stdout, stderr)
+}
+
+#[test]
+fn bound_cancellation_rejects_wrong_terminal_extra_send_and_extra_text() {
+    const SECOND_CANCELLED: &[u8] =
+        b"{\"v\":1,\"type\":\"result\",\"code\":\"cancelled\",\"fake_sends\":2}\n";
+    const FAILURE: Result<(), &str> = Err("expected cancelled with two sends");
+    for (case, wire, expected) in [
+        ("cancelled", SECOND_CANCELLED.to_vec(), Ok(())),
+        (
+            "wrong terminal",
+            b"{\"v\":1,\"type\":\"result\",\"code\":\"uncertain\",\"fake_sends\":2}\n".to_vec(),
+            FAILURE,
+        ),
+        (
+            "extra send",
+            b"{\"v\":1,\"type\":\"result\",\"code\":\"cancelled\",\"fake_sends\":3}\n".to_vec(),
+            FAILURE,
+        ),
+        (
+            "delta before terminal",
+            [FIRST, SECOND_CANCELLED].concat(),
+            FAILURE,
+        ),
+        (
+            "delta after terminal",
+            [SECOND_CANCELLED, FIRST].concat(),
+            FAILURE,
+        ),
+    ] {
+        let (mut worker, mut stdout, _stderr) = continued_worker(b"");
+        assert!(matches!(
+            worker.next(),
+            Ok(Observation::Result(Status::Settled, 1))
+        ));
+        worker.protocol.infer().expect("fresh infer");
+        stdout.write_all(FIRST).expect("queue ordinary partial");
+        assert!(matches!(worker.next(), Ok(Observation::Delta)));
+        worker.protocol.control(true).expect("cancel at barrier");
+        stdout
+            .write_all(&wire)
+            .expect("queue cancellation response");
+        assert_eq!(expect_cancelled(&mut worker), expected, "{case}");
+    }
 }
 
 #[test]
