@@ -3,9 +3,10 @@
 //! They cover the substantive invariants that do not need a webview: exact
 //! invoke routing and denial, the cheap status/lease state machine, the quit
 //! completion order, bounded start error mapping, the production "no provider
-//! access" refusal, and the structural no-environment-authority constraint.
-//! The real extracted-package acceptance lives in `local_runtime/tests.rs`
-//! behind an ignored exact-fixture test.
+//! access" refusal, the structural no-environment-authority constraint, and
+//! the ignored exact-fixture test for the verified admission join through
+//! `SetupDesktop::decide`. The runtime lifecycle acceptance lives in
+//! `local_runtime/tests.rs` and also requires the extracted package.
 
 use super::*;
 
@@ -409,6 +410,154 @@ fn production_admission_refuses_before_validating_the_local_data_root() {
         Path::new("relative-local-data-root"),
     );
     assert_eq!(result.err(), Some(SetupStatus::ModelAccessUnavailable));
+}
+
+/// Exact-fixture acceptance for the verified admission join: the real
+/// `SetupDesktop::decide` path, the compiled manifest pin, the real
+/// `SetupFlow`, and the production `start_local_session`/`admit_and_launch`
+/// denial. The only input is a previously extracted read-only resource root
+/// named by `KELP_TEST_BUNDLED_RUNTIME_DIR`; there is no injected verifier,
+/// synthetic provider, sidecar spawn, or GUI/window.
+///
+/// Ignored by default because the stage is external. The exact invocation fails
+/// closed when the variable is absent, relative, or does not match the
+/// compiled pin; it never silently skips.
+#[test]
+#[ignore = "requires KELP_TEST_BUNDLED_RUNTIME_DIR=<read-only extracted resource root>"]
+fn verified_desktop_local_action_uses_production_admission() {
+    fn expect_status(outcome: SetupOutcome<LocalSession>, context: &str) -> SetupStatus {
+        match outcome {
+            SetupOutcome::Status(status) => status,
+            SetupOutcome::Local(_) => panic!("{context} unexpectedly started a Local session"),
+            SetupOutcome::Hosted => panic!("{context} unexpectedly returned Hosted"),
+        }
+    }
+
+    let root = std::env::var_os("KELP_TEST_BUNDLED_RUNTIME_DIR").unwrap_or_else(|| {
+        panic!(
+            "KELP_TEST_BUNDLED_RUNTIME_DIR must name the extracted resource root; \
+             this ignored test fails closed instead of skipping"
+        )
+    });
+    let root = PathBuf::from(root);
+    assert!(root.is_absolute(), "runtime fixture root must be absolute");
+
+    // The compiled pin, never a test-supplied digest, must verify the stage.
+    let interpreter = crate::bundled_runtime::verify_resource_dir(&root, BUNDLED_MANIFEST_PIN)
+        .expect("the exact bundled runtime fixture must verify against the compiled pin");
+    assert_eq!(
+        interpreter,
+        root.join("brain/linux-x86_64/bin/python3.12"),
+        "verification must return the packaged interpreter"
+    );
+
+    // The staged tree is mounted read-only. Opening the existing manifest for
+    // writing proves that without creating or modifying anything.
+    let manifest = root.join("brain/linux-x86_64/runtime-manifest.json");
+    let error = fs::OpenOptions::new()
+        .write(true)
+        .open(&manifest)
+        .expect_err("the staged runtime fixture must be mounted read-only");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(libc::EROFS),
+        "the fixture must be on a read-only filesystem: {error}"
+    );
+
+    let dir = TempDir::new("verified admission");
+    let config = dir.path().join("config");
+    let data = dir.path().join("data");
+    // Mirror the production startup probe: initial verification happens once
+    // through the same helper, and every action must resolve and reverify
+    // the current resource root.
+    let verified_initial = verify_runtime_root(Some(&root)).is_ok();
+    assert!(
+        verified_initial,
+        "the fixture must pass the production startup probe"
+    );
+    let selected_root = Arc::new(Mutex::new(root.clone()));
+    let resolver_root = Arc::clone(&selected_root);
+    let state = SetupDesktop::new(
+        Box::new(move || Some(resolver_root.lock().expect("resolver lock").clone())),
+        Vec::new(),
+        verified_initial,
+    );
+    state.apply_paths(Some(config.clone()), Some(data.clone()));
+    assert_eq!(state.status(), SetupStatus::Starting);
+
+    let assert_no_marker_or_data = |context: &str| {
+        let mut entries: Vec<_> = fs::read_dir(&config)
+            .expect("config directory")
+            .map(|entry| entry.expect("config entry").file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("local-setup.lock")],
+            "{context}: only the launch lock may exist, with no marker or temp file"
+        );
+        match fs::symlink_metadata(&data) {
+            Err(error) => assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "{context}: local data root must stay absent: {error}"
+            ),
+            Ok(_) => panic!("{context}: local data root must not be created"),
+        }
+    };
+
+    // Fresh first run: verification succeeds, the store opens empty, and the
+    // surface is offered the first-run choice.
+    assert_eq!(
+        expect_status(state.decide(SetupAction::Inspect), "fresh Inspect"),
+        SetupStatus::Choose
+    );
+    assert_no_marker_or_data("fresh Inspect");
+
+    // First Local choice reaches the production admission seam and is denied.
+    assert_eq!(
+        expect_status(state.decide(SetupAction::ChooseLocal), "ChooseLocal"),
+        SetupStatus::ModelAccessUnavailable
+    );
+    assert_no_marker_or_data("ChooseLocal");
+
+    // Retry must not reuse the previously verified interpreter.
+    let empty_root = dir.path().join("empty-resources");
+    fs::create_dir(&empty_root).expect("create empty resource root");
+    *selected_root.lock().expect("resolver lock") = empty_root;
+    assert_eq!(
+        expect_status(
+            state.decide(SetupAction::Retry),
+            "Retry with missing runtime"
+        ),
+        SetupStatus::RuntimeInvalid
+    );
+    assert_no_marker_or_data("Retry with missing runtime");
+
+    // Restoring the pinned root lets Retry reach the same admission callback.
+    *selected_root.lock().expect("resolver lock") = root;
+    assert_eq!(
+        expect_status(state.decide(SetupAction::Retry), "Retry after restore"),
+        SetupStatus::ModelAccessUnavailable
+    );
+    assert_no_marker_or_data("Retry after restore");
+
+    // Explicit Hosted still bypasses Local admission, even after a denied Local
+    // intent, and neither writes nor consumes Local state.
+    match state.decide(SetupAction::UseHosted) {
+        SetupOutcome::Hosted => {}
+        SetupOutcome::Status(status) => panic!("explicit Hosted was refused with {status:?}"),
+        SetupOutcome::Local(_) => panic!("explicit Hosted must not start a Local session"),
+    }
+    assert_no_marker_or_data("UseHosted");
+    assert_eq!(
+        expect_status(
+            state.decide(SetupAction::Retry),
+            "Retry after Hosted decision"
+        ),
+        SetupStatus::ModelAccessUnavailable
+    );
+    assert_no_marker_or_data("Retry after Hosted decision");
 }
 
 #[test]

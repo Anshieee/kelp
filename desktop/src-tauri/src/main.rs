@@ -13,6 +13,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod account_session;
 mod bridge;
 #[cfg(all(
     any(test, feature = "bundled-runtime"),
