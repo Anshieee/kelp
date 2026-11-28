@@ -1,0 +1,812 @@
+//! Private protocol adapter for the frozen Python stdio fixture. Not a production transport.
+
+use super::{StreamBoundary, Terminal};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const FRAME_LIMIT: usize = 16 * 1024; // Includes the trailing LF.
+const EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
+const CLEANUP_LIMIT: Duration = Duration::from_millis(100);
+const PYTHON: &str = "/usr/bin/python3";
+const WORKER: &str = "/fixture/worker/stream_worker.py";
+const GATEWAY: &str = "/fixture/worker/gateway.py";
+const WORK_DIR: &str = "/work/worker";
+const HOME: &str = "/work/home";
+
+// These are intentionally the only diagnostics crossing the adapter. Do not
+// derive Debug for command structs or responses that can contain frame bodies.
+#[derive(Debug)]
+enum Fault {
+    Isolation,
+    Frame,
+    Phase,
+    Deadline,
+    Io,
+    Eof,
+    Stderr,
+    Worker,
+    Cleanup,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Frame {
+    Ready {
+        v: u8,
+        fake_sends: u64,
+    },
+    Delta {
+        v: u8,
+        text: String,
+    },
+    Result {
+        v: u8,
+        #[serde(deserialize_with = "string_enum")]
+        code: Status,
+        fake_sends: u64,
+        #[serde(default, deserialize_with = "present_units")]
+        usage_units: Option<u64>,
+    },
+    Error {
+        v: u8,
+        #[serde(deserialize_with = "string_enum")]
+        code: ErrorCode,
+        fake_sends: u64,
+    },
+}
+
+fn string_enum<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    // Serde enums otherwise accept an externally tagged object as well as a string.
+    let name = String::deserialize(input)?;
+    T::deserialize(serde::de::value::StringDeserializer::new(name))
+}
+
+fn present_units<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(input).map(Some) // Explicit null is not equivalent to absent.
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    PreviewNotEnabled,
+    InvalidCredential,
+    InvalidPayload,
+    UnsupportedModel,
+    BudgetExceeded,
+    StoreFailure,
+    Denied,
+    Duplicate,
+    RequestIdConflict,
+    Settled,
+    Uncertain,
+    Cancelled,
+    InputEof, // Recognized on the wire, but EOF is not sent during an active exchange.
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ErrorCode {
+    InvalidFrame,
+    InvalidPhase,
+    AccountingUncertain,
+    WorkerFailure,
+}
+
+fn parse_frame(wire: &[u8]) -> Result<Frame, Fault> {
+    let body = wire.strip_suffix(b"\n").ok_or(Fault::Frame)?;
+    if wire.len() > FRAME_LIMIT
+        || body.ends_with(b"\r")
+        || body.contains(&b'\n')
+        || body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
+    {
+        return Err(Fault::Frame);
+    }
+    // Deserialize to typed fields directly, not to Value (which loses
+    // duplicate keys before validation).
+    let frame = serde_json::from_slice(body).map_err(|_| Fault::Frame)?;
+    let v = match &frame {
+        Frame::Result {
+            v,
+            code,
+            usage_units,
+            ..
+        } => {
+            if (*code == Status::Settled) != usage_units.is_some() {
+                return Err(Fault::Frame);
+            }
+            *v
+        }
+        Frame::Delta { v, text } if !text.is_empty() => *v,
+        Frame::Delta { .. } => return Err(Fault::Frame),
+        Frame::Ready { v, .. } | Frame::Error { v, .. } => *v,
+    };
+    if v != 1 {
+        return Err(Fault::Frame);
+    }
+    Ok(frame)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum CommandFrame<'a> {
+    Setup {
+        v: u8,
+        accounts: &'a [Account<'a>; 2],
+    },
+    Infer {
+        v: u8,
+        credential: &'a str,
+        payload: Payload<'a>,
+    },
+    Continue {
+        v: u8,
+    },
+    Cancel {
+        v: u8,
+    },
+}
+
+#[derive(Serialize)]
+struct Account<'a> {
+    account_id: &'a str,
+    credential: &'a str,
+    expires_at: i64,
+    granted: bool,
+}
+
+#[derive(Serialize)]
+struct Payload<'a> {
+    request_id: &'a str,
+    model: &'static str,
+    text: &'a str,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    New,
+    AwaitingReady,
+    Idle,
+    First,
+    Barrier,
+    Continued(u8),
+    Cancelling,
+    Closed,
+}
+
+enum Observation {
+    Ready,
+    Delta,
+    Result(Status, u64),
+}
+
+#[derive(Default)]
+struct Protocol {
+    phase: Phase,
+    sends: u64,
+    stream: StreamBoundary,
+}
+
+impl Protocol {
+    fn advance(&mut self, from: Phase, to: Phase) -> Result<(), Fault> {
+        if self.phase != from {
+            return Err(Fault::Phase);
+        }
+        self.phase = to;
+        Ok(())
+    }
+
+    fn setup(&mut self) -> Result<(), Fault> {
+        self.advance(Phase::New, Phase::AwaitingReady)
+    }
+
+    fn infer(&mut self) -> Result<(), Fault> {
+        self.advance(Phase::Idle, Phase::First)?;
+        self.stream = StreamBoundary::default();
+        Ok(())
+    }
+
+    fn control(&mut self, cancel: bool) -> Result<(), Fault> {
+        self.advance(
+            Phase::Barrier,
+            if cancel {
+                Phase::Cancelling
+            } else {
+                Phase::Continued(0)
+            },
+        )
+    }
+
+    fn accept(&mut self, frame: Frame) -> Result<Observation, Fault> {
+        match (self.phase, frame) {
+            (Phase::AwaitingReady, Frame::Ready { fake_sends: 0, .. }) => {
+                self.phase = Phase::Idle;
+                Ok(Observation::Ready)
+            }
+            (Phase::First, Frame::Delta { text, .. }) => {
+                self.sends = self.sends.checked_add(1).ok_or(Fault::Phase)?;
+                self.phase = Phase::Barrier;
+                self.stream.push_delta(&text);
+                Ok(Observation::Delta)
+            }
+            // The frozen fake sends exactly two further deltas after continue.
+            (Phase::Continued(count @ 0..=1), Frame::Delta { text, .. }) => {
+                self.phase = Phase::Continued(count + 1);
+                self.stream.push_delta(&text);
+                Ok(Observation::Delta)
+            }
+            (
+                phase,
+                Frame::Result {
+                    code,
+                    fake_sends,
+                    usage_units,
+                    ..
+                },
+            ) if fake_sends == self.sends => {
+                let terminal = match (phase, code, usage_units) {
+                    (Phase::Continued(2), Status::Settled, Some(3)) => Terminal::Success,
+                    (Phase::Cancelling, Status::Cancelled, None) => Terminal::Cancelled,
+                    (Phase::Continued(2) | Phase::Cancelling, Status::Uncertain, None) => {
+                        Terminal::Failed
+                    }
+                    (
+                        Phase::First,
+                        Status::PreviewNotEnabled
+                        | Status::InvalidCredential
+                        | Status::InvalidPayload
+                        | Status::UnsupportedModel
+                        | Status::BudgetExceeded
+                        | Status::StoreFailure
+                        | Status::Denied
+                        | Status::Duplicate
+                        | Status::RequestIdConflict,
+                        None,
+                    ) => Terminal::Failed,
+                    _ => return Err(Fault::Phase),
+                };
+                self.stream.finish(terminal);
+                self.phase = Phase::Idle;
+                Ok(Observation::Result(code, fake_sends))
+            }
+            (
+                Phase::AwaitingReady | Phase::First | Phase::Continued(_) | Phase::Cancelling,
+                Frame::Error {
+                    code:
+                        ErrorCode::InvalidFrame
+                        | ErrorCode::InvalidPhase
+                        | ErrorCode::AccountingUncertain
+                        | ErrorCode::WorkerFailure,
+                    fake_sends,
+                    ..
+                },
+            ) if fake_sends == self.sends => Err(Fault::Worker),
+            _ => Err(Fault::Phase),
+        }
+    }
+
+    fn fail(&mut self) {
+        if matches!(
+            self.phase,
+            Phase::First | Phase::Barrier | Phase::Continued(_) | Phase::Cancelling
+        ) {
+            self.stream.finish(Terminal::Failed);
+        }
+        self.phase = Phase::Closed;
+    }
+}
+
+fn isolation_guard() -> Result<(), Fault> {
+    if env::var_os("KELP_PREVIEW_STREAM_PRIVATE_NS").as_deref() != Some("1".as_ref())
+        || env::var_os("HOME").as_deref() != Some(HOME.as_ref())
+        || [
+            "DISPLAY",
+            "XAUTHORITY",
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+        ]
+        .iter()
+        .any(|name| env::var_os(name).is_some())
+        || !Path::new(WORK_DIR).is_dir()
+        || !Path::new(HOME).is_dir()
+        || ![PYTHON, WORKER, GATEWAY]
+            .iter()
+            .all(|path| Path::new(path).is_file())
+        || !matches!(
+            Path::new("/run/dbus/system_bus_socket").try_exists(),
+            Ok(false)
+        )
+        || !matches!(Path::new("/tmp/.X11-unix").try_exists(), Ok(false))
+    {
+        return Err(Fault::Isolation);
+    }
+    match fs::read_dir("/home") {
+        Ok(mut entries) => {
+            if entries.next().is_none() {
+                Ok(())
+            } else {
+                Err(Fault::Isolation)
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Fault::Isolation),
+    }
+}
+
+fn poll_timeout(now: Instant, deadline: Instant) -> Result<i32, Fault> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err(Fault::Deadline);
+    }
+    Ok(remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(i32::MAX as u128) as i32)
+}
+
+fn nonblocking(fd: RawFd) -> Result<(), Fault> {
+    // SAFETY: fd is borrowed from a live owned pipe handle.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: Same live descriptor. F_SETFL takes an integer flag argument.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(Fault::Io);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct CommandWire(Vec<u8>);
+
+impl Write for CommandWire {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > FRAME_LIMIT - self.0.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_command(command: CommandFrame<'_>) -> Result<Vec<u8>, Fault> {
+    let mut wire = CommandWire::default();
+    serde_json::to_writer(&mut wire, &command).map_err(|_| Fault::Frame)?;
+    wire.write_all(b"\n").map_err(|_| Fault::Frame)?;
+    Ok(wire.0)
+}
+
+fn read_stdout(reader: &mut impl Read, buffered: &mut Vec<u8>) -> Result<(), Fault> {
+    let mut chunk = [0; 4096];
+    let capacity = FRAME_LIMIT.saturating_sub(buffered.len()).min(chunk.len());
+    if capacity == 0 {
+        return Err(Fault::Frame);
+    }
+    match reader.read(&mut chunk[..capacity]) {
+        Ok(0) if buffered.is_empty() => Err(Fault::Eof),
+        Ok(0) => Err(Fault::Frame),
+        Ok(read) => {
+            buffered.extend_from_slice(&chunk[..read]);
+            Ok(())
+        }
+        Err(error) if retry_io(&error) => Ok(()),
+        Err(_) => Err(Fault::Io),
+    }
+}
+
+trait FixtureChild: Send {
+    fn kill(&mut self) -> io::Result<()>;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+    fn wait(&mut self) -> io::Result<ExitStatus>;
+}
+
+impl FixtureChild for Child {
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        Child::wait(self)
+    }
+}
+
+struct Worker {
+    child: Option<Box<dyn FixtureChild>>,
+    reaper: Sender<Box<dyn FixtureChild>>,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    stderr_open: bool,
+    buffered: Vec<u8>,
+    deadline: Instant,
+    protocol: Protocol,
+}
+
+impl Worker {
+    fn start() -> Result<Self, Fault> {
+        isolation_guard()?;
+        let reaper = start_reaper()?;
+        let mut child = Command::new(PYTHON)
+            .args(["-I", "-B", WORKER])
+            .env_clear()
+            .current_dir(WORK_DIR)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| Fault::Io)?;
+        let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+            drop(pipes);
+            terminate(Box::new(child), &reaper)?;
+            return Err(Fault::Io);
+        };
+        let fds = [stdin.as_raw_fd(), stdout.as_raw_fd(), stderr.as_raw_fd()];
+        let mut worker = Self {
+            child: Some(Box::new(child)),
+            reaper,
+            stdin: Some(stdin),
+            stdout,
+            stderr,
+            stderr_open: true,
+            buffered: Vec::with_capacity(FRAME_LIMIT),
+            deadline: Instant::now(),
+            protocol: Protocol::default(),
+        };
+        worker.checked(fds.into_iter().try_for_each(nonblocking))?;
+        Ok(worker)
+    }
+
+    fn setup(&mut self, accounts: &[Account<'_>; 2]) -> Result<(), Fault> {
+        self.deadline = Instant::now() + EXCHANGE_LIMIT;
+        let result = self
+            .protocol
+            .setup()
+            .and_then(|()| self.send(CommandFrame::Setup { v: 1, accounts }));
+        self.checked(result)
+    }
+
+    fn infer(&mut self, credential: &str, request_id: &str, text: &str) -> Result<(), Fault> {
+        self.deadline = Instant::now() + EXCHANGE_LIMIT;
+        let result = self.protocol.infer().and_then(|()| {
+            self.send(CommandFrame::Infer {
+                v: 1,
+                credential,
+                payload: Payload {
+                    request_id,
+                    model: "kelp-preview-text-1",
+                    text,
+                },
+            })
+        });
+        self.checked(result)
+    }
+
+    fn control(&mut self, cancel: bool) -> Result<(), Fault> {
+        let result = self.protocol.control(cancel).and_then(|()| {
+            self.send(if cancel {
+                CommandFrame::Cancel { v: 1 }
+            } else {
+                CommandFrame::Continue { v: 1 }
+            })
+        });
+        self.checked(result)
+    }
+
+    fn next(&mut self) -> Result<Observation, Fault> {
+        let result = match self.protocol.phase {
+            Phase::AwaitingReady | Phase::First | Phase::Continued(_) | Phase::Cancelling => self
+                .read_frame()
+                .and_then(|frame| self.protocol.accept(frame)),
+            _ => Err(Fault::Phase),
+        };
+        self.checked(result)
+    }
+
+    fn checked<T>(&mut self, result: Result<T, Fault>) -> Result<T, Fault> {
+        result.or_else(|fault| {
+            self.abort()?;
+            Err(fault)
+        })
+    }
+
+    fn send(&mut self, command: CommandFrame<'_>) -> Result<(), Fault> {
+        let wire = encode_command(command)?;
+        let mut pending = wire.as_slice();
+        while !pending.is_empty() {
+            if !self.buffered.is_empty() {
+                return Err(Fault::Phase);
+            }
+            let fd = self.stdin.as_ref().ok_or(Fault::Io)?.as_raw_fd();
+            self.wait_pipe(Some(fd))?;
+            match self.stdin.as_mut().ok_or(Fault::Io)?.write(pending) {
+                Ok(0) => return Err(Fault::Io),
+                Ok(written) => pending = &pending[written..],
+                Err(error) if retry_io(&error) => {}
+                Err(_) => return Err(Fault::Io),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> Result<Frame, Fault> {
+        loop {
+            poll_timeout(Instant::now(), self.deadline)?;
+            if let Some(lf) = self.buffered.iter().position(|byte| *byte == b'\n') {
+                self.check_pending_output(false)?;
+                let frame = parse_frame(&self.buffered[..=lf])?;
+                if matches!(frame, Frame::Ready { .. } | Frame::Result { .. }) {
+                    // Ready and result end an exchange. Reject suffix bytes
+                    // already buffered or currently queued on stdout before
+                    // entering Idle or publishing a terminal. Do not wait for
+                    // or make any claim about future writes.
+                    if lf + 1 != self.buffered.len() {
+                        return Err(Fault::Phase);
+                    }
+                    self.check_pending_output(true)?;
+                }
+                self.buffered.drain(..=lf);
+                return Ok(frame);
+            }
+            if self.buffered.len() == FRAME_LIMIT {
+                return Err(Fault::Frame);
+            }
+            self.wait_pipe(None)?;
+            read_stdout(&mut self.stdout, &mut self.buffered)?;
+        }
+    }
+
+    fn check_pending_output(&mut self, stdout_suffix: bool) -> Result<(), Fault> {
+        if !stdout_suffix && !self.stderr_open {
+            return Ok(());
+        }
+        let mut pipes = [
+            libc::pollfd {
+                fd: if stdout_suffix {
+                    self.stdout.as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if self.stderr_open {
+                    self.stderr.as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            poll_timeout(Instant::now(), self.deadline)?;
+            // SAFETY: pipes is writable; the descriptors belong to Worker,
+            // and poll ignores negative descriptors.
+            let ready = unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as libc::nfds_t, 0) };
+            if ready >= 0 {
+                poll_timeout(Instant::now(), self.deadline)?;
+                let [stdout, stderr] = pipes.map(|pipe| pipe.revents);
+                self.check_stderr_events(stderr)?;
+                if stdout & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return Err(Fault::Io);
+                }
+                return if stdout & libc::POLLIN != 0 {
+                    Err(Fault::Phase)
+                } else {
+                    Ok(()) // Bare stdout HUP has no suffix bytes.
+                };
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return Err(Fault::Io);
+            }
+        }
+    }
+
+    fn check_stderr_events(&mut self, events: libc::c_short) -> Result<(), Fault> {
+        if events & libc::POLLIN != 0 {
+            return Err(Fault::Stderr);
+        }
+        if events & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(Fault::Io);
+        }
+        if events & libc::POLLHUP != 0 {
+            self.stderr_open = false;
+        }
+        Ok(())
+    }
+
+    // Monitor both output pipes even during a nonblocking write. A single
+    // stderr byte is a failure; do not read, retain or disclose its contents.
+    fn wait_pipe(&mut self, writing: Option<RawFd>) -> Result<(), Fault> {
+        let mut pipes = [
+            libc::pollfd {
+                fd: self.stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if self.stderr_open {
+                    self.stderr.as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: writing.unwrap_or(-1),
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+        ];
+        loop {
+            let timeout = poll_timeout(Instant::now(), self.deadline)?;
+            // SAFETY: `pipes` is a writable array of three pollfd structs; its
+            // live descriptors are owned by Worker, and -1 is ignored by poll.
+            let ready =
+                unsafe { libc::poll(pipes.as_mut_ptr(), pipes.len() as libc::nfds_t, timeout) };
+            if ready == 0 {
+                return Err(Fault::Deadline);
+            }
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Fault::Io);
+            }
+            poll_timeout(Instant::now(), self.deadline)?;
+            let [stdout, stderr, stdin] = pipes.map(|pipe| pipe.revents);
+            self.check_stderr_events(stderr)?;
+            if (stdout | stdin) & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(Fault::Io);
+            }
+            if !self.stderr_open {
+                pipes[1].fd = -1;
+            }
+            if writing.is_none() && stdout & (libc::POLLIN | libc::POLLHUP) != 0 {
+                return Ok(());
+            }
+            if writing.is_some() {
+                if stdout & libc::POLLIN != 0 {
+                    return Err(Fault::Phase);
+                }
+                if (stdout | stdin) & libc::POLLHUP != 0 {
+                    return Err(Fault::Eof);
+                }
+                if stdin & libc::POLLOUT != 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn shutdown(mut self) -> Result<(), Fault> {
+        let result = self.finish_shutdown();
+        self.checked(result)
+    }
+
+    fn finish_shutdown(&mut self) -> Result<(), Fault> {
+        self.protocol.advance(Phase::Idle, Phase::Closed)?;
+        self.deadline = Instant::now() + EXCHANGE_LIMIT;
+        self.stdin.take();
+        match self.read_frame() {
+            Err(Fault::Eof) => {}
+            Err(fault) => return Err(fault),
+            Ok(_) => return Err(Fault::Phase),
+        }
+        let child = self.child.as_deref_mut().ok_or(Fault::Io)?;
+        let status = reap_before(child, self.deadline)?;
+        // Already reaped. Still check stderr for writes after stdout EOF.
+        self.child.take();
+        self.check_pending_output(false)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Fault::Worker)
+        }
+    }
+
+    fn abort(&mut self) -> Result<(), Fault> {
+        self.stdin.take();
+        self.protocol.fail();
+        if let Some(child) = self.child.take() {
+            terminate(child, &self.reaper)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Drop has no diagnostic channel and must not wait for child exit.
+        self.stdin.take();
+        if let Some(child) = self.child.take() {
+            hand_off(child, &self.reaper);
+        }
+    }
+}
+
+fn retry_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    )
+}
+
+fn start_reaper() -> Result<Sender<Box<dyn FixtureChild>>, Fault> {
+    let (sender, pending) = mpsc::channel::<Box<dyn FixtureChild>>();
+    thread::Builder::new()
+        .name("preview-fixture-reaper".into())
+        .spawn(move || {
+            if let Ok(mut child) = pending.recv() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })
+        .map_err(|_| Fault::Cleanup)?;
+    Ok(sender)
+}
+
+fn hand_off(child: Box<dyn FixtureChild>, reaper: &Sender<Box<dyn FixtureChild>>) {
+    // The prestarted receiver can only exit after the sole Child is sent or
+    // after the sender is dropped. Sending on this unbounded channel cannot wait.
+    let sent = reaper.send(child);
+    debug_assert!(sent.is_ok(), "fixture reaper disconnected before handoff");
+}
+
+fn reap_before(child: &mut dyn FixtureChild, deadline: Instant) -> Result<ExitStatus, Fault> {
+    loop {
+        poll_timeout(Instant::now(), deadline)?;
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(1)),
+            ),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(Fault::Io),
+        }
+    }
+}
+
+fn terminate(
+    mut child: Box<dyn FixtureChild>,
+    reaper: &Sender<Box<dyn FixtureChild>>,
+) -> Result<(), Fault> {
+    let deadline = Instant::now() + CLEANUP_LIMIT;
+    let killed = child.kill().is_ok();
+    if reap_before(child.as_mut(), deadline).is_err() {
+        hand_off(child, reaper);
+        return Err(Fault::Cleanup);
+    }
+    if killed {
+        Ok(())
+    } else {
+        Err(Fault::Cleanup)
+    }
+}
+
+mod tests;

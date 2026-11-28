@@ -87,3 +87,4 @@ impl StreamBoundary {
 }
 
 mod tests;
+mod worker_protocol;

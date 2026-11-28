@@ -62,6 +62,13 @@ This verifies in-memory event delivery for one exact marker. The fixture
 does not discover unknown secrets, scan earlier records, or test production
 streaming, persistence, or network behavior.
 
+The ignored `stream_boundary::worker_protocol::tests::ignored_isolated_python_worker_round_trip`
+test uses a fixed Python fixture in a disposable namespace. It exercises
+the v1 pipe protocol through transactional gateway admission and the
+Rust filter using two pre-provisioned fictional identities. This test is
+separate from the Chromium and Secret Service tests; it does not bind
+browser-verified identity to the gateway.
+
 ## Running the checks
 
 On Linux with cached Cargo dependencies and the libsecret/GLib development
