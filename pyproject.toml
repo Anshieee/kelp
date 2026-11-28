@@ -29,6 +29,7 @@ include = [
   "payments*",
   "evals*",
 ]
+exclude = ["evals.preview_gateway_fixture", "evals.preview_gateway_fixture.*"]
 
 [tool.setuptools.package-data]
 chat = ["credential_inbox.html"]

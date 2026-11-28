@@ -1,4 +1,4 @@
-"""The built wheel must carry the on-disk contracts the runtime reads.
+"""Check the required files and fixture exclusions in the built wheel.
 
 This is an opt-in artifact check, not a build step: ordinary test runs do not
 build or download a wheel. Point ``KELP_TEST_WHEEL`` at an absolute wheel built
@@ -11,6 +11,9 @@ skill loader and the existing chat package data depend on:
   the checkout - the loader refuses a builtin directory without one;
 * ``chat/credential_inbox.html`` - pre-existing package data kept as a control,
   so a regression in the shared ``package-data`` table is caught too.
+
+The archive must also omit the synthetic preview gateway fixture namespace
+while retaining the existing ``evals/fixtures.py`` module.
 
 Listing the real zip is the point: the packaging bug this guards against is
 invisible to source-tree tests, because the loader reads ``Path(__file__)``
@@ -88,7 +91,8 @@ def _failure(wheel: Path, missing: list[str]) -> str:
     return "\n".join(lines)
 
 
-def test_wheel_ships_skill_contracts_and_chat_package_data() -> None:
+@pytest.fixture
+def wheel_members() -> tuple[Path, set[str]]:
     raw = os.environ.get(WHEEL_ENV, "").strip()
     if not raw:
         pytest.skip(
@@ -100,6 +104,20 @@ def test_wheel_ships_skill_contracts_and_chat_package_data() -> None:
     if not wheel.is_file():
         pytest.fail(f"{WHEEL_ENV} points at {wheel}, which is not a file")
 
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            shipped = set(archive.namelist())
+    except zipfile.BadZipFile as exc:
+        pytest.fail(
+            f"{WHEEL_ENV} points at {wheel}, not a readable wheel archive: {exc}"
+        )
+    return wheel, shipped
+
+
+def test_wheel_ships_skill_contracts_and_chat_package_data(
+    wheel_members: tuple[Path, set[str]],
+) -> None:
+    wheel, shipped = wheel_members
     manifests = _builtin_manifests()
     assert manifests, (
         f"no builtin manifests found under {BUILTIN_DIR}; "
@@ -107,11 +125,27 @@ def test_wheel_ships_skill_contracts_and_chat_package_data() -> None:
     )
 
     expected = [META_SCHEMA, *manifests, CHAT_HTML]
-    try:
-        with zipfile.ZipFile(wheel) as archive:
-            shipped = set(archive.namelist())
-    except zipfile.BadZipFile as exc:
-        pytest.fail(f"{WHEEL_ENV} points at {wheel}, not a readable wheel archive: {exc}")
-
     missing = [rel for rel in expected if rel not in shipped]
     assert not missing, _failure(wheel, missing)
+
+
+def test_wheel_excludes_synthetic_preview_gateway_fixture(
+    wheel_members: tuple[Path, set[str]],
+) -> None:
+    wheel, shipped = wheel_members
+    assert "evals/fixtures.py" in shipped, f"wheel {wheel} is missing evals/fixtures.py"
+
+    namespace = ("evals", "preview_gateway_fixture")
+    leaked = []
+    for member in sorted(shipped):
+        parts = PurePosixPath(member).parts
+        # Wheel data can relocate from <distribution>.data/<scheme>/.
+        if parts and parts[0].endswith(".data"):
+            parts = parts[2:]
+        if parts[:2] == namespace:
+            leaked.append(member)
+
+    assert not leaked, (
+        f"wheel {wheel} contains {len(leaked)} synthetic preview gateway fixture member(s):\n"
+        + "\n".join(f"  - {member}" for member in leaked)
+    )
