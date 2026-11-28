@@ -21,6 +21,9 @@ use subtle::ConstantTimeEq;
 use crate::session::secret_service::SecretServiceBackend;
 use crate::session::{CredentialLookup, Retention, SessionVault, StoredSession};
 
+mod issuer_binding;
+use issuer_binding::{FixtureAccount, InferenceSession};
+
 const SEED: [u8; 32] = [7u8; 32];
 const OTHER_SEED: [u8; 32] = [9u8; 32];
 const CLIENT_ID: &str = "kelp-preview-native";
@@ -65,7 +68,7 @@ fn expect_err<T>(result: Result<T, AuthError>) -> AuthError {
 // Small HTTP peer used by the synthetic issuer and by the test browser.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct TestRequest {
     method: String,
     target: String,
@@ -325,7 +328,7 @@ enum AccessMode {
     DuplicateField,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 struct IdTokenOptions {
     seed: [u8; 32],
     iss: Option<String>,
@@ -400,6 +403,8 @@ struct ServerState {
     codes: HashMap<String, CodeRecord>,
     next: u64,
     access_token: Option<String>,
+    inference_account: Option<FixtureAccount>,
+    inference_session: Option<InferenceSession>,
     id_options: IdTokenOptions,
     token_mode: TokenMode,
     access_options: AccessOptions,
@@ -428,6 +433,8 @@ impl SyntheticIssuer {
             codes: HashMap::new(),
             next: 1,
             access_token: None,
+            inference_account: None,
+            inference_session: None,
             id_options: IdTokenOptions::default(),
             token_mode: TokenMode::Good,
             access_options: AccessOptions::default(),
@@ -589,17 +596,28 @@ fn handle_token(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, reques
     state.token_requests.push(request.clone());
 
     if form.get("grant_type").map(String::as_str) != Some("authorization_code") {
+        drop(state);
         write_response(stream, 400, "Bad Request", &[], b"bad grant");
         return;
     }
     let Some(code) = form.get("code") else {
+        drop(state);
         write_response(stream, 400, "Bad Request", &[], b"missing code");
         return;
     };
     let Some(record) = state.codes.remove(code) else {
+        drop(state);
         write_response(stream, 400, "Bad Request", &[], b"unknown code");
         return;
     };
+    let number = state.next;
+    let token_mode = state.token_mode;
+    let id_options = state.id_options.clone();
+    let issuer = state.issuer.clone();
+    let client_id = state.client_id.clone();
+    let account = state.inference_account;
+    drop(state);
+
     if record.client_id != form.get("client_id").map(String::as_str).unwrap_or("")
         || record.redirect_uri != form.get("redirect_uri").map(String::as_str).unwrap_or("")
     {
@@ -613,27 +631,58 @@ fn handle_token(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, reques
         return;
     }
 
-    let id_token = build_id_token(&state, &record);
-    let number = state.next;
-    state.next += 1;
-    let access_token = if state.token_mode == TokenMode::AccessEqualsId {
+    let id_token = build_id_token(&id_options, &issuer, &client_id, account, &record);
+    let expires_in = if token_mode == TokenMode::ExpiryOneSecond {
+        1
+    } else {
+        300
+    };
+    // Fault-injection responses must not provision or replace a live binding.
+    let mut inference_session = None;
+    if let Some(account) = account.filter(|_| {
+        matches!(token_mode, TokenMode::Good | TokenMode::ExpiryOneSecond)
+            && id_options == IdTokenOptions::default()
+    }) {
+        match InferenceSession::issue(&issuer, account, Duration::from_secs(expires_in)) {
+            Ok(session) => inference_session = Some(session),
+            Err(_) => {
+                write_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &[],
+                    b"issuance failed",
+                );
+                return;
+            }
+        }
+    }
+    let access_token = if let Some(session) = &inference_session {
+        session.access_token().to_owned()
+    } else if token_mode == TokenMode::AccessEqualsId {
         id_token.clone()
-    } else if state.token_mode == TokenMode::ShortAccess {
+    } else if token_mode == TokenMode::ShortAccess {
         "short".to_string()
-    } else if state.token_mode == TokenMode::BadAccess {
+    } else if token_mode == TokenMode::BadAccess {
         "access token with spaces".to_string()
     } else {
         format!("access-token-{number:016x}")
     };
     let refresh_token = format!("refresh-token-{number:016x}");
-    let expires_in = if state.token_mode == TokenMode::ExpiryOneSecond {
-        1
-    } else {
-        300
-    };
-    state.access_token = Some(access_token.clone());
+    {
+        let mut state = shared.lock().unwrap();
+        state.next += 1;
+        if let Some(session) = inference_session {
+            // Publish the single current inference session and bearer together.
+            state.access_token = Some(access_token.clone());
+            state.inference_session = Some(session);
+        } else if account.is_none() {
+            // Keep legacy token-mode behavior for issuers without inference.
+            state.access_token = Some(access_token.clone());
+        }
+    }
 
-    let body = match state.token_mode {
+    let body = match token_mode {
         TokenMode::Malformed => {
             write_response(
                 stream,
@@ -662,7 +711,7 @@ fn handle_token(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, reques
                 "Found",
                 &[(
                     LOCATION.as_str(),
-                    format!("{}/must-not-follow", state.issuer),
+                    format!("{issuer}/must-not-follow"),
                 )],
                 b"",
             );
@@ -689,7 +738,7 @@ fn handle_token(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, reques
             object.insert(
                 "token_type".to_string(),
                 Value::String(
-                    if state.token_mode == TokenMode::WrongType {
+                    if token_mode == TokenMode::WrongType {
                         "bearer"
                     } else {
                         "Bearer"
@@ -700,13 +749,13 @@ fn handle_token(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, reques
             object.insert("expires_in".to_string(), json!(expires_in));
             object.insert("refresh_token".to_string(), Value::String(refresh_token));
             object.insert("id_token".to_string(), Value::String(id_token));
-            if state.token_mode == TokenMode::ExtraField {
+            if token_mode == TokenMode::ExtraField {
                 object.insert("scope".to_string(), json!("openid"));
             }
             serde_json::to_vec(&Value::Object(object)).unwrap()
         }
     };
-    let content_type = if state.token_mode == TokenMode::WrongContentType {
+    let content_type = if token_mode == TokenMode::WrongContentType {
         "text/plain"
     } else {
         "application/json"
@@ -723,20 +772,21 @@ fn handle_token(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, reques
 fn handle_access(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, request: &TestRequest) {
     let mut state = shared.lock().unwrap();
     state.access_requests.push(request.clone());
-    if !request.query().is_empty() {
-        write_response(stream, 400, "Bad Request", &[], b"query not allowed");
-        return;
-    }
     let expected = state
         .access_token
         .as_ref()
         .map(|token| format!("Bearer {token}"));
-    let supplied = request.header("authorization").map(str::to_string);
-    if expected.is_none() || expected != supplied {
+    let options = state.access_options.clone();
+    let issuer = state.issuer.clone();
+    drop(state);
+    if !request.query().is_empty() {
+        write_response(stream, 400, "Bad Request", &[], b"query not allowed");
+        return;
+    }
+    if expected.is_none() || expected.as_deref() != request.header("authorization") {
         write_response(stream, 401, "Unauthorized", &[], b"invalid token");
         return;
     }
-    let options = state.access_options.clone();
     match options.mode {
         AccessMode::Malformed => {
             write_response(
@@ -762,10 +812,7 @@ fn handle_access(stream: &mut TcpStream, shared: &Arc<Mutex<ServerState>>, reque
                 stream,
                 302,
                 "Found",
-                &[(
-                    LOCATION.as_str(),
-                    format!("{}/must-not-follow", state.issuer),
-                )],
+                &[(LOCATION.as_str(), format!("{issuer}/must-not-follow"))],
                 b"",
             );
         }
@@ -851,22 +898,27 @@ fn access_body(options: &AccessOptions) -> Vec<u8> {
     serde_json::to_vec(&Value::Object(object)).unwrap()
 }
 
-fn build_id_token(state: &ServerState, record: &CodeRecord) -> String {
-    let options = &state.id_options;
+fn build_id_token(
+    options: &IdTokenOptions,
+    issuer: &str,
+    client_id: &str,
+    account: Option<FixtureAccount>,
+    record: &CodeRecord,
+) -> String {
     if let Some(raw) = &options.raw {
         return raw.clone();
     }
     let now = unix_now();
-    let iss = options.iss.clone().unwrap_or_else(|| state.issuer.clone());
-    let aud = options
-        .aud
-        .clone()
-        .unwrap_or_else(|| state.client_id.clone());
-    let sub = options.sub.clone().unwrap_or_else(|| SUBJECT.to_string());
+    let iss = options.iss.as_deref().unwrap_or(issuer);
+    let aud = options.aud.as_deref().unwrap_or(client_id);
+    let sub = options
+        .sub
+        .as_deref()
+        .unwrap_or_else(|| account.map_or(SUBJECT, FixtureAccount::subject));
     let sid = options
         .sid
-        .clone()
-        .unwrap_or_else(|| SESSION_ID.to_string());
+        .as_deref()
+        .unwrap_or_else(|| account.map_or(SESSION_ID, FixtureAccount::session_id));
     let nonce = options
         .nonce
         .clone()
@@ -893,16 +945,16 @@ fn build_id_token(state: &ServerState, record: &CodeRecord) -> String {
     } else {
         let mut claims = Map::new();
         if !options.omit.contains(&"iss") {
-            claims.insert("iss".to_string(), Value::String(iss));
+            claims.insert("iss".to_string(), Value::String(iss.to_owned()));
         }
         if !options.omit.contains(&"aud") {
-            claims.insert("aud".to_string(), Value::String(aud));
+            claims.insert("aud".to_string(), Value::String(aud.to_owned()));
         }
         if !options.omit.contains(&"sub") {
-            claims.insert("sub".to_string(), Value::String(sub));
+            claims.insert("sub".to_string(), Value::String(sub.to_owned()));
         }
         if !options.omit.contains(&"sid") {
-            claims.insert("sid".to_string(), Value::String(sid));
+            claims.insert("sid".to_string(), Value::String(sid.to_owned()));
         }
         if !options.omit.contains(&"nonce") {
             claims.insert("nonce".to_string(), Value::String(nonce));
@@ -1967,7 +2019,7 @@ fn private_context_problem() -> Option<&'static str> {
 fn run_browser_flow(
     issuer: &SyntheticIssuer,
     profile: &'static str,
-) -> (TokenBundle, PreviewAccess) {
+) -> (SyntheticAuth, TokenBundle, PreviewAccess) {
     let auth = make_auth(issuer);
     let attempt = auth.begin().expect("begin browser attempt");
     let url = attempt.authorization_url().to_string();
@@ -2003,7 +2055,7 @@ fn run_browser_flow(
                 "unexpected browser DOM"
             );
             let access = auth.access(&tokens).expect("access after browser sign-in");
-            (tokens, access)
+            (auth, tokens, access)
         }
         Err(error) => {
             let _ = child.kill();
@@ -2022,7 +2074,7 @@ fn ignored_isolated_chromium_round_trip() {
 
     let ready_issuer = SyntheticIssuer::new();
     ready_issuer.set_access_status("ready", true);
-    let (ready_tokens, ready_access) = run_browser_flow(&ready_issuer, READY_PROFILE);
+    let (_, ready_tokens, ready_access) = run_browser_flow(&ready_issuer, READY_PROFILE);
     assert!(matches!(&ready_access, PreviewAccess::Ready { .. }));
 
     // One explicit Remember, after a clean tombstone, then verify from a fresh
@@ -2098,7 +2150,7 @@ fn ignored_isolated_chromium_round_trip() {
     // session or become ready.
     let denied_issuer = SyntheticIssuer::new();
     denied_issuer.set_access_status("preview_not_enabled", false);
-    let (denied_tokens, denied_access) = run_browser_flow(&denied_issuer, DENIED_PROFILE);
+    let (_, denied_tokens, denied_access) = run_browser_flow(&denied_issuer, DENIED_PROFILE);
     assert!(matches!(
         &denied_access,
         PreviewAccess::PreviewNotEnabled { .. }
