@@ -396,9 +396,19 @@ fn production_bundled_start_has_no_provider_access_and_spawns_nothing() {
     };
     assert_eq!(error, SetupStatus::ModelAccessUnavailable);
     assert!(
-        !dir.path().join(LOCAL_DATA_DIR).exists(),
+        !dir.path().join("local-runtime-v1").exists(),
         "no supervisor state root may be created"
     );
+}
+
+#[test]
+fn production_admission_refuses_before_validating_the_local_data_root() {
+    let dir = TempDir::new("admission before local data");
+    let result = start_local_session(
+        dir.path().join("bin/python3.12"),
+        Path::new("relative-local-data-root"),
+    );
+    assert_eq!(result.err(), Some(SetupStatus::ModelAccessUnavailable));
 }
 
 #[test]
@@ -477,7 +487,7 @@ fn bundled_shell_has_no_environment_authority() {
             "bundled setup shell must not contain {forbidden}"
         );
     }
-    assert!(setup.contains("LocalProviderAccess::unavailable()"));
+    assert!(setup.contains("admit_and_launch(") && setup.contains("&mut UnconfiguredAdmission,"));
     assert!(
         setup.contains("layout.appdir = None"),
         "AppImage APPDIR must never select the resource root"

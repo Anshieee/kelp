@@ -20,6 +20,12 @@ mod bridge;
     target_arch = "x86_64"
 ))]
 mod bundled_runtime;
+#[cfg(all(
+    any(test, feature = "bundled-runtime"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod local_admission;
 mod local_runtime;
 #[cfg(all(
     any(test, feature = "local-dev", feature = "bundled-runtime"),

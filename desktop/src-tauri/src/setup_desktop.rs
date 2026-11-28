@@ -17,9 +17,9 @@
 //!
 //! The bundled build treats process environment as non-authority: it never
 //! calls the backend selector or the environment-selected Local configuration,
-//! and it ignores `APPDIR`/`APPIMAGE` when resolving resources. Provider access
-//! is the typed `LocalProviderAccess::Unavailable` value, so production cannot
-//! launch the sidecar until a Rust-owned provider contract exists.
+//! and it ignores `APPDIR`/`APPIMAGE` when resolving resources. The Rust-owned
+//! Local admission source is unconfigured, so production cannot construct a
+//! ready adapter or launch the sidecar.
 //!
 //! Mutating setup actions (choose, retry, hosted) are serialized by a lease
 //! held through verification and start. `setup_status` is a single atomic load
@@ -46,17 +46,14 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::bridge;
 use crate::bundled_runtime;
-use crate::local_runtime::{
-    BundledLocalConfig, DesktopBackend, LocalProviderAccess, LocalSession, RuntimeError,
-};
+use crate::local_admission::{admit_and_launch, StartError, UnconfiguredAdmission};
+use crate::local_runtime::{DesktopBackend, LocalSession, RuntimeError};
 use crate::setup_flow::{SetupAction, SetupFlow, SetupOutcome, SetupStatus};
 
 /// The only window allowed to run setup commands.
 pub(crate) const SETUP_LABEL: &str = "setup";
 /// Exact compiled manifest pin. `build.rs` refuses a malformed value.
 pub(crate) const BUNDLED_MANIFEST_PIN: &str = env!("KELP_BUNDLED_RUNTIME_MANIFEST_SHA256");
-/// Versioned directory below Tauri application data for owned Local state.
-pub(crate) const LOCAL_DATA_DIR: &str = "local-runtime-v1";
 const DENIED_MESSAGE: &str = "command is not available from this window";
 
 /// Which private handler set an invocation belongs to.
@@ -447,17 +444,22 @@ fn begin_activation<T>(state: &SetupDesktop, pending: T) -> Option<T> {
     }
 }
 
-/// Guarded Local start from a freshly verified interpreter and Tauri-derived
-/// data directory. Provider access is explicitly unavailable in production.
+/// Admit a guarded Local start after verification and the app data path check.
+/// Production has no ready adapter, so there is no launch implementation and
+/// the chat data root is never constructed here.
 pub(crate) fn start_local_session(
     runtime: PathBuf,
-    app_data_dir: &Path,
+    _app_data_dir: &Path,
 ) -> Result<LocalSession, SetupStatus> {
-    let state_dir = app_data_dir.join(LOCAL_DATA_DIR);
-    let config =
-        BundledLocalConfig::new(runtime, state_dir).map_err(|_| SetupStatus::StartFailed)?;
-    LocalSession::start_bundled(&config, LocalProviderAccess::unavailable())
-        .map_err(start_error_status)
+    admit_and_launch(
+        runtime,
+        &mut UnconfiguredAdmission,
+        |_, adapter| match adapter {},
+    )
+    .map_err(|error| match error {
+        StartError::Denied(_) => SetupStatus::ModelAccessUnavailable,
+        StartError::Launch(error) => start_error_status(error),
+    })
 }
 
 fn spawn_action(app: AppHandle, action: SetupAction) {

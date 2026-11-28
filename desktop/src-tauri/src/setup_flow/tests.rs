@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::local_admission::{admit_and_launch, LocalAdmissionSource, StartError};
 use crate::setup_state::{SavedLocal, SetupStore};
 
 const STATE_NAME: &str = "local-setup.json";
@@ -256,6 +257,198 @@ fn inspect_without_saved_state_returns_choose_and_does_not_start() {
     assert!(harness.start_paths().is_empty());
     assert_eq!(state_bytes(&config), None);
     assert_eq!(mode(&config), 0o700);
+}
+
+#[derive(Clone, Copy)]
+struct AdmissionSession;
+struct AdmissionGrant;
+#[derive(Debug, PartialEq, Eq)]
+struct AdmissionAdapter;
+
+struct AdmissionFixture<'a> {
+    session: Option<AdmissionSession>,
+    events: &'a RefCell<Vec<AdmissionEvent>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AdmissionEvent {
+    Verify,
+    Session,
+    Grant,
+    Consent,
+    Prepare,
+    Launch,
+}
+
+impl LocalAdmissionSource for AdmissionFixture<'_> {
+    type Session = AdmissionSession;
+    type Grant = AdmissionGrant;
+    type ReadyAdapter = AdmissionAdapter;
+
+    fn current_session(&mut self) -> Option<AdmissionSession> {
+        self.events.borrow_mut().push(AdmissionEvent::Session);
+        self.session
+    }
+
+    fn eligible_grant(&mut self, _: &AdmissionSession) -> Option<AdmissionGrant> {
+        self.events.borrow_mut().push(AdmissionEvent::Grant);
+        Some(AdmissionGrant)
+    }
+
+    fn has_current_text_consent(&mut self, _: &AdmissionSession, _: &AdmissionGrant) -> bool {
+        self.events.borrow_mut().push(AdmissionEvent::Consent);
+        true
+    }
+
+    fn prepare_adapter(
+        &mut self,
+        _: &AdmissionSession,
+        _: &AdmissionGrant,
+    ) -> Result<AdmissionAdapter, ()> {
+        self.events.borrow_mut().push(AdmissionEvent::Prepare);
+        Ok(AdmissionAdapter)
+    }
+}
+
+fn run_with_admission<T>(
+    flow: &mut SetupFlow,
+    action: SetupAction,
+    verified: &Path,
+    source: &mut AdmissionFixture<'_>,
+    launch: impl FnOnce(PathBuf, AdmissionAdapter) -> Result<T, SetupStatus>,
+) -> SetupOutcome<T> {
+    let events = source.events;
+    flow.run(
+        action,
+        || {
+            events.borrow_mut().push(AdmissionEvent::Verify);
+            Ok(verified.to_path_buf())
+        },
+        |runtime| {
+            admit_and_launch(runtime, source, launch).map_err(|error| match error {
+                StartError::Denied(_) => SetupStatus::ModelAccessUnavailable,
+                StartError::Launch(status) => status,
+            })
+        },
+    )
+}
+
+#[test]
+fn fresh_inspect_and_explicit_hosted_verify_but_bypass_local_admission() {
+    let temp = TempDir::new("admission bypass");
+    let config = temp.config();
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_A);
+    let events = RefCell::new(Vec::new());
+    let mut source = AdmissionFixture {
+        session: None,
+        events: &events,
+    };
+
+    for (action, expected) in [
+        (
+            SetupAction::Inspect,
+            SetupOutcome::Status(SetupStatus::Choose),
+        ),
+        (SetupAction::UseHosted, SetupOutcome::Hosted),
+    ] {
+        let outcome = run_with_admission(
+            &mut flow,
+            action,
+            Path::new(VERIFIED),
+            &mut source,
+            |_, _| -> Result<(), SetupStatus> { panic!("Local must not launch") },
+        );
+        assert_eq!(outcome, expected);
+        assert_eq!(*events.borrow(), [AdmissionEvent::Verify]);
+        assert_eq!(state_bytes(&config), None);
+        events.borrow_mut().clear();
+    }
+}
+
+#[test]
+fn denied_choice_leaves_no_marker_and_retry_rechecks_before_first_success() {
+    use AdmissionEvent::*;
+
+    let temp = TempDir::new("admission retry");
+    let config = temp.config();
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_A);
+    let events = RefCell::new(Vec::new());
+    let mut source = AdmissionFixture {
+        session: None,
+        events: &events,
+    };
+
+    let outcome = run_with_admission(
+        &mut flow,
+        SetupAction::ChooseLocal,
+        Path::new(VERIFIED),
+        &mut source,
+        |_, _| -> Result<(), SetupStatus> { panic!("denied Local must not launch") },
+    );
+    assert_status(outcome, SetupStatus::ModelAccessUnavailable);
+    assert_eq!(*events.borrow(), [Verify, Session]);
+    assert_eq!(state_bytes(&config), None);
+
+    events.borrow_mut().clear();
+    source.session = Some(AdmissionSession);
+    let repaired = Path::new("/reverified/bin/python3.12");
+    let outcome = run_with_admission(
+        &mut flow,
+        SetupAction::Retry,
+        repaired,
+        &mut source,
+        |runtime, adapter| {
+            events.borrow_mut().push(Launch);
+            assert_eq!(runtime, repaired);
+            assert_eq!(state_bytes(&config), None, "must not save before launch");
+            Ok(adapter)
+        },
+    );
+    assert_eq!(outcome, SetupOutcome::Local(AdmissionAdapter));
+    assert_eq!(
+        *events.borrow(),
+        [Verify, Session, Grant, Consent, Prepare, Launch]
+    );
+    drop(flow);
+    assert_eq!(
+        read_saved(&config),
+        Some(SavedLocal {
+            manifest_sha256: DIGEST_A.to_string()
+        })
+    );
+}
+
+#[test]
+fn remembered_pin_rechecks_admission_on_inspect_and_retry_without_rewriting() {
+    let temp = TempDir::new("remembered admission refusal");
+    let config = temp.config();
+    remember(&config, DIGEST_B);
+    let before = state_bytes(&config);
+    let inode = state_inode(&config);
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_B);
+    let events = RefCell::new(Vec::new());
+    let mut source = AdmissionFixture {
+        session: None,
+        events: &events,
+    };
+
+    for action in [SetupAction::Inspect, SetupAction::Retry] {
+        let outcome = run_with_admission(
+            &mut flow,
+            action,
+            Path::new(VERIFIED),
+            &mut source,
+            |_, _| -> Result<(), SetupStatus> { panic!("denied Local must not launch") },
+        );
+        assert_status(outcome, SetupStatus::ModelAccessUnavailable);
+        assert_eq!(
+            *events.borrow(),
+            [AdmissionEvent::Verify, AdmissionEvent::Session]
+        );
+        assert_eq!(state_bytes(&config), before);
+        assert_eq!(state_inode(&config), inode);
+        events.borrow_mut().clear();
+    }
 }
 
 #[test]
