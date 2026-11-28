@@ -16,8 +16,10 @@ stalled peer cannot hold the process open.
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
+import stat
 import struct
 import time
 import unicodedata
@@ -81,6 +83,17 @@ INHERITED_UNSUPPORTED_NAMES = frozenset(
 )
 #: The complete inherited nonsecret allowlist for this entrypoint.
 NONSECRET_ALLOWLIST = ("KELP_PROVIDER_BASE_URL", "KELP_PRIMARY_MODEL")
+
+#: The fixed database layout derived from the local state root. The lock name
+#: matches :meth:`chat.server.DatabaseLock` and the suffixes are SQLite's
+#: rollback/WAL sidecars.
+_DB_DIRECTORY = "db"
+_DB_FILENAME = "chat.db"
+_DB_SIDECAR_SUFFIXES = (".lock", "-wal", "-shm", "-journal")
+_DB_FILENAMES = (
+    _DB_FILENAME,
+    *(_DB_FILENAME + suffix for suffix in _DB_SIDECAR_SUFFIXES),
+)
 
 #: Fixed machine-readable codes; no free-form message ever crosses the channel.
 ERROR_CODES = frozenset(
@@ -388,6 +401,44 @@ def _state_root(inherited: Mapping[str, str]) -> Path:
     return resolved
 
 
+def _lstat_optional(path: Path) -> os.stat_result | None:
+    """Return ``lstat`` for ``path``, or ``None`` when it is absent.
+
+    ``lstat`` deliberately does not follow symlinks, so the caller can refuse
+    one instead of letting a later ``resolve`` retarget the fixed layout. Any
+    error other than a missing entry becomes the same fixed state-dir code.
+    """
+
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ProtocolError("invalid_state_dir") from None
+
+
+def _check_database_layout(state: Path) -> None:
+    """Refuse symlinked or nonregular fixed database paths under ``state``.
+
+    Only the ``db`` directory and the fixed database, lock, and SQLite sidecar
+    names are inspected; unrelated entries are never scanned. Missing pieces
+    are normal: the layout may not exist yet, and a clean database has no
+    sidecars. Nothing is opened, created, repaired, or removed here. This is a
+    Local entrypoint precondition, not a claim of race-free containment.
+    """
+
+    directory = state / _DB_DIRECTORY
+    info = _lstat_optional(directory)
+    if info is None:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        raise ProtocolError("invalid_state_dir")
+    for name in _DB_FILENAMES:
+        info = _lstat_optional(directory / name)
+        if info is not None and not stat.S_ISREG(info.st_mode):
+            raise ProtocolError("invalid_state_dir")
+
+
 def compose_environ(
     inherited: Mapping[str, str], config: LocalConfig
 ) -> dict[str, str]:
@@ -407,9 +458,10 @@ def compose_environ(
             raise ProtocolError("unsupported_inherited_config")
 
     state = _state_root(inherited)
+    _check_database_layout(state)
     env: dict[str, str] = {
         LOCAL_STATE_ENV: str(state),
-        "KELP_DB_PATH": str(state / "db" / "chat.db"),
+        "KELP_DB_PATH": str(state / _DB_DIRECTORY / _DB_FILENAME),
         "KELP_ARTIFACT_DIR": str(state / "artifacts"),
         "KELP_AUDIT_DIR": str(state / "audit"),
         "KELP_USAGE_DIR": str(state / "usage"),

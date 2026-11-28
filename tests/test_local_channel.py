@@ -8,6 +8,7 @@ process configuration never supplies credentials.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import time
 from pathlib import Path
@@ -57,14 +58,38 @@ def _error(payload: bytes | dict[str, object]) -> ProtocolError:
     return caught.value
 
 
-def _inherited(**overrides: str) -> dict[str, str]:
+def _inherited(state: Path, **overrides: str) -> dict[str, str]:
     env = {
-        "KELP_LOCAL_STATE_DIR": "/tmp/kelp-local-state",
+        "KELP_LOCAL_STATE_DIR": str(state),
         "KELP_PROVIDER_BASE_URL": "http://127.0.0.1:9/v1",
         "KELP_PRIMARY_MODEL": "test-model",
     }
     env.update(overrides)
     return env
+
+
+def _compose_for(state: Path) -> dict[str, str]:
+    return compose_environ(
+        _inherited(state),
+        parse_config(_bytes(_config())),
+    )
+
+
+def _state_with_sentinel_at_db(tmp_path: Path) -> Path:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "db").write_bytes(b"disposable non-directory sentinel\n")
+    return state
+
+
+#: The fixed SQLite database plus every sidecar filename this runtime uses.
+DB_FILENAMES = (
+    "chat.db",
+    "chat.db.lock",
+    "chat.db-wal",
+    "chat.db-shm",
+    "chat.db-journal",
+)
 
 
 # -- framing ---------------------------------------------------------------
@@ -315,12 +340,12 @@ def test_parse_config_accepts_secret_at_the_byte_bound() -> None:
 # -- composition -----------------------------------------------------------
 
 
-def test_compose_environ_derives_state_and_forces_loopback() -> None:
+def test_compose_environ_derives_state_and_forces_loopback(tmp_path: Path) -> None:
     config = parse_config(_bytes(_config()))
-    inherited = _inherited()
+    state = tmp_path / "state"
+    inherited = _inherited(state)
     snapshot = dict(inherited)
     env = compose_environ(inherited, config)
-    state = Path("/tmp/kelp-local-state")
     assert inherited == snapshot
     assert env["KELP_HOST"] == "127.0.0.1"
     assert env["KELP_PORT"] == "0"
@@ -344,10 +369,13 @@ def test_compose_environ_derives_state_and_forces_loopback() -> None:
     "name",
     ["KELP_AUTH_TOKEN", "KELP_PROVIDER_API_KEY", "KELP_CSRF_TOKEN", "KELP_SESSION_SECRET"],
 )
-def test_compose_environ_refuses_inherited_credential_names(name: str) -> None:
+def test_compose_environ_refuses_inherited_credential_names(
+    name: str, tmp_path: Path
+) -> None:
     config = parse_config(_bytes(_config()))
+    state = _state_with_sentinel_at_db(tmp_path)
     with pytest.raises(ProtocolError) as caught:
-        compose_environ(_inherited(**{name: "inherited"}), config)
+        compose_environ(_inherited(state, **{name: "inherited"}), config)
     assert caught.value.code == "inherited_secret"
 
 
@@ -363,17 +391,22 @@ def test_compose_environ_refuses_inherited_credential_names(name: str) -> None:
         "KELP_PLUGINS_ALLOW_UNPINNED",
     ],
 )
-def test_compose_environ_refuses_tenant_and_credential_config(name: str) -> None:
+def test_compose_environ_refuses_tenant_and_credential_config(
+    name: str, tmp_path: Path
+) -> None:
     config = parse_config(_bytes(_config()))
+    state = _state_with_sentinel_at_db(tmp_path)
     with pytest.raises(ProtocolError) as caught:
-        compose_environ(_inherited(**{name: "x"}), config)
+        compose_environ(_inherited(state, **{name: "x"}), config)
     assert caught.value.code == "unsupported_inherited_config"
 
 
 @pytest.mark.parametrize("state", ["", "relative/state", "/"])
-def test_compose_environ_requires_an_absolute_non_root_state_dir(state: str) -> None:
+def test_compose_environ_requires_an_absolute_non_root_state_dir(
+    state: str, tmp_path: Path
+) -> None:
     config = parse_config(_bytes(_config()))
-    inherited = _inherited()
+    inherited = _inherited(tmp_path / "state")
     if state:
         inherited["KELP_LOCAL_STATE_DIR"] = state
     else:
@@ -383,10 +416,14 @@ def test_compose_environ_requires_an_absolute_non_root_state_dir(state: str) -> 
     assert caught.value.code == "invalid_state_dir"
 
 
-def test_compose_environ_ignores_unlisted_inherited_kelp_config() -> None:
+def test_compose_environ_ignores_unlisted_inherited_kelp_config(
+    tmp_path: Path,
+) -> None:
     config = parse_config(_bytes(_config()))
+    state = tmp_path / "state"
     env = compose_environ(
         _inherited(
+            state,
             KELP_DB_PATH="/tmp/evil.db",
             KELP_HOST="0.0.0.0",
             KELP_PORT="9999",
@@ -395,14 +432,15 @@ def test_compose_environ_ignores_unlisted_inherited_kelp_config() -> None:
         ),
         config,
     )
-    assert env["KELP_DB_PATH"].startswith("/tmp/kelp-local-state/")
+    assert env["KELP_DB_PATH"] == str(state / "db" / "chat.db")
     assert env["KELP_HOST"] == "127.0.0.1"
     assert env["KELP_PORT"] == "0"
-    assert env["KELP_PLUGIN_ROOT"].startswith("/tmp/kelp-local-state/")
+    assert env["KELP_PLUGIN_ROOT"] == str(state / "plugins")
     assert "KELP_LOG_LEVEL" not in env
 
 
-def test_compose_environ_passes_optional_secrets() -> None:
+def test_compose_environ_passes_optional_secrets(tmp_path: Path) -> None:
+    state = tmp_path / "state"
     config = parse_config(
         _bytes(
             _config(
@@ -415,14 +453,14 @@ def test_compose_environ_passes_optional_secrets() -> None:
             )
         )
     )
-    env = compose_environ(_inherited(), config)
+    env = compose_environ(_inherited(state), config)
     assert env["KELP_CSRF_TOKEN"] == "csrf"
     assert env["KELP_SESSION_SECRET"] == "session"
 
 
-def test_compose_environ_omits_absent_optional_values() -> None:
+def test_compose_environ_omits_absent_optional_values(tmp_path: Path) -> None:
     config = parse_config(_bytes(_config()))
-    inherited = _inherited()
+    inherited = _inherited(tmp_path / "state")
     inherited.pop("KELP_PRIMARY_MODEL")
     env = compose_environ(inherited, config)
     assert "KELP_PRIMARY_MODEL" not in env
@@ -433,7 +471,7 @@ def test_composed_mapping_is_accepted_by_server_config(tmp_path: Path) -> None:
     state = tmp_path / "state"
     config = parse_config(_bytes(_config()))
     env = compose_environ(
-        _inherited(KELP_LOCAL_STATE_DIR=str(state)),
+        _inherited(state),
         config,
     )
 
@@ -450,3 +488,174 @@ def test_composed_mapping_is_accepted_by_server_config(tmp_path: Path) -> None:
     assert server_config.auth_token == AUTH
     assert server_config.kernel.api_key == API_KEY
     assert server_config.kernel.base_url == "http://127.0.0.1:9/v1"
+
+
+# -- local database layout -------------------------------------------------
+
+
+def test_compose_environ_allows_an_absent_initial_layout(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+
+    env = _compose_for(state)
+
+    assert env["KELP_DB_PATH"] == str(state / "db" / "chat.db")
+    assert not state.exists()
+
+
+def test_compose_environ_allows_missing_database_sidecars(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    database = state / "db"
+    database.mkdir(parents=True)
+    (database / "chat.db").write_bytes(b"offline fixture\n")
+
+    env = _compose_for(state)
+
+    assert env["KELP_DB_PATH"] == str(database / "chat.db")
+    assert sorted(entry.name for entry in database.iterdir()) == ["chat.db"]
+
+
+def test_compose_environ_accepts_regular_database_files(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    database = state / "db"
+    database.mkdir(parents=True)
+    for name in DB_FILENAMES:
+        (database / name).write_bytes(b"offline fixture\n")
+    before = {
+        entry.name: (entry.read_bytes(), entry.stat().st_mtime_ns)
+        for entry in database.iterdir()
+    }
+
+    env = _compose_for(state)
+
+    after = {
+        entry.name: (entry.read_bytes(), entry.stat().st_mtime_ns)
+        for entry in database.iterdir()
+    }
+    assert env["KELP_DB_PATH"] == str(database / "chat.db")
+    assert after == before
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_compose_environ_refuses_a_symlinked_database_directory(
+    tmp_path: Path, dangling: bool
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    target = tmp_path / "outside"
+    if not dangling:
+        target.mkdir()
+    (state / "db").symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ProtocolError) as caught:
+        _compose_for(state)
+
+    assert caught.value.code == "invalid_state_dir"
+
+
+@pytest.mark.parametrize("name", DB_FILENAMES)
+@pytest.mark.parametrize("dangling", [False, True])
+def test_compose_environ_refuses_symlinked_database_files(
+    tmp_path: Path, name: str, dangling: bool
+) -> None:
+    state = tmp_path / "state"
+    database = state / "db"
+    database.mkdir(parents=True)
+    target = tmp_path / "outside"
+    if not dangling:
+        target.write_bytes(b"outside fixture\n")
+    (database / name).symlink_to(target)
+
+    with pytest.raises(ProtocolError) as caught:
+        _compose_for(state)
+
+    assert caught.value.code == "invalid_state_dir"
+    if not dangling:
+        assert target.read_bytes() == b"outside fixture\n"
+
+
+def test_compose_environ_refuses_a_regular_file_database_path(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "db").write_bytes(b"not a directory\n")
+
+    with pytest.raises(ProtocolError) as caught:
+        _compose_for(state)
+
+    assert caught.value.code == "invalid_state_dir"
+
+
+def test_compose_environ_refuses_a_fifo_database_path(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    os.mkfifo(state / "db")
+
+    with pytest.raises(ProtocolError) as caught:
+        _compose_for(state)
+
+    assert caught.value.code == "invalid_state_dir"
+
+
+@pytest.mark.parametrize("name", DB_FILENAMES)
+def test_compose_environ_refuses_directory_entries_at_database_file_names(
+    tmp_path: Path, name: str
+) -> None:
+    state = tmp_path / "state"
+    database = state / "db"
+    database.mkdir(parents=True)
+    (database / name).mkdir()
+
+    with pytest.raises(ProtocolError) as caught:
+        _compose_for(state)
+
+    assert caught.value.code == "invalid_state_dir"
+
+
+def test_compose_environ_refuses_a_fifo_at_a_database_file_name(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    database = state / "db"
+    database.mkdir(parents=True)
+    os.mkfifo(database / "chat.db.lock")
+
+    with pytest.raises(ProtocolError) as caught:
+        _compose_for(state)
+
+    assert caught.value.code == "invalid_state_dir"
+
+
+def test_compose_environ_ignores_unrelated_database_entries(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    database = state / "db"
+    database.mkdir(parents=True)
+    (database / "notes.txt").write_text("owner data\n", encoding="utf-8")
+    (database / "outside").symlink_to(tmp_path / "missing")
+    os.mkfifo(database / "pipe")
+
+    env = _compose_for(state)
+
+    assert env["KELP_DB_PATH"] == str(database / "chat.db")
+
+
+@pytest.mark.parametrize("relative", ["db", "db/chat.db"])
+def test_compose_environ_maps_unexpected_lstat_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    if relative != "db":
+        (state / "db").mkdir()
+    target = state / relative
+    real_lstat = os.lstat
+
+    def fail_for_target(path: object, *args: object, **kwargs: object) -> object:
+        if Path(path) == target:
+            raise PermissionError("denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fail_for_target)
+
+    with pytest.raises(ProtocolError) as caught:
+        _compose_for(state)
+
+    assert caught.value.code == "invalid_state_dir"

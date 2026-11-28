@@ -861,6 +861,44 @@ def test_missing_state_dir_fails_with_echoed_nonce(
     assert AUTH.encode() not in logs
 
 
+def test_non_directory_database_path_fails_before_startup(
+    sidecar_python: str, tmp_path: Path
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    sentinel = state / "db"
+    sentinel.write_bytes(b"disposable non-directory database sentinel\n")
+    sentinel.chmod(0o600)
+    before = sentinel.stat()
+    before_bytes = sentinel.read_bytes()
+
+    status, code, logs = _error_run(
+        sidecar_python,
+        tmp_path,
+        _env(state, tmp_path),
+        frame=_config_payload(),
+    )
+
+    assert status == {
+        "v": 1,
+        "type": "error",
+        "nonce": NONCE,
+        "code": "invalid_state_dir",
+    }
+    assert code == 2
+    after = sentinel.stat()
+    assert sentinel.read_bytes() == before_bytes
+    assert stat.S_ISREG(after.st_mode)
+    assert stat.S_IMODE(after.st_mode) == stat.S_IMODE(before.st_mode)
+    assert after.st_ino == before.st_ino
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert sorted(entry.name for entry in state.iterdir()) == ["db"]
+    assert not (state / "db").is_dir()
+    assert b"Traceback" not in logs
+    for secret in (AUTH, API_KEY, CSRF, SESSION):
+        assert secret.encode() not in logs
+
+
 @pytest.mark.parametrize("state_text", ["relative-state", "/"])
 def test_unsafe_state_dir_is_refused(
     sidecar_python: str, tmp_path: Path, state_text: str
