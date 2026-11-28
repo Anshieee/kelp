@@ -15,6 +15,8 @@
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod account_session;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod account_storage;
 mod bridge;
 #[cfg(all(
     any(test, feature = "bundled-runtime"),

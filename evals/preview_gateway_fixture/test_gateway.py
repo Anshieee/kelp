@@ -890,6 +890,136 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual("released", replay.state)
         self.assertIsNone(replay.reservation)
 
+    def test_equivalent_duplicate_at_exact_expiry_releases_only_owned_row(
+        self,
+    ) -> None:
+        gateway = self.make_gateway(global_limit=self.PRICE * 2)
+        self.seed(gateway, limit=self.PRICE * 2)
+        owned = gateway.reserve(self.credential, self.payload(230))
+        unrelated = gateway.reserve(self.credential, self.payload(231))
+        self.assertEqual("reserved", owned.outcome)
+        self.assertEqual("reserved", unrelated.outcome)
+        self.assertEqual(
+            self.PRICE * 2,
+            gateway.inspect_usage(self.account)["held_units"],
+        )
+        self.assertEqual(self.PRICE * 2, gateway.inspect_global_usage()["held_units"])
+        unrelated_before = gateway.inspect_request(self.account, self.rid(231))
+
+        self.clock.advance(60)
+        replay = gateway.reserve(self.credential, self.payload(230))
+        self.assertEqual("duplicate", replay.outcome)
+        self.assertEqual("released", replay.state)
+        self.assertIsNone(replay.reservation)
+        self.assertEqual(
+            "released",
+            gateway.inspect_request(self.account, self.rid(230))["state"],
+        )
+        self.assertEqual(
+            unrelated_before,
+            gateway.inspect_request(self.account, self.rid(231)),
+        )
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(self.PRICE, gateway.inspect_global_usage()["held_units"])
+
+        reopened = self.make_gateway(global_limit=self.PRICE * 2)
+        self.assertEqual(
+            "released",
+            reopened.inspect_request(self.account, self.rid(230))["state"],
+        )
+        self.assertEqual(
+            unrelated_before,
+            reopened.inspect_request(self.account, self.rid(231)),
+        )
+        self.assertEqual(self.PRICE, reopened.inspect_usage(self.account)["held_units"])
+        self.assertEqual(
+            self.PRICE,
+            reopened.inspect_global_usage()["held_units"],
+        )
+        again = reopened.reserve(self.credential, self.payload(230))
+        self.assertEqual(("duplicate", "released"), (again.outcome, again.state))
+        self.assertIsNone(again.reservation)
+        final = reopened.claim(self.credential, owned.reservation)
+        self.assertEqual(("already_final", "released"), (final.outcome, final.state))
+        self.assertEqual(0, self.upstream.calls)
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            rows = connection.execute(
+                """
+                SELECT request_id, state FROM requests
+                WHERE account_id = ?
+                ORDER BY id
+                """,
+                (self.account,),
+            ).fetchall()
+        self.assertEqual(
+            [(self.rid(230), "released"), (self.rid(231), "reserved")],
+            [tuple(row) for row in rows],
+        )
+
+        self.assertEqual(1, gateway.sweep_expired())
+        self.assertEqual(
+            "released",
+            gateway.inspect_request(self.account, self.rid(231))["state"],
+        )
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_conflicting_payload_at_exact_expiry_reports_durable_state_without_sweep(
+        self,
+    ) -> None:
+        gateway = self.make_gateway(global_limit=self.PRICE * 2)
+        self.seed(gateway, limit=self.PRICE * 2)
+        first = gateway.reserve(self.credential, self.payload(231, text="first"))
+        second = gateway.reserve(self.credential, self.payload(232, text="second"))
+        self.assertEqual("reserved", first.outcome)
+        self.assertEqual("reserved", second.outcome)
+        self.assertEqual(
+            self.PRICE * 2,
+            gateway.inspect_usage(self.account)["held_units"],
+        )
+        before = {
+            number: gateway.inspect_request(self.account, self.rid(number))
+            for number in (231, 232)
+        }
+
+        self.clock.advance(60)
+        conflict = gateway.reserve(
+            self.credential,
+            self.payload(231, text="changed"),
+        )
+        self.assertEqual("conflict", conflict.outcome)
+        self.assertEqual("request_id_conflict", conflict.reason)
+        self.assertEqual("reserved", conflict.state)
+        self.assertIsNone(conflict.reservation)
+        self.assertEqual(
+            before,
+            {
+                number: gateway.inspect_request(self.account, self.rid(number))
+                for number in (231, 232)
+            },
+        )
+        self.assertEqual(
+            self.PRICE * 2,
+            gateway.inspect_usage(self.account)["held_units"],
+        )
+
+        reopened = self.make_gateway(global_limit=self.PRICE * 2)
+        self.assertEqual(
+            before,
+            {
+                number: reopened.inspect_request(self.account, self.rid(number))
+                for number in (231, 232)
+            },
+        )
+        self.assertEqual(
+            self.PRICE * 2,
+            reopened.inspect_usage(self.account)["held_units"],
+        )
+        self.assertEqual(self.PRICE * 2, reopened.inspect_global_usage()["held_units"])
+        self.assertEqual(0, self.upstream.calls)
+
+        self.assertEqual(2, gateway.sweep_expired())
+        self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
     def test_settled_request_is_not_age_released(self) -> None:
         gateway = self.make_gateway()
         self.seed(gateway)
@@ -980,6 +1110,61 @@ class GatewayTest(unittest.TestCase):
         retried = self.make_gateway()
         reserved = retried.reserve(self.credential, self.payload(62))
         self.assertEqual("reserved", reserved.outcome)
+        self.assertEqual(0, self.upstream.calls)
+
+    def test_failed_new_key_reserve_discards_provisional_expired_sweep(
+        self,
+    ) -> None:
+        armed = False
+        stages: list[str] = []
+
+        def fault(stage: str) -> None:
+            stages.append(stage)
+            if armed and stage == "reserve.after_insert":
+                raise StoreFailure(stage)
+
+        gateway = self.make_gateway(fault_hook=fault)
+        self.seed(gateway)
+        abandoned = gateway.reserve(self.credential, self.payload(82))
+        self.assertEqual("reserved", abandoned.outcome)
+        swept_row = gateway.inspect_request(self.account, self.rid(82))
+        self.assertEqual("reserved", swept_row["state"])
+        self.assertEqual(abandoned.reservation.expires_at, swept_row["expires_at"])
+        self.assertEqual(self.PRICE, gateway.inspect_usage(self.account)["held_units"])
+        self.assertEqual(self.PRICE, gateway.inspect_global_usage()["held_units"])
+
+        # The hold is expired but still counts until some transaction sweeps it.
+        self.clock.advance(61)
+
+        armed = True
+        failed = gateway.reserve(self.credential, self.payload(83))
+        self.assertEqual("denied", failed.outcome)
+        self.assertEqual("store_failure", failed.reason)
+        self.assertEqual(2, stages.count("reserve.after_insert"))
+        self.assertEqual(0, self.upstream.calls)
+
+        reopened = self.make_gateway()
+        row = reopened.inspect_request(self.account, self.rid(82))
+        self.assertEqual("reserved", row["state"])
+        self.assertEqual(swept_row["created_at"], row["created_at"])
+        self.assertEqual(swept_row["expires_at"], row["expires_at"])
+        self.assertEqual(swept_row["updated_at"], row["updated_at"])
+        self.assertEqual(swept_row["dispatched_at"], row["dispatched_at"])
+        self.assertEqual(swept_row["settled_units"], row["settled_units"])
+        self.assertEqual(
+            {"held_units": self.PRICE, "spent_units": 0, "limit_units": self.LIMIT},
+            reopened.inspect_usage(self.account),
+        )
+        self.assertEqual(
+            {
+                "held_units": self.PRICE,
+                "spent_units": 0,
+                "limit_units": 1000,
+                "paused": False,
+            },
+            reopened.inspect_global_usage(),
+        )
+        self.assertIsNone(reopened.inspect_request(self.account, self.rid(83)))
         self.assertEqual(0, self.upstream.calls)
 
     def test_store_failure_during_claim_never_reaches_upstream(self) -> None:

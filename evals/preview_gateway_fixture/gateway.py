@@ -488,7 +488,6 @@ class Gateway:
             if now > _SQLITE_MAX_INT - self._reservation_ttl_seconds:
                 self._rollback(connection)
                 return self._reserve_denial("store_failure")
-            self._sweep_expired_locked(connection, now)
             account = connection.execute(
                 "SELECT * FROM accounts WHERE credential_hash = ?",
                 (credential_hash,),
@@ -518,6 +517,49 @@ class Gateway:
                 return self._reserve_denial("price_not_free")
 
             fingerprint = self._fingerprint(parsed)
+
+            existing = connection.execute(
+                """
+                SELECT * FROM requests
+                WHERE account_id = ? AND request_id = ?
+                """,
+                (account["account_id"], parsed.request_id),
+            ).fetchone()
+            if existing is not None:
+                # Resolve same-key retries before the opportunistic sweep so a
+                # conflict reports the committed state, not a provisional one.
+                # No candidate is allocated, so reserve.after_insert does not
+                # fire for a duplicate or conflict.
+                if not hmac.compare_digest(existing["fingerprint"], fingerprint):
+                    self._rollback(connection)
+                    return ReserveResult(
+                        outcome="conflict",
+                        reason="request_id_conflict",
+                        state=existing["state"],
+                        reservation=None,
+                    )
+                if existing["state"] == "reserved" and now >= existing["expires_at"]:
+                    # An equivalent retry of an expired hold releases only its
+                    # own row and commits, so the reported release is durable.
+                    if self._release_reserved(connection, existing, now):
+                        connection.execute("COMMIT")
+                        return ReserveResult(
+                            outcome="duplicate",
+                            reason=None,
+                            state="released",
+                            reservation=None,
+                        )
+                self._rollback(connection)
+                return ReserveResult(
+                    outcome="duplicate",
+                    reason=None,
+                    state=existing["state"],
+                    reservation=None,
+                )
+
+            # New key: release abandoned holds before candidate allocation so
+            # expired rows free their request slots and budget immediately.
+            self._sweep_expired_locked(connection, now)
             token = secrets.token_hex(32)
             expires_at = now + self._reservation_ttl_seconds
             cursor = connection.execute(
@@ -541,43 +583,23 @@ class Gateway:
                     now,
                 ),
             )
+            if cursor.rowcount == 0:
+                # Defensive only: BEGIN IMMEDIATE serializes same-key writers
+                # and the lookup above found no row, so the UNIQUE constraint
+                # should not fire. Discard the sweep and fail closed.
+                self._rollback(connection)
+                return self._reserve_denial("store_failure")
+
             self._fault("reserve.after_insert")
 
-            if cursor.rowcount == 0:
-                row = connection.execute(
-                    """
-                    SELECT * FROM requests
-                    WHERE account_id = ? AND request_id = ?
-                    """,
-                    (account["account_id"], parsed.request_id),
-                ).fetchone()
-                if row is None:
-                    self._rollback(connection)
-                    return self._reserve_denial("store_failure")
-                if not hmac.compare_digest(row["fingerprint"], fingerprint):
-                    self._rollback(connection)
-                    return ReserveResult(
-                        outcome="conflict",
-                        reason="request_id_conflict",
-                        state=row["state"],
-                        reservation=None,
-                    )
-                if row["state"] == "reserved" and now >= row["expires_at"]:
-                    if self._release_reserved(connection, row, now):
-                        connection.execute("COMMIT")
-                        return ReserveResult(
-                            outcome="duplicate",
-                            reason=None,
-                            state="released",
-                            reservation=None,
-                        )
+            # The sweep above changes global held_units after the pause gate
+            # read this row, so re-read it before the monetary checks.
+            global_state = connection.execute(
+                "SELECT * FROM global_usage WHERE singleton = 1"
+            ).fetchone()
+            if global_state is None:
                 self._rollback(connection)
-                return ReserveResult(
-                    outcome="duplicate",
-                    reason=None,
-                    state=row["state"],
-                    reservation=None,
-                )
+                return self._reserve_denial("store_failure")
 
             account_usage = connection.execute(
                 "SELECT * FROM usage WHERE account_id = ?",

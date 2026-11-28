@@ -56,6 +56,32 @@ under an externally shared database. The live OpenRouter trial is separate,
 as is the later fake-tool workflow. Paid bring-your-own-key onboarding is
 outside this proof.
 
+## Same-key replay and expiry
+
+Inside `Gateway.reserve`, after the credential, grant, pause and price checks,
+and inside the same `BEGIN IMMEDIATE` transaction, an existing
+`(account_id, request_id)` row is resolved before the opportunistic expiry
+sweep and before any candidate allocation. `BEGIN IMMEDIATE` serializes
+same-key writers, so this lookup is the dedup linearization point; the
+`UNIQUE (account_id, request_id)` constraint remains as defense.
+
+A changed payload for the same request id returns `conflict` with the
+committed row state and rolls back, so it persists no sweep or other side
+effect. An equivalent replay of a still-live reserved, settled, dispatched,
+uncertain or released row returns `duplicate` with that committed state. If
+the existing row is still `reserved` but expired at the sampled clock, the
+replay releases only that owned row and commits before returning `duplicate`
+with `state="released"`. The returned state, durable row and held budget
+therefore agree, and the released tombstone cannot be redispatched. Unrelated
+expired holds are left untouched by that replay. A genuinely new request id
+sweeps expired holds provisionally inside the same transaction as its candidate
+insert, so the admission's monetary checks and request-count probe see freed
+slots and budget. That sweep persists only if the replacement admission
+commits; a denial, an insert conflict, or a store fault after the insert rolls
+back every swept row, restoring its state and timestamps and both held
+counters. The equivalent-retry release above is separate because it commits
+its own row without allocating a candidate.
+
 ## Offline stream worker
 
 `stream_worker.py` is a test subprocess, not a gateway listener. It
