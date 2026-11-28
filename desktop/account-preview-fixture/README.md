@@ -69,6 +69,15 @@ Rust filter using two pre-provisioned fictional identities. This test is
 separate from the Chromium and Secret Service tests; it does not bind
 browser-verified identity to the gateway.
 
+The separate ignored `auth::tests::preview_integration::ignored_isolated_preview_gateway_round_trip`
+test joins two synthetic Chromium sign-ins to that pipe in one namespace.
+It supplies independently generated inference capabilities from the
+issuer's session record, not browser access or refresh tokens. The signed-in
+ungranted account must reach worker admission and cause no fake upstream
+dispatch; the granted account must stream through the filter and settle
+once. An equivalent retry must not dispatch again. This is not a persistent
+replay, active revocation, or production account-to-chat test.
+
 ## Running the checks
 
 On Linux with cached Cargo dependencies and the libsecret/GLib development

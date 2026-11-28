@@ -22,6 +22,7 @@ use crate::session::secret_service::SecretServiceBackend;
 use crate::session::{CredentialLookup, Retention, SessionVault, StoredSession};
 
 mod issuer_binding;
+mod preview_integration;
 use issuer_binding::{FixtureAccount, InferenceSession};
 
 const SEED: [u8; 32] = [7u8; 32];

@@ -1,6 +1,7 @@
 //! Private protocol adapter for the frozen Python stdio fixture. Not a production transport.
 
-use super::{StreamBoundary, Terminal};
+use super::{Event, StreamBoundary, Terminal, CANARY};
+use crate::auth::AccountId;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -159,11 +160,27 @@ enum CommandFrame<'a> {
 }
 
 #[derive(Serialize)]
-struct Account<'a> {
+pub(crate) struct Account<'a> {
     account_id: &'a str,
     credential: &'a str,
     expires_at: i64,
     granted: bool,
+}
+
+impl<'a> Account<'a> {
+    pub(crate) fn from_issuer_binding(
+        account_id: &'a AccountId,
+        capability: &'a str,
+        expires_at: i64,
+        granted: bool,
+    ) -> Self {
+        Self {
+            account_id: account_id.as_str(),
+            credential: capability,
+            expires_at,
+            granted,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -344,6 +361,109 @@ fn isolation_guard() -> Result<(), Fault> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => Err(Fault::Isolation),
+    }
+}
+
+/// Run the existing worker guard before the combined test starts Chromium.
+pub(crate) fn validate_worker_context() -> Result<(), &'static str> {
+    isolation_guard().map_err(|_| "worker requires the private harness")
+}
+
+/// Exercise only the fixture worker. Its inputs have no slot for a browser
+/// bundle, Access verdict, issuer, subject, or session ID.
+pub(crate) fn verify_bound_preview_round_trip(
+    granted: Account<'_>,
+    denied: Account<'_>,
+) -> Result<(), &'static str> {
+    const REQUEST: &str = "550e8400-e29b-41d4-a716-446655440020";
+    const PROBE: &str = "550e8400-e29b-41d4-a716-446655440021";
+    const PROMPT: &str = "An invented account preview fixture prompt.";
+    let accounts = [granted, denied];
+    let [granted, denied] = accounts.each_ref().map(|account| account.credential);
+    let mut worker = Worker::start().map_err(|_| "isolated worker start")?;
+    worker.setup(&accounts).map_err(|_| "setup command")?;
+    if !matches!(worker.next(), Ok(Observation::Ready)) {
+        return Err("expected ready with zero sends");
+    }
+
+    // No Rust-side admission check: the denied browser's capability is sent
+    // to Python and must resolve to an authenticated but ungranted account.
+    worker
+        .infer(denied, REQUEST, PROMPT)
+        .map_err(|_| "denied infer command")?;
+    expect_no_dispatch(&mut worker, Status::PreviewNotEnabled, 0)?;
+
+    // Exercise the frozen worker's model-input rejection separately from
+    // Rust's delta filter. The fixture marker must not cause a fake send.
+    worker
+        .infer(granted, PROBE, CANARY)
+        .map_err(|_| "marker probe command")?;
+    expect_no_dispatch(&mut worker, Status::InvalidPayload, 0)?;
+
+    worker
+        .infer(granted, REQUEST, PROMPT)
+        .map_err(|_| "granted infer command")?;
+    let partial = [Event::Text("Hello, ".to_owned())];
+    expect_delta(&mut worker, &partial, "Hello, ")?;
+    worker.control(false).map_err(|_| "continue at barrier")?;
+    expect_delta(&mut worker, &partial, "Hello, ")?; // The first fragment must not reach any sink.
+    let filtered = [partial[0].clone(), Event::Text("[filtered]".to_owned())];
+    expect_delta(&mut worker, &filtered, "Hello, [filtered]")?;
+    if !matches!(worker.next(), Ok(Observation::Result(Status::Settled, 1))) {
+        return Err("expected settled with one send");
+    }
+    let [first, second] = filtered;
+    expect_sinks(
+        &worker.protocol.stream,
+        &[first, second, Event::Terminal(Terminal::Success)],
+        "Hello, [filtered]",
+    )?;
+
+    // An equivalent retry is rejected without redispatch. This is not
+    // reconnect/replay of the original response or a durable event journal.
+    worker
+        .infer(granted, REQUEST, PROMPT)
+        .map_err(|_| "equivalent retry command")?;
+    expect_no_dispatch(&mut worker, Status::Duplicate, 1)?;
+    worker.shutdown().map_err(|_| "clean worker EOF and exit")
+}
+
+fn expect_no_dispatch(worker: &mut Worker, status: Status, sends: u64) -> Result<(), &'static str> {
+    if !matches!(worker.next(), Ok(Observation::Result(code, total)) if code == status && total == sends)
+    {
+        return Err(match status {
+            Status::PreviewNotEnabled => "expected ungranted denial with zero sends",
+            Status::InvalidPayload => "expected marker rejection with zero sends",
+            Status::Duplicate => "expected duplicate with no extra send",
+            _ => "unexpected no-dispatch assertion",
+        });
+    }
+    expect_sinks(
+        &worker.protocol.stream,
+        &[Event::Terminal(Terminal::Failed)],
+        "",
+    )
+}
+
+fn expect_delta(worker: &mut Worker, events: &[Event], message: &str) -> Result<(), &'static str> {
+    if !matches!(worker.next(), Ok(Observation::Delta)) {
+        return Err("expected worker delta before terminal");
+    }
+    expect_sinks(&worker.protocol.stream, events, message)
+}
+
+fn expect_sinks(
+    stream: &StreamBoundary,
+    events: &[Event],
+    message: &str,
+) -> Result<(), &'static str> {
+    if stream.live == events
+        && stream.replay_from(0) == events
+        && stream.assistant_message == message
+    {
+        Ok(())
+    } else {
+        Err("unexpected filtered sink events or message")
     }
 }
 
