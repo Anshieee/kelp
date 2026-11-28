@@ -45,3 +45,26 @@ python3 -I -B -m unittest discover -s evals/preview_gateway_fixture \
 The worker does not sign anyone in, validate a remote issuer, filter live
 streams, or make any network request. The combined browser-to-gateway
 acceptance test is separate.
+
+## Revocation boundary
+
+The SQLite fixture can revoke a provisioned synthetic capability in its
+authority store. Recreating `Gateway` over the same store and synthetic
+HMAC key must preserve denial. A revocation committed before dispatch
+prevents a new dispatch commit for that authority. A dispatch that won
+the transaction ordering may still reach the upstream or settle; neither
+revocation nor cancellation can unsend accepted bytes. The in-process
+test does not add an administrative command to the worker's inference pipe.
+
+Local sign-out and worker shutdown do not revoke remote authority. In a
+future production design, a separately authorized management operation
+must target a specific capability generation by a non-bearer identifier.
+An acknowledgement must identify that operation and target and confirm
+durable denial at the authority store. Receipt, queueing, or local exit is
+not confirmation. Timeout, disconnect, a malformed or mismatched reply,
+an unknown target, or an uncertain store result must remain unconfirmed:
+block local reuse across restarts and retry idempotently, or reconcile
+through an authorized status path. A retained remote capability might
+remain usable until denial commits. Publish only fixed outcomes, counts
+and safe correlation metadata, not credentials, prompts, raw frames,
+exceptions, or database and WAL contents.

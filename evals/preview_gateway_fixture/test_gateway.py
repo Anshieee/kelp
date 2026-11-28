@@ -15,6 +15,7 @@ import threading
 import unittest
 import uuid
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -598,6 +599,165 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual("released", refused.state)
         self.assertEqual(0, self.upstream.calls)
         self.assertEqual(0, gateway.inspect_usage(self.account)["held_units"])
+
+    def test_committed_revoke_denies_retained_capability_after_reopen(self) -> None:
+        serving = self.make_gateway()
+        self.seed(serving)
+        retained = self.credential
+        settled_payload = self.payload(550)
+        settled = serving.reserve(retained, settled_payload)
+        self.assertEqual("reserved", settled.outcome)
+        delivered = serving.claim(retained, settled.reservation)
+        self.assertEqual(
+            ("dispatched", "settled", 3),
+            (delivered.outcome, delivered.state, delivered.usage_units),
+        )
+        settled_row = serving.inspect_request(self.account, self.rid(550))
+        self.assertEqual("settled", settled_row["state"])
+        self.assertEqual(3, settled_row["settled_units"])
+
+        pending = serving.reserve(retained, self.payload(551))
+        self.assertEqual("reserved", pending.outcome)
+        self.assertEqual(1, self.upstream.calls)
+        self.assert_usage_totals(serving, held=5, spent=3)
+
+        management = self.make_gateway()
+        management.revoke_credential(retained)
+        stages: list[str] = []
+        # Recreate the serving Gateway with the same store and key, not seed().
+        serving = self.make_gateway(fault_hook=stages.append)
+        refused = serving.claim(retained, pending.reservation)
+        self.assertEqual(
+            ("denied", "revoked", "released"),
+            (refused.outcome, refused.reason, refused.state),
+        )
+        self.assertIsNone(refused.usage_units)
+        self.assertTrue(refused.text is None, "denial returned text")
+        released_row = serving.inspect_request(self.account, self.rid(551))
+        self.assertEqual("released", released_row["state"])
+        self.assertIsNone(released_row["dispatched_at"])
+        self.assertIsNone(released_row["settled_units"])
+        self.assertEqual(1, self.upstream.calls)
+        self.assert_usage_totals(serving, held=0, spent=3)
+
+        for number, payload in ((552, self.payload(552)), (550, settled_payload)):
+            with self.subTest(request_number=number):
+                self.assert_revoked_reserve(serving, retained, payload)
+        self.assertNotIn("reserve.after_insert", stages)
+        self.assertIsNone(serving.inspect_request(self.account, self.rid(552)))
+        self.assertEqual(
+            settled_row, serving.inspect_request(self.account, self.rid(550))
+        )
+        self.assertEqual(
+            released_row, serving.inspect_request(self.account, self.rid(551))
+        )
+        self.assertEqual(1, self.upstream.calls)
+        self.assert_usage_totals(serving, held=0, spent=3)
+
+    def test_dispatch_committed_before_revoke_can_settle(self) -> None:
+        management = self.make_gateway()
+        self.seed(management)
+        retained = self.credential
+        observed_at_entry = []
+
+        def revoke_at_fake_entry() -> None:
+            observed_at_entry.append(
+                management.inspect_request(self.account, self.rid(553))
+            )
+            management.revoke_credential(retained)
+
+        self.upstream.on_call = revoke_at_fake_entry
+        serving = self.make_gateway()
+        reserved = serving.reserve(retained, self.payload(553))
+        self.assertEqual("reserved", reserved.outcome)
+        self.assert_usage_totals(serving, held=5, spent=0)
+        self.clock.advance(1)
+
+        delivered = serving.claim(retained, reserved.reservation)
+        self.assertEqual(1, len(observed_at_entry))
+        row = observed_at_entry[0]
+        self.assertIsNotNone(row)
+        self.assertEqual("dispatched", row["state"])
+        self.assertEqual(self.clock.now, row["dispatched_at"])
+        self.assertIsNone(row["settled_units"])
+        self.assertEqual(
+            ("dispatched", "settled", 3),
+            (delivered.outcome, delivered.state, delivered.usage_units),
+        )
+        settled_row = management.inspect_request(self.account, self.rid(553))
+        self.assertEqual("settled", settled_row["state"])
+        self.assertEqual(3, settled_row["settled_units"])
+        self.assert_usage_totals(management, held=0, spent=3)
+
+        # A later denial uses the same serving object, not a reset of its state.
+        self.assert_revoked_reserve(serving, retained, self.payload(554))
+        self.assertIsNone(management.inspect_request(self.account, self.rid(554)))
+        self.assertEqual(1, self.upstream.calls)
+        self.assert_usage_totals(management, held=0, spent=3)
+
+    def test_unconfirmed_revoke_is_resolved_by_store_and_idempotent_retry(self) -> None:
+        management = self.make_gateway()
+        self.seed(management)
+        retained = self.credential
+
+        def revoke_with_lost_ack(gateway: Gateway, *, delivered: bool) -> None:
+            if delivered:
+                gateway.revoke_credential(retained)
+            raise TimeoutError("synthetic revocation timeout")
+
+        def stored_revocation() -> tuple[int] | None:
+            with closing(sqlite3.connect(self.db_path)) as connection:
+                return connection.execute(
+                    "SELECT credential_revoked FROM accounts WHERE account_id = ?",
+                    (self.account,),
+                ).fetchone()
+
+        # Two modeled outcomes give the same caller-visible timeout. Neither
+        # authorizes inference; inspect the store, then retry only management.
+        with self.assertRaisesRegex(TimeoutError, "^synthetic revocation timeout$"):
+            revoke_with_lost_ack(management, delivered=False)
+        self.assertEqual((0,), stored_revocation())
+
+        with self.assertRaisesRegex(TimeoutError, "^synthetic revocation timeout$"):
+            revoke_with_lost_ack(self.make_gateway(), delivered=True)
+        # Verify the committed bit independently of any Gateway object or cache.
+        self.assertEqual((1,), stored_revocation())
+        # These are denial probes through a fresh Gateway, not a client resume.
+        reopened = self.make_gateway()
+        self.assert_revoked_reserve(reopened, retained, self.payload(555))
+        self.assertIsNone(reopened.inspect_request(self.account, self.rid(555)))
+        self.assert_usage_totals(reopened, held=0, spent=0)
+
+        self.make_gateway().revoke_credential(retained)
+        reopened = self.make_gateway()
+        self.assert_revoked_reserve(reopened, retained, self.payload(556))
+        self.assertIsNone(reopened.inspect_request(self.account, self.rid(556)))
+        self.assertEqual(0, self.upstream.calls)
+        self.assert_usage_totals(reopened, held=0, spent=0)
+
+    def assert_revoked_reserve(
+        self, gateway: Gateway, retained: str, payload: dict[str, object]
+    ) -> None:
+        result = gateway.reserve(retained, payload)
+        self.assertEqual(
+            ("denied", "revoked", None), (result.outcome, result.reason, result.state)
+        )
+        self.assertTrue(result.reservation is None, "denial returned a reservation")
+
+    def assert_usage_totals(self, gateway: Gateway, *, held: int, spent: int) -> None:
+        self.assertEqual(
+            {"held_units": held, "spent_units": spent, "limit_units": self.LIMIT},
+            gateway.inspect_usage(self.account),
+        )
+        self.assertEqual(
+            {
+                "held_units": held,
+                "spent_units": spent,
+                "limit_units": 1000,
+                "paused": False,
+            },
+            gateway.inspect_global_usage(),
+        )
 
     def test_grant_expiry_after_reservation_releases_without_dispatch(self) -> None:
         gateway = self.make_gateway()
