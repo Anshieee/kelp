@@ -86,5 +86,6 @@ impl StreamBoundary {
     }
 }
 
+mod replay_journal;
 mod tests;
 pub(crate) mod worker_protocol;

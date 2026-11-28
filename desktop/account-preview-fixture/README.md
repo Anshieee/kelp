@@ -78,6 +78,14 @@ dispatch; the granted account must stream through the filter and settle
 once. An equivalent retry must not dispatch again. This is not a persistent
 replay, active revocation, or production account-to-chat test.
 
+The separate test-only `stream_boundary/replay_journal.rs` writes one
+finalized, filtered transcript to a private disposable file. It checks
+the trusted account, launch, and request scope and validates the entire
+snapshot before returning events after a cursor. Invalid scope, cursor,
+or snapshot returns no text; replay never starts a worker. The checksum
+detects corruption, not tampering. This fixture neither authorizes a
+user nor proves live or crash-durable replay.
+
 ## Running the checks
 
 On Linux with cached Cargo dependencies and the libsecret/GLib development
