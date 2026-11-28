@@ -30,6 +30,7 @@ const PREVIEW_LAUNCH: &str = "combined-preview-fixture-launch";
 const PREVIEW_REQUEST: &str = "550e8400-e29b-41d4-a716-446655440020";
 const PREVIEW_PROBE: &str = "550e8400-e29b-41d4-a716-446655440021";
 const PREVIEW_CANCEL_REQUEST: &str = "550e8400-e29b-41d4-a716-446655440023";
+const PREVIEW_REVOKED_REQUEST: &str = "550e8400-e29b-41d4-a716-446655440024";
 const PREVIEW_PARTIAL: &str = "Hello, ";
 
 // These are intentionally the only diagnostics crossing the adapter. Do not
@@ -404,8 +405,14 @@ fn isolation_guard() -> Result<(), Fault> {
 }
 
 /// Run the existing worker guard before the combined test starts Chromium.
+/// The combined scenario also needs the separately pinned revocation operator;
+/// the inference-only guard itself remains unchanged.
 pub(crate) fn validate_worker_context() -> Result<(), &'static str> {
-    isolation_guard().map_err(|_| "worker requires the private harness")
+    isolation_guard().map_err(|_| "worker requires the private harness")?;
+    if !Path::new(revocation::REVOKER).is_file() {
+        return Err("worker requires the private harness");
+    }
+    Ok(())
 }
 
 /// Exercise only the fixture worker. Its inputs have no slot for a browser
@@ -566,6 +573,25 @@ pub(crate) fn verify_bound_preview_round_trip(
         .infer(granted, PREVIEW_CANCEL_REQUEST, PROMPT)
         .map_err(|_| "cancelled request retry command")?;
     expect_no_dispatch(&mut worker, Status::Duplicate, 2)?;
+
+    // The separate one-shot operator commits durable denial in the same
+    // disposable store. Only its exact correlated acknowledgement can confirm
+    // the operation; any failure remains unconfirmed and is never retried here.
+    revocation::revoke_account(granted)?;
+    // The retained original capability is resubmitted through the same running
+    // worker. Revocation must surface as the fixed denial, not as an invalid or
+    // expired credential, a duplicate, a new dispatch, or local success.
+    worker
+        .infer(granted, PREVIEW_REVOKED_REQUEST, PROMPT)
+        .map_err(|_| "revoked infer command")?;
+    if !matches!(worker.next(), Ok(Observation::Result(Status::Denied, 2))) {
+        return Err("expected revoked capability denial with two sends");
+    }
+    expect_sinks(
+        &worker.protocol.stream,
+        &[Event::Terminal(Terminal::Failed)],
+        "",
+    )?;
 
     worker.shutdown().map_err(|_| "clean worker EOF and exit")?;
 
@@ -1179,4 +1205,5 @@ fn terminate(
 }
 
 mod live_reader;
+mod revocation;
 mod tests;

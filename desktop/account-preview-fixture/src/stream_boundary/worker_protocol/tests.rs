@@ -900,6 +900,50 @@ fn assert_sinks(stream: &StreamBoundary, expected: &str, terminal: Option<Termin
 }
 
 #[test]
+fn revocation_wire_is_exact_canonical_and_credential_free() {
+    const ID: &str = "550e8400-e29b-41d4-a716-446655440024";
+    assert_eq!(
+        revocation::request_wire(ID).expect("canonical request"),
+        b"{\"v\":1,\"op\":\"revoke\",\"account_id\":\"550e8400-e29b-41d4-a716-446655440024\"}\n"
+    );
+    assert_eq!(
+        revocation::acknowledgement_wire(ID).expect("canonical acknowledgement"),
+        b"{\"v\":1,\"type\":\"revocation\",\"code\":\"committed\",\"account_id\":\"550e8400-e29b-41d4-a716-446655440024\"}\n"
+    );
+    let request = revocation::request_wire(ID).expect("canonical request");
+    assert!(
+        !request
+            .windows(b"credential".len())
+            .any(|window| window == b"credential"),
+        "revocation request carried a credential field"
+    );
+}
+
+#[test]
+fn revocation_rejects_noncanonical_targets_before_launch() {
+    for account_id in [
+        "",
+        "UPPERCASE",
+        "550E8400-E29B-41D4-A716-446655440024",
+        "550e8400e29b41d4a716446655440024",
+        "550e8400-e29b-41d4-a716-44665544002g",
+        "550e8400-e29b-41d4-a716-446655440024\n",
+    ] {
+        let account = Account {
+            account_id,
+            credential: "invented-revocation-credential",
+            expires_at: i64::MAX,
+            granted: true,
+        };
+        assert_eq!(
+            revocation::revoke_account(&account),
+            Err("fixture revocation unconfirmed"),
+            "{account_id:?}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires the dedicated disposable Bubblewrap worker protocol harness"]
 fn ignored_isolated_python_worker_round_trip() {
     const GRANTED: &str = "invented-worker-granted-credential";
