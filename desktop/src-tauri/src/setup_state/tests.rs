@@ -347,6 +347,22 @@ fn second_open_is_busy_until_the_first_store_drops() {
 }
 
 #[test]
+fn dropping_store_releases_lock_even_with_an_open_descriptor_alias() {
+    let temp = TempDir::new("lock alias");
+    let dir = temp.config();
+
+    let store = open_store(&dir);
+    let alias = store._lock.try_clone().expect("clone lock descriptor");
+    assert_eq!(SetupStore::open(&dir).err(), Some(SetupStateError::Busy));
+    drop(store);
+
+    let next_store = SetupStore::open(&dir).expect("owner drop must release the lock");
+    drop(alias);
+    assert_eq!(SetupStore::open(&dir).err(), Some(SetupStateError::Busy));
+    drop(next_store);
+}
+
+#[test]
 fn lock_file_symlink_is_rejected() {
     let temp = TempDir::new("lock symlink");
     let dir = temp.config();

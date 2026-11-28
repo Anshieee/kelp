@@ -175,15 +175,29 @@ pub(crate) struct SavedLocal {
 
 /// A private config directory, its exclusive launch lock, and the marker.
 ///
-/// The lock file descriptor is held until the store is dropped, which releases
-/// the advisory `flock`. Keeping the directory descriptor also makes all
-/// marker operations relative to the validated leaf rather than a path that
-/// could be swapped later. The writer mutex serializes concurrent
-/// `remember_local` calls on a shared store.
+/// The store explicitly releases its advisory `flock` on drop, without waiting
+/// for other descriptors that share the same open file description to close.
+/// Keeping the directory descriptor also makes all marker operations relative
+/// to the validated leaf rather than a path that could be swapped later. The
+/// writer mutex serializes concurrent `remember_local` calls on a shared store.
 pub(crate) struct SetupStore {
     dir: File,
     _lock: File,
     writer: Mutex<()>,
+}
+
+impl Drop for SetupStore {
+    fn drop(&mut self) {
+        // Unlock the still-owned descriptor before File closes it. Closing it
+        // alone would leave the flock held if an alias survived this store.
+        loop {
+            let result = unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) };
+            if result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                // Drop cannot report a failure; normal File cleanup still runs.
+                break;
+            }
+        }
+    }
 }
 
 impl SetupStore {
