@@ -4,6 +4,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -281,6 +282,39 @@ class StreamWorkerTests(unittest.TestCase):
                     global_usage=(0, 5),
                 )
                 worker.finish()
+
+    def test_hard_sigkill_preserves_dispatched_charge_without_settlement(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.send(infer_frame())
+        worker.expect("delta", text="Hello, ")
+        # The read-only helper proves the dispatch is committed and holding
+        # units before the child is killed.
+        worker.expect_accounting(
+            requests=[(GRANTED_ID, "dispatched", 5, None)],
+            granted=(5, 0),
+            global_usage=(5, 0),
+        )
+        # Only the owned Python child receives SIGKILL, with no cancel,
+        # continue or stdin EOF first, and it is reaped before finish() may
+        # close stdin.
+        worker.child.kill()
+        self.assertEqual(worker.child.wait(timeout=TIMEOUT), -signal.SIGKILL)
+        worker.finish(-signal.SIGKILL)
+        # Reinspection through fresh read-only connections: same row, still
+        # dispatched, units still held, nothing settled.
+        self.assertEqual(
+            worker.query(
+                "SELECT account_id, request_id, reserved_units, settled_units,"
+                " state FROM requests"
+            ),
+            [(GRANTED_ID, REQUEST_ID, 5, None, "dispatched")],
+        )
+        worker.expect_accounting(
+            requests=[(GRANTED_ID, "dispatched", 5, None)],
+            granted=(5, 0),
+            global_usage=(5, 0),
+        )
 
     def test_closed_output_after_first_delta_still_charges_full_cost(self):
         worker = WorkerProcess(self)

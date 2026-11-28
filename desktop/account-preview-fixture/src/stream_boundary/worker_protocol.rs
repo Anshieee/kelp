@@ -3,6 +3,7 @@
 use super::replay_journal::{self, JournalError, Scope};
 use super::{Event, StreamBoundary, Terminal, CANARY};
 use crate::auth::AccountId;
+use live_reader::{ActiveReader, Binding, Claim, ReaderError};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -223,6 +224,9 @@ struct Protocol {
     phase: Phase,
     sends: u64,
     stream: StreamBoundary,
+    // Private identity captured per started stream. It is never derived from
+    // reader input, so identical metadata on another adapter cannot match it.
+    binding: Option<Binding>,
 }
 
 impl Protocol {
@@ -238,10 +242,36 @@ impl Protocol {
         self.advance(Phase::New, Phase::AwaitingReady)
     }
 
-    fn infer(&mut self) -> Result<(), Fault> {
+    fn infer(&mut self, owner: &Account<'_>, request_id: &str) -> Result<(), Fault> {
+        // Bind to the trusted account object whose credential is sent below.
+        let binding =
+            Binding::new(owner.account_id, PREVIEW_LAUNCH, request_id).map_err(|_| Fault::Phase)?;
+        // Replacing the stream is only visible to old readers through the
+        // binding's private identity; reset before any new delta can be pushed.
         self.advance(Phase::Idle, Phase::First)?;
+        self.binding = Some(binding);
         self.stream = StreamBoundary::default();
         Ok(())
+    }
+
+    fn start_reader(&self, claim: Claim<'_>) -> Result<ActiveReader, ReaderError> {
+        let binding = self.binding.as_ref().ok_or(ReaderError::Unbound)?;
+        ActiveReader::start(binding, claim)
+    }
+
+    fn resume_reader(
+        &self,
+        claim: Claim<'_>,
+        checkpoint: &live_reader::Checkpoint,
+    ) -> Result<ActiveReader, ReaderError> {
+        let binding = self.binding.as_ref().ok_or(ReaderError::Unbound)?;
+        let consumed = self.stream.replay_from(0).len();
+        ActiveReader::resume(binding, claim, checkpoint, consumed)
+    }
+
+    fn poll_reader<'s>(&'s self, reader: &mut ActiveReader) -> Result<&'s [Event], ReaderError> {
+        let binding = self.binding.as_ref().ok_or(ReaderError::Unbound)?;
+        reader.poll(binding, &self.stream)
     }
 
     fn control(&mut self, cancel: bool) -> Result<(), Fault> {
@@ -396,29 +426,102 @@ pub(crate) fn verify_bound_preview_round_trip(
     // No Rust-side admission check: the denied browser's capability is sent
     // to Python and must resolve to an authenticated but ungranted account.
     worker
-        .infer(denied.credential, PREVIEW_REQUEST, PROMPT)
+        .infer(denied, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "denied infer command")?;
     expect_no_dispatch(&mut worker, Status::PreviewNotEnabled, 0)?;
 
     // Exercise the frozen worker's model-input rejection separately from
     // Rust's delta filter. The fixture marker must not cause a fake send.
     worker
-        .infer(granted.credential, PREVIEW_PROBE, CANARY)
+        .infer(granted, PREVIEW_PROBE, CANARY)
         .map_err(|_| "marker probe command")?;
     expect_no_dispatch(&mut worker, Status::InvalidPayload, 0)?;
 
     worker
-        .infer(granted.credential, PREVIEW_REQUEST, PROMPT)
+        .infer(granted, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "granted infer command")?;
     let partial = [Event::Text(PREVIEW_PARTIAL.to_owned())];
     expect_delta(&mut worker, &partial, PREVIEW_PARTIAL)?;
+
+    // Active-reader reconnect. The first view consumes the first partial only,
+    // then detaches while the real worker is blocked at its barrier awaiting
+    // the existing explicit continue. No reader operation dispatches anything.
+    let checkpoint = {
+        let mut reader = start_active_reader(&worker, granted, PREVIEW_LAUNCH, PREVIEW_REQUEST)
+            .map_err(|_| "start first active reader")?;
+        let first = worker
+            .protocol
+            .poll_reader(&mut reader)
+            .map_err(|_| "read first partial")?;
+        if first != partial.as_slice() || reader.cursor() != 1 {
+            return Err("active reader did not consume exactly the first partial");
+        }
+        reader.detach()
+    };
+
+    // A valid granted checkpoint plus the actual other signed-in account must
+    // not resume, even while the real worker is blocked at its barrier.
+    if resume_active_reader(
+        &worker,
+        denied,
+        PREVIEW_LAUNCH,
+        PREVIEW_REQUEST,
+        &checkpoint,
+    )
+    .err()
+        != Some(ReaderError::Scope)
+    {
+        return Err("active reader accepted the other issuer's account");
+    }
+
+    let mut reader = resume_active_reader(
+        &worker,
+        granted,
+        PREVIEW_LAUNCH,
+        PREVIEW_REQUEST,
+        &checkpoint,
+    )
+    .map_err(|_| "resume active reader at the exact end")?;
+    if !worker
+        .protocol
+        .poll_reader(&mut reader)
+        .map_err(|_| "poll pending reader")?
+        .is_empty()
+    {
+        return Err("active reader released records while the worker was pending");
+    }
+
     worker.control(false).map_err(|_| "continue at barrier")?;
-    expect_delta(&mut worker, &partial, PREVIEW_PARTIAL)?; // The first fragment must not reach any sink.
+    // First post-continue delta is only a marker prefix: no event, no bytes.
+    expect_delta(&mut worker, &partial, PREVIEW_PARTIAL)?;
+    if !worker
+        .protocol
+        .poll_reader(&mut reader)
+        .map_err(|_| "poll split marker")?
+        .is_empty()
+    {
+        return Err("active reader released an unresolved marker prefix");
+    }
     let filtered = [partial[0].clone(), Event::Text("[filtered]".to_owned())];
     expect_delta(&mut worker, &filtered, "Hello, [filtered]")?;
+    let suffix = worker
+        .protocol
+        .poll_reader(&mut reader)
+        .map_err(|_| "poll filtered suffix")?;
+    if suffix != [filtered[1].clone()].as_slice() {
+        return Err("active reader did not reconnect for only the filtered suffix");
+    }
     if !matches!(worker.next(), Ok(Observation::Result(Status::Settled, 1))) {
         return Err("expected settled with one send");
     }
+    let terminal = worker
+        .protocol
+        .poll_reader(&mut reader)
+        .map_err(|_| "poll genuine terminal")?;
+    if terminal != [Event::Terminal(Terminal::Success)].as_slice() || reader.cursor() != 3 {
+        return Err("active reader did not observe the genuine terminal exactly once");
+    }
+    let settled = reader.detach();
     let [first, second] = filtered;
     expect_sinks(
         &worker.protocol.stream,
@@ -440,12 +543,19 @@ pub(crate) fn verify_bound_preview_round_trip(
 
     // The same-worker duplicate is a separate check for no redispatch, not replay.
     worker
-        .infer(granted.credential, PREVIEW_REQUEST, PROMPT)
+        .infer(granted, PREVIEW_REQUEST, PROMPT)
         .map_err(|_| "equivalent retry command")?;
+    // The replacement has a fresh private stream identity. A fresh claim for
+    // the current account still cannot resume the settled checkpoint.
+    if resume_active_reader(&worker, granted, PREVIEW_LAUNCH, PREVIEW_REQUEST, &settled).err()
+        != Some(ReaderError::Stale)
+    {
+        return Err("active reader survived stream replacement");
+    }
     expect_no_dispatch(&mut worker, Status::Duplicate, 1)?;
 
     worker
-        .infer(granted.credential, PREVIEW_CANCEL_REQUEST, PROMPT)
+        .infer(granted, PREVIEW_CANCEL_REQUEST, PROMPT)
         .map_err(|_| "cancellation infer command")?;
     expect_delta(&mut worker, &partial, PREVIEW_PARTIAL)?;
     worker.control(true).map_err(|_| "cancel at barrier")?;
@@ -453,7 +563,7 @@ pub(crate) fn verify_bound_preview_round_trip(
     // state is committed. Check through the protocol, not the worker database.
     expect_cancelled(&mut worker)?;
     worker
-        .infer(granted.credential, PREVIEW_CANCEL_REQUEST, PROMPT)
+        .infer(granted, PREVIEW_CANCEL_REQUEST, PROMPT)
         .map_err(|_| "cancelled request retry command")?;
     expect_no_dispatch(&mut worker, Status::Duplicate, 2)?;
 
@@ -462,6 +572,37 @@ pub(crate) fn verify_bound_preview_round_trip(
     // Reopen the finalized snapshot only after clean exit; this is neither
     // in-flight resume nor crash recovery and does not start another worker.
     verify_finalized_preview_replay(replay_dir, granted.account_id, denied.account_id)
+}
+
+fn reader_claim<'a>(
+    owner: &'a Account<'_>,
+    launch: &'a str,
+    request: &'a str,
+) -> Result<Claim<'a>, ReaderError> {
+    Claim::new(owner.account_id, launch, request)
+}
+
+fn start_active_reader(
+    worker: &Worker,
+    owner: &Account<'_>,
+    launch: &str,
+    request: &str,
+) -> Result<ActiveReader, ReaderError> {
+    worker
+        .protocol
+        .start_reader(reader_claim(owner, launch, request)?)
+}
+
+fn resume_active_reader(
+    worker: &Worker,
+    owner: &Account<'_>,
+    launch: &str,
+    request: &str,
+    checkpoint: &live_reader::Checkpoint,
+) -> Result<ActiveReader, ReaderError> {
+    worker
+        .protocol
+        .resume_reader(reader_claim(owner, launch, request)?, checkpoint)
 }
 
 fn expect_cancelled(worker: &mut Worker) -> Result<(), &'static str> {
@@ -714,12 +855,12 @@ impl Worker {
         self.checked(result)
     }
 
-    fn infer(&mut self, credential: &str, request_id: &str, text: &str) -> Result<(), Fault> {
+    fn infer(&mut self, owner: &Account<'_>, request_id: &str, text: &str) -> Result<(), Fault> {
         self.deadline = Instant::now() + EXCHANGE_LIMIT;
-        let result = self.protocol.infer().and_then(|()| {
+        let result = self.protocol.infer(owner, request_id).and_then(|()| {
             self.send(CommandFrame::Infer {
                 v: 1,
-                credential,
+                credential: owner.credential,
                 payload: Payload {
                     request_id,
                     model: "kelp-preview-text-1",
@@ -1037,4 +1178,5 @@ fn terminate(
     }
 }
 
+mod live_reader;
 mod tests;

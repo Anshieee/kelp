@@ -1,3 +1,4 @@
+use super::live_reader::{ActiveReader, Binding, Claim, ReaderError};
 use super::*;
 use crate::stream_boundary::{Event, CANARY};
 
@@ -162,7 +163,10 @@ fn serializes_only_the_v1_infer_fields_and_caps_the_wire() {
 #[test]
 fn rejects_control_commands_outside_the_barrier() {
     let mut protocol = Protocol::default();
-    assert!(matches!(protocol.infer(), Err(Fault::Phase)));
+    assert!(matches!(
+        protocol.infer(&granted_account(), READER_REQUEST),
+        Err(Fault::Phase)
+    ));
     protocol.setup().expect("start setup");
     assert!(matches!(protocol.setup(), Err(Fault::Phase)));
     assert!(matches!(protocol.control(false), Err(Fault::Phase)));
@@ -173,14 +177,19 @@ fn rejects_control_commands_outside_the_barrier() {
     .expect("first ready");
     assert!(matches!(protocol.setup(), Err(Fault::Phase)));
     assert!(matches!(protocol.control(true), Err(Fault::Phase)));
-    protocol.infer().expect("infer");
+    protocol
+        .infer(&granted_account(), READER_REQUEST)
+        .expect("infer");
     assert!(matches!(protocol.control(false), Err(Fault::Phase)));
     accept(
         &mut protocol,
         b"{\"v\":1,\"type\":\"delta\",\"text\":\"Hello, \"}\n",
     )
     .expect("first delta");
-    assert!(matches!(protocol.infer(), Err(Fault::Phase)));
+    assert!(matches!(
+        protocol.infer(&granted_account(), READER_REQUEST),
+        Err(Fault::Phase)
+    ));
     protocol.control(false).expect("continue at barrier");
     assert!(matches!(protocol.control(true), Err(Fault::Phase)));
 }
@@ -293,6 +302,34 @@ const SETTLED: &[u8] =
     b"{\"v\":1,\"type\":\"result\",\"code\":\"settled\",\"fake_sends\":1,\"usage_units\":3}\n";
 const CANCELLED: &[u8] = b"{\"v\":1,\"type\":\"result\",\"code\":\"cancelled\",\"fake_sends\":1}\n";
 
+const GRANTED_CRED: &str = "invented-granted";
+const DENIED_CRED: &str = "invented-denied";
+const GRANTED_ACCOUNT: &str = "550e8400-e29b-41d4-a716-446655440000";
+const DENIED_ACCOUNT: &str = "550e8400-e29b-41d4-a716-446655440001";
+const READER_REQUEST: &str = "550e8400-e29b-41d4-a716-446655440010";
+
+fn granted_account() -> Account<'static> {
+    Account {
+        account_id: GRANTED_ACCOUNT,
+        credential: GRANTED_CRED,
+        expires_at: i64::MAX,
+        granted: true,
+    }
+}
+
+fn denied_account() -> Account<'static> {
+    Account {
+        account_id: DENIED_ACCOUNT,
+        credential: DENIED_CRED,
+        expires_at: i64::MAX,
+        granted: false,
+    }
+}
+
+fn reader_claim() -> Claim<'static> {
+    Claim::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("valid reader claim")
+}
+
 fn worker_pipes(protocol: Protocol) -> (Worker, io::PipeWriter, io::PipeWriter) {
     let (stdout, stdout_writer) = io::pipe().expect("mock stdout pipe");
     let (stderr, stderr_writer) = io::pipe().expect("mock stderr pipe");
@@ -359,7 +396,10 @@ fn bound_cancellation_rejects_wrong_terminal_extra_send_and_extra_text() {
             worker.next(),
             Ok(Observation::Result(Status::Settled, 1))
         ));
-        worker.protocol.infer().expect("fresh infer");
+        worker
+            .protocol
+            .infer(&granted_account(), READER_REQUEST)
+            .expect("fresh infer");
         stdout.write_all(FIRST).expect("queue ordinary partial");
         assert!(matches!(worker.next(), Ok(Observation::Delta)));
         worker.protocol.control(true).expect("cancel at barrier");
@@ -477,6 +517,255 @@ fn coalesced_deltas_before_result_are_valid_without_a_suffix() {
     );
 }
 
+#[test]
+fn active_reader_returns_each_record_once_and_accepts_the_exact_end() {
+    let mut stream = StreamBoundary::default();
+    stream.push_delta(PREVIEW_PARTIAL);
+    let binding =
+        Binding::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("trusted binding");
+
+    let mut reader = ActiveReader::start(&binding, reader_claim()).expect("start");
+    let first = reader.poll(&binding, &stream).expect("first poll");
+    assert!(first == [Event::Text(PREVIEW_PARTIAL.to_owned())].as_slice());
+    stream.push_delta("[filtered]");
+    let second = reader.poll(&binding, &stream).expect("second poll");
+    assert!(second == [Event::Text("[filtered]".to_owned())].as_slice());
+    stream.finish(Terminal::Success);
+    let terminal = reader.poll(&binding, &stream).expect("terminal poll");
+    assert!(terminal == [Event::Terminal(Terminal::Success)].as_slice());
+    assert!(reader
+        .poll(&binding, &stream)
+        .expect("exact end")
+        .is_empty());
+    assert!(reader.cursor() == 3);
+
+    let checkpoint = reader.detach();
+    let mut at_end = ActiveReader::resume(&binding, reader_claim(), &checkpoint, 3)
+        .expect("resume at exact end");
+    assert!(at_end
+        .poll(&binding, &stream)
+        .expect("exact end")
+        .is_empty());
+}
+
+#[test]
+fn active_reader_rejects_a_foreign_account_launch_or_request() {
+    let binding =
+        Binding::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("trusted binding");
+    for (case, claim) in [
+        (
+            "account",
+            Claim::new(DENIED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST),
+        ),
+        (
+            "launch",
+            Claim::new(GRANTED_ACCOUNT, "other-fixture-launch", READER_REQUEST),
+        ),
+        (
+            "request",
+            Claim::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, PREVIEW_PROBE),
+        ),
+    ] {
+        assert!(
+            ActiveReader::start(&binding, claim.expect("valid claim")).err()
+                == Some(ReaderError::Scope),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn resume_requires_a_fresh_claim_matching_the_actual_binding() {
+    let mut stream = StreamBoundary::default();
+    stream.push_delta(PREVIEW_PARTIAL);
+    let binding =
+        Binding::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("trusted binding");
+    let mut reader = ActiveReader::start(&binding, reader_claim()).expect("start");
+    assert!(
+        reader.poll(&binding, &stream).expect("first partial")
+            == [Event::Text(PREVIEW_PARTIAL.to_owned())].as_slice()
+    );
+    let checkpoint = reader.detach();
+
+    // A valid granted checkpoint plus the actual ungranted signed-in account
+    // must not resume; the checkpoint is a position, not current authority.
+    let denied = Claim::new(DENIED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("denied claim");
+    assert!(
+        ActiveReader::resume(&binding, denied, &checkpoint, 1).err() == Some(ReaderError::Scope)
+    );
+    for (case, claim) in [
+        (
+            "launch",
+            Claim::new(GRANTED_ACCOUNT, "other-fixture-launch", READER_REQUEST),
+        ),
+        (
+            "request",
+            Claim::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, PREVIEW_PROBE),
+        ),
+    ] {
+        assert!(
+            ActiveReader::resume(&binding, claim.expect("claim"), &checkpoint, 1).err()
+                == Some(ReaderError::Scope),
+            "{case}"
+        );
+    }
+
+    // Failed attempts do not consume the checkpoint; the correct claim may
+    // retry a previously consumed offset and only sees the exact-end suffix.
+    let mut resumed =
+        ActiveReader::resume(&binding, reader_claim(), &checkpoint, 1).expect("resume");
+    assert!(resumed
+        .poll(&binding, &stream)
+        .expect("exact end")
+        .is_empty());
+    assert!(resumed.cursor() == 1);
+}
+
+#[test]
+fn two_views_resume_the_same_earlier_checkpoint_independently() {
+    let binding =
+        Binding::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("trusted binding");
+    let mut stream = StreamBoundary::default();
+    stream.push_delta(PREVIEW_PARTIAL);
+    let mut initial = ActiveReader::start(&binding, reader_claim()).expect("start");
+    let first = initial.poll(&binding, &stream).expect("first partial");
+    assert!(first.len() == 1);
+    let checkpoint = initial.detach();
+
+    stream.push_delta(CANARY);
+    stream.finish(Terminal::Success);
+    let suffix = [
+        Event::Text("[filtered]".to_owned()),
+        Event::Terminal(Terminal::Success),
+    ];
+    for _ in 0..2 {
+        let mut resumed =
+            ActiveReader::resume(&binding, reader_claim(), &checkpoint, 3).expect("resume");
+        assert!(resumed.poll(&binding, &stream).expect("suffix") == suffix);
+        assert!(resumed.poll(&binding, &stream).expect("end").is_empty());
+    }
+}
+
+#[test]
+fn attached_reader_turns_stale_when_the_stream_is_replaced() {
+    let mut stream = StreamBoundary::default();
+    stream.push_delta(PREVIEW_PARTIAL);
+    let old = Binding::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("old binding");
+    let current =
+        Binding::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("current binding");
+    let mut replacement = StreamBoundary::default();
+    replacement.push_delta("A different fictional stream.");
+
+    let mut reader = ActiveReader::start(&old, reader_claim()).expect("start");
+    assert!(reader.poll(&current, &replacement).err() == Some(ReaderError::Stale));
+    assert!(reader.cursor() == 0, "stale poll advanced the cursor");
+    let checkpoint = reader.detach();
+    assert!(
+        ActiveReader::resume(&current, reader_claim(), &checkpoint, 1).err()
+            == Some(ReaderError::Stale)
+    );
+}
+
+#[test]
+fn active_reader_never_releases_an_unresolved_marker_prefix() {
+    let mut stream = StreamBoundary::default();
+    stream.push_delta(&CANARY[..15]);
+    let binding = Binding::new(GRANTED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("binding");
+    let mut reader = ActiveReader::start(&binding, reader_claim()).expect("start");
+
+    assert!(reader
+        .poll(&binding, &stream)
+        .expect("prefix poll")
+        .is_empty());
+    stream.push_delta(&CANARY[15..]);
+    let completed = reader.poll(&binding, &stream).expect("completed poll");
+    assert!(completed == [Event::Text("[filtered]".to_owned())].as_slice());
+    stream.finish(Terminal::Success);
+    let terminal = reader.poll(&binding, &stream).expect("terminal poll");
+    assert!(terminal == [Event::Terminal(Terminal::Success)].as_slice());
+}
+
+#[test]
+fn binding_and_claim_reuse_the_journal_scope_shape() {
+    for (account, launch, request) in [
+        ("UPPERCASE", PREVIEW_LAUNCH, READER_REQUEST),
+        (GRANTED_ACCOUNT, PREVIEW_LAUNCH, ""),
+        (GRANTED_ACCOUNT, PREVIEW_LAUNCH, "bad id"),
+        (GRANTED_ACCOUNT, "bad/id", READER_REQUEST),
+    ] {
+        assert!(
+            Binding::new(account, launch, request).err() == Some(ReaderError::InvalidScope),
+            "binding accepted an invalid scope"
+        );
+        assert!(
+            Claim::new(account, launch, request).err() == Some(ReaderError::InvalidScope),
+            "claim accepted an invalid scope"
+        );
+    }
+}
+
+#[test]
+fn protocol_binds_the_reader_to_the_trusted_owner_and_resets_on_infer() {
+    assert!(Protocol::default().start_reader(reader_claim()).err() == Some(ReaderError::Unbound));
+    let mut protocol = Protocol::default();
+    protocol.setup().expect("setup");
+    accept(&mut protocol, READY).expect("ready");
+
+    // The trusted account passed with the command is what the stream binds
+    // to; a reader naming another account is rejected even while fresh.
+    let denied = denied_account();
+    protocol
+        .infer(&denied, READER_REQUEST)
+        .expect("denied infer");
+    let denied_claim = Claim::new(DENIED_ACCOUNT, PREVIEW_LAUNCH, READER_REQUEST).expect("claim");
+    let mut reader = protocol.start_reader(denied_claim).expect("start denied");
+    assert!(protocol
+        .poll_reader(&mut reader)
+        .expect("empty denied")
+        .is_empty());
+    assert!(
+        protocol.start_reader(reader_claim()).err() == Some(ReaderError::Scope),
+        "reader bound to an account the fixture did not use"
+    );
+    accept(
+        &mut protocol,
+        b"{\"v\":1,\"type\":\"result\",\"code\":\"preview_not_enabled\",\"fake_sends\":0}\n",
+    )
+    .expect("denial result");
+    let checkpoint = reader.detach();
+
+    protocol
+        .infer(&granted_account(), READER_REQUEST)
+        .expect("granted infer");
+    assert!(protocol.resume_reader(reader_claim(), &checkpoint).err() == Some(ReaderError::Stale));
+
+    accept(&mut protocol, FIRST).expect("first delta");
+    let mut reader = protocol
+        .start_reader(reader_claim())
+        .expect("start granted");
+    let events = protocol.poll_reader(&mut reader).expect("poll granted");
+    assert!(events == [Event::Text(PREVIEW_PARTIAL.to_owned())].as_slice());
+}
+
+#[test]
+fn checkpoints_cannot_cross_protocol_instances_with_identical_metadata() {
+    let mut first = Protocol::default();
+    let mut second = Protocol::default();
+    for protocol in [&mut first, &mut second] {
+        protocol.setup().expect("setup");
+        accept(protocol, READY).expect("ready");
+        protocol
+            .infer(&granted_account(), READER_REQUEST)
+            .expect("infer");
+        accept(protocol, FIRST).expect("first delta");
+    }
+    let mut reader = first.start_reader(reader_claim()).expect("start");
+    let events = first.poll_reader(&mut reader).expect("poll");
+    assert!(events == [Event::Text(PREVIEW_PARTIAL.to_owned())].as_slice());
+    let checkpoint = reader.detach();
+    assert!(second.resume_reader(reader_claim(), &checkpoint).err() == Some(ReaderError::Stale));
+}
+
 struct FakeChild {
     pending: bool,
     kill_fails: bool,
@@ -584,7 +873,9 @@ fn awaiting_response() -> Protocol {
         b"{\"v\":1,\"type\":\"ready\",\"fake_sends\":0}\n",
     )
     .expect("ready");
-    protocol.infer().expect("infer");
+    protocol
+        .infer(&granted_account(), READER_REQUEST)
+        .expect("infer");
     protocol
 }
 
@@ -635,7 +926,7 @@ fn ignored_isolated_python_worker_round_trip() {
     assert!(matches!(worker.next(), Ok(Observation::Ready)));
 
     worker
-        .infer(DENIED, FIRST_ID, PROMPT)
+        .infer(&accounts[1], FIRST_ID, PROMPT)
         .expect("denied infer command");
     assert!(matches!(
         worker.next(),
@@ -644,7 +935,7 @@ fn ignored_isolated_python_worker_round_trip() {
     assert_sinks(&worker.protocol.stream, "", Some(Terminal::Failed));
 
     worker
-        .infer(GRANTED, FIRST_ID, PROMPT)
+        .infer(&accounts[0], FIRST_ID, PROMPT)
         .expect("granted infer command");
     assert!(matches!(worker.next(), Ok(Observation::Delta)));
     assert_sinks(&worker.protocol.stream, "Hello, ", None);
@@ -664,7 +955,7 @@ fn ignored_isolated_python_worker_round_trip() {
     );
 
     worker
-        .infer(GRANTED, FIRST_ID, PROMPT)
+        .infer(&accounts[0], FIRST_ID, PROMPT)
         .expect("duplicate infer command");
     assert!(matches!(
         worker.next(),
@@ -673,7 +964,7 @@ fn ignored_isolated_python_worker_round_trip() {
     assert_sinks(&worker.protocol.stream, "", Some(Terminal::Failed));
 
     worker
-        .infer(GRANTED, SECOND_ID, PROMPT)
+        .infer(&accounts[0], SECOND_ID, PROMPT)
         .expect("fresh infer command");
     assert!(matches!(worker.next(), Ok(Observation::Delta)));
     assert_sinks(&worker.protocol.stream, "Hello, ", None);
