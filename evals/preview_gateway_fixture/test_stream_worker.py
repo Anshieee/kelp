@@ -1,5 +1,6 @@
-"""Black-box subprocess tests for the disposable preview stream worker."""
+"""Black-box subprocess tests for the preview stream worker and revocation operator."""
 
+import importlib.util
 import json
 import os
 import select
@@ -12,8 +13,10 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("stream_worker.py")
+REVOKE_SCRIPT = Path(__file__).resolve().with_name("revoke_worker.py")
 FRAME_LIMIT = 16 * 1024
 TIMEOUT = 5
 GRANTED = "fictional-opaque-credential-g"
@@ -24,10 +27,70 @@ PROMPT = "Fictional private prompt for the streaming fixture."
 MARKER = "KELP_SYNTHETIC_STREAM_CANARY"
 MODEL = "kelp-preview-text-1"
 REQUEST_ID = "6eb42dc0-3bd5-4771-93a2-96358c63c041"
+REVOCATION = b'{"v":1,"type":"revocation","code":"committed","account_id":"'
+REVOKE_STORE = "preview-worker.sqlite3"
 
 
 def command(op, **fields):
     return {"v": 1, "op": op, **fields}
+
+
+def encoded(frame):
+    return json.dumps(frame, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def revoke_frame(account_id=GRANTED_ID):
+    return command("revoke", account_id=account_id)
+
+
+def revoke_wire(account_id=GRANTED_ID):
+    return encoded(revoke_frame(account_id))
+
+
+def run_revoke(directory, payload):
+    """Run only the fixed operator with no arguments, environment or shell."""
+    return subprocess.run(
+        ["/usr/bin/python3", "-I", "-B", str(REVOKE_SCRIPT)],
+        input=payload,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=directory,
+        env={},
+        shell=False,
+        timeout=TIMEOUT,
+    )
+
+
+def load_revoke_module():
+    """Load the operator in-process for deterministic connection inspection."""
+    spec = importlib.util.spec_from_file_location(
+        "_kelp_preview_revoke_worker_test", REVOKE_SCRIPT
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class SynchronousTrackingConnection:
+    """Proxy a real SQLite connection without adding a fixture runtime hook."""
+
+    def __init__(self, connection, statements, observed):
+        self._connection = connection
+        self._observed = observed
+        connection.set_trace_callback(statements.append)
+
+    def execute(self, sql, parameters=()):
+        return self._connection.execute(sql, parameters)
+
+    def close(self):
+        try:
+            self._observed.append(
+                self._connection.execute("PRAGMA synchronous").fetchone()[0]
+            )
+        finally:
+            self._connection.close()
 
 
 def setup_frame():
@@ -218,6 +281,33 @@ class WorkerProcess:
             == [global_usage],
             "unexpected global totals",
         )
+
+    def store_snapshot(self):
+        """Return every durable row the fixture may mutate, in fixed order."""
+        return {
+            "accounts": self.query(
+                "SELECT account_id, credential_hash, credential_revoked,"
+                " credential_expires_at, grant_limit_units, grant_expires_at,"
+                " paused, created_at FROM accounts ORDER BY account_id"
+            ),
+            "usage": self.query(
+                "SELECT account_id, held_units, spent_units FROM usage ORDER BY account_id"
+            ),
+            "global_usage": self.query(
+                "SELECT singleton, limit_units, held_units, spent_units, paused"
+                " FROM global_usage"
+            ),
+            "requests": self.query(
+                "SELECT account_id, request_id, model, reserved_units, settled_units,"
+                " state, created_at, expires_at, dispatched_at, updated_at"
+                " FROM requests ORDER BY id"
+            ),
+        }
+
+    def assert_store_unchanged(self, before):
+        after = self.store_snapshot()
+        for name, rows in before.items():
+            self.test.assertEqual(after[name], rows, f"unexpected {name} mutation")
 
 
 class StreamWorkerTests(unittest.TestCase):
@@ -550,3 +640,451 @@ class StreamWorkerTests(unittest.TestCase):
             granted=(5, 0),
             global_usage=(5, 0),
         )
+
+    def test_revocation_operator_commits_durably_and_denies_the_granted_capability(
+        self,
+    ):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.send(infer_frame())
+        worker.expect("delta", text="Hello, ")
+        worker.send(command("continue"))
+        worker.expect("delta", text="KELP_SYNTHETIC_")
+        worker.expect("delta", text="STREAM_CANARY")
+        worker.expect("result", code="settled", fake_sends=1, usage_units=3)
+        before = worker.store_snapshot()
+        expected_wire = REVOCATION + GRANTED_ID.encode("ascii") + b'"}\n'
+
+        result = run_revoke(worker.directory, revoke_wire())
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr),
+            (0, expected_wire, b""),
+        )
+        self.assertEqual(
+            worker.query(
+                "SELECT account_id, credential_revoked, grant_limit_units,"
+                " grant_expires_at, paused, credential_expires_at"
+                " FROM accounts ORDER BY account_id"
+            ),
+            [
+                (GRANTED_ID, 1, 100, 4_102_444_800, 0, 4_102_444_800),
+                (UNGRANTED_ID, 0, None, None, 0, 4_102_444_800),
+            ],
+            "revocation changed more than the granted account's durable flag",
+        )
+        for name in ("usage", "global_usage", "requests"):
+            self.assertEqual(
+                worker.store_snapshot()[name], before[name], f"revocation {name}"
+            )
+
+        # A retry is idempotent and re-confirms the same committed target.
+        retry = run_revoke(worker.directory, revoke_wire())
+        self.assertEqual(
+            (retry.returncode, retry.stdout, retry.stderr),
+            (0, expected_wire, b""),
+        )
+
+        # The retained inference capability now fails before any delta, fake
+        # send or reservation, and the unrelated account keeps its own reason.
+        revoked = infer_frame()
+        revoked["payload"]["request_id"] = "550e8400-e29b-41d4-a716-446655440030"
+        worker.send(revoked)
+        worker.expect("result", code="denied", fake_sends=1)
+        ungranted = infer_frame(UNGRANTED)
+        ungranted["payload"]["request_id"] = "550e8400-e29b-41d4-a716-446655440031"
+        worker.send(ungranted)
+        worker.expect("result", code="preview_not_enabled", fake_sends=1)
+        worker.expect_accounting(
+            requests=[(GRANTED_ID, "settled", 5, 3)],
+            granted=(0, 3),
+            global_usage=(0, 3),
+        )
+        worker.finish()
+
+    def test_revocation_frame_cap_accepts_exact_and_rejects_one_byte_more(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        before = worker.store_snapshot()
+
+        def padded(account_id, size):
+            raw = revoke_wire(account_id)[:-1]
+            self.assertLess(len(raw) + 1, size)
+            return raw + b" " * (size - 1 - len(raw)) + b"\n"
+
+        # The oversized frame targets the unrelated account, so even an
+        # accidental acceptance is caught by the unchanged snapshot.
+        oversized = padded(UNGRANTED_ID, FRAME_LIMIT + 1)
+        self.assertEqual(len(oversized), FRAME_LIMIT + 1)
+        self.assertEqual(json.loads(oversized[:-1]), revoke_frame(UNGRANTED_ID))
+        result = run_revoke(worker.directory, oversized)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+        worker.assert_store_unchanged(before)
+
+        exact = padded(GRANTED_ID, FRAME_LIMIT)
+        self.assertEqual(len(exact), FRAME_LIMIT)
+        self.assertEqual(json.loads(exact[:-1]), revoke_frame(GRANTED_ID))
+        result = run_revoke(worker.directory, exact)
+        expected = REVOCATION + GRANTED_ID.encode("ascii") + b'"}\n'
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr),
+            (0, expected, b""),
+        )
+        self.assertEqual(
+            worker.query(
+                "SELECT account_id, credential_revoked FROM accounts"
+                " ORDER BY account_id"
+            ),
+            [(GRANTED_ID, 1), (UNGRANTED_ID, 0)],
+        )
+
+    def test_revocation_operator_waits_for_eof_before_acknowledging(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        child = subprocess.Popen(
+            ["/usr/bin/python3", "-I", "-B", str(REVOKE_SCRIPT)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=worker.directory,
+            env={},
+            shell=False,
+            bufsize=0,
+        )
+        try:
+            child.stdin.write(revoke_wire())
+            child.stdin.flush()
+            # A complete frame is not enough: the operator must wait for EOF
+            # before it can rule out a trailing byte. The quiet window is
+            # bounded; the read-only flag is the deterministic gate.
+            ready, _, _ = select.select([child.stdout], [], [], 0.25)
+            self.assertFalse(bool(ready), "operator acknowledged before EOF")
+            self.assertEqual(
+                worker.query(
+                    "SELECT account_id, credential_revoked FROM accounts"
+                    " ORDER BY account_id"
+                ),
+                [(GRANTED_ID, 0), (UNGRANTED_ID, 0)],
+                "operator changed the store before EOF",
+            )
+            child.stdin.close()
+            child.stdin = None  # Python 3.12 communicate() flushes a non-None stdin.
+            stdout, stderr = child.communicate(timeout=TIMEOUT)
+            expected = REVOCATION + GRANTED_ID.encode("ascii") + b'"}\n'
+            self.assertEqual((stdout, stderr), (expected, b""))
+            self.assertEqual(child.returncode, 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=TIMEOUT)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+    def test_revocation_operator_pins_full_synchronous_before_begin(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        module = load_revoke_module()
+        statements = []
+        observed = []
+        real_connect = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            # The host build may start at NORMAL; the operator must raise it
+            # on its own connection instead of inheriting that default.
+            connection.execute("PRAGMA synchronous = NORMAL")
+            return SynchronousTrackingConnection(connection, statements, observed)
+
+        with (
+            mock.patch.object(module, "DB_NAME", str(worker.db)),
+            mock.patch.object(module.sqlite3, "connect", side_effect=connect),
+        ):
+            module.commit_revocation(GRANTED_ID)
+
+        self.assertEqual(observed, [2], "operator connection did not end at FULL")
+        self.assertEqual(
+            worker.query(
+                "SELECT credential_revoked FROM accounts WHERE account_id = ?",
+                (GRANTED_ID,),
+            ),
+            [(1,)],
+        )
+        normalized = [statement.strip().upper() for statement in statements]
+        self.assertIn("PRAGMA SYNCHRONOUS = FULL", normalized)
+        self.assertLess(
+            normalized.index("PRAGMA SYNCHRONOUS = FULL"),
+            normalized.index("BEGIN IMMEDIATE"),
+            "synchronous must be pinned before the write transaction",
+        )
+
+    def test_revocation_refuses_an_unconfirmed_synchronous_readback(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        before = worker.store_snapshot()
+        module = load_revoke_module()
+        real_connect = sqlite3.connect
+
+        class UnconfirmedSynchronousConnection:
+            def __init__(self, connection):
+                self._connection = connection
+
+            def execute(self, sql, parameters=()):
+                if sql == "PRAGMA synchronous":
+                    return type(
+                        "UnconfirmedCursor", (), {"fetchone": lambda self: (1,)}
+                    )()
+                return self._connection.execute(sql, parameters)
+
+            def close(self):
+                self._connection.close()
+
+        def connect(*args, **kwargs):
+            return UnconfirmedSynchronousConnection(real_connect(*args, **kwargs))
+
+        with (
+            mock.patch.object(module, "DB_NAME", str(worker.db)),
+            mock.patch.object(module.sqlite3, "connect", side_effect=connect),
+        ):
+            with self.assertRaises(module.Refused):
+                module.commit_revocation(GRANTED_ID)
+
+        worker.assert_store_unchanged(before)
+
+    def test_revocation_commit_times_out_under_a_reader_lock_and_recovers(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        # The worker is gone. Convert the existing store to a rollback journal
+        # so a reader's SHARED lock is held through COMMIT, unlike WAL.
+        with closing(sqlite3.connect(worker.db, timeout=1, isolation_level=None)) as db:
+            self.assertEqual(
+                db.execute("PRAGMA journal_mode = DELETE").fetchone(), ("delete",)
+            )
+        before = worker.store_snapshot()
+        reader = sqlite3.connect(worker.db, timeout=1, isolation_level=None)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM accounts").fetchone()
+            # Prove this lock regime admits a writer's BEGIN IMMEDIATE and
+            # UPDATE; only COMMIT should need the reader to leave. The probe
+            # rolls back and leaves the durable snapshot untouched.
+            probe = sqlite3.connect(worker.db, timeout=1, isolation_level=None)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute(
+                    "UPDATE accounts SET credential_revoked = 1 WHERE account_id = ?",
+                    (GRANTED_ID,),
+                )
+                probe.execute("ROLLBACK")
+            finally:
+                probe.close()
+            worker.assert_store_unchanged(before)
+            # The reader lets the operator acquire the reserved lock and apply
+            # its UPDATE, but COMMIT cannot get the exclusive lock before the
+            # operator's bounded busy timeout. It must not acknowledge.
+            result = run_revoke(worker.directory, revoke_wire())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((result.stdout, result.stderr), (b"", b""))
+            worker.assert_store_unchanged(before)
+        finally:
+            if reader.in_transaction:
+                reader.execute("ROLLBACK")
+            reader.close()
+
+        # Positive control: releasing the reader lets the same bounded
+        # operator commit and acknowledge exactly once.
+        result = run_revoke(worker.directory, revoke_wire())
+        expected = REVOCATION + GRANTED_ID.encode("ascii") + b'"}\n'
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr),
+            (0, expected, b""),
+        )
+        self.assertEqual(
+            worker.query(
+                "SELECT account_id, credential_revoked FROM accounts"
+                " ORDER BY account_id"
+            ),
+            [(GRANTED_ID, 1), (UNGRANTED_ID, 0)],
+        )
+
+    def test_revocation_operator_refuses_malformed_unknown_and_crossed_frames(
+        self,
+    ):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        before = worker.store_snapshot()
+        duplicate = (
+            b'{"v":1,"op":"revoke","account_id":"'
+            + GRANTED_ID.encode("ascii")
+            + b'","account_id":"'
+            + UNGRANTED_ID.encode("ascii")
+            + b'"}\n'
+        )
+        cases = {
+            "empty": b"",
+            "duplicate-key": duplicate,
+            "escaped-duplicate": b'{"v":1,"\\u0076":1,"op":"revoke",'
+            b'"account_id":"' + GRANTED_ID.encode("ascii") + b'"}\n',
+            "extra-field": encoded(
+                revoke_frame() | {"credential": GRANTED, "extra": 0}
+            ),
+            "missing-field": encoded({"v": 1, "op": "revoke"}),
+            "trailing-byte": revoke_wire() + b" ",
+            "trailing-frame": revoke_wire() + revoke_wire(),
+            "trailing-newline": revoke_wire() + b"\n",
+            "crlf": revoke_wire().replace(b"\n", b"\r\n"),
+            "no-newline": revoke_wire()[:-1],
+            "infer-frame": encoded(infer_frame()),
+            "setup-frame": encoded(setup_frame()),
+            "unknown-op": encoded({"v": 1, "op": "provision"}),
+            "bool-version": encoded(revoke_frame() | {"v": True}),
+            "float-version": encoded(revoke_frame() | {"v": 1.0}),
+            "wrong-version": encoded(revoke_frame() | {"v": 2}),
+            "nan": b'{"v":1,"op":"revoke","account_id":NaN}\n',
+            "non-string-target": encoded(revoke_frame() | {"account_id": 1}),
+            "uppercase-target": revoke_wire(GRANTED_ID.upper()),
+            "hyphenless-target": revoke_wire(GRANTED_ID.replace("-", "")),
+            "slug-target": revoke_wire("fictional-granted-account"),
+            "unknown-target": revoke_wire("550e8400-e29b-41d4-a716-446655440099"),
+        }
+        for label, wire in cases.items():
+            with self.subTest(case=label):
+                result = run_revoke(worker.directory, wire)
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertEqual((result.stdout, result.stderr), (b"", b""), label)
+                self.assertEqual(
+                    worker.query("SELECT count(*) FROM accounts"), [(2,)], label
+                )
+        with self.subTest(case="extra-argument"):
+            result = subprocess.run(
+                ["/usr/bin/python3", "-I", "-B", str(REVOKE_SCRIPT), GRANTED_ID],
+                input=revoke_wire(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=worker.directory,
+                env={},
+                shell=False,
+                timeout=TIMEOUT,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((result.stdout, result.stderr), (b"", b""))
+        worker.assert_store_unchanged(before)
+
+    def test_management_and_inference_frames_cannot_cross_wires(self):
+        crossed = revoke_frame()
+
+        before_setup = WorkerProcess(self)
+        before_setup.send(crossed)
+        before_setup.expect("error", code="invalid_frame", fake_sends=0)
+        self.assertFalse(
+            before_setup.db.exists(), "management frame provisioned a stream store"
+        )
+        before_setup.finish(2)
+
+        worker = WorkerProcess(self)
+        worker.setup()
+        before = worker.store_snapshot()
+        worker.send(crossed)
+        worker.expect("error", code="invalid_frame", fake_sends=0)
+        self.assertEqual(worker.store_snapshot(), before)
+        worker.finish(2)
+
+        result = run_revoke(worker.directory, encoded(infer_frame()))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+        worker.assert_store_unchanged(before)
+
+    def test_revocation_operator_requires_an_existing_private_regular_store(self):
+        with temporary_directory() as empty:
+            result = run_revoke(empty, revoke_wire())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((result.stdout, result.stderr), (b"", b""))
+            self.assertEqual(list(Path(empty).iterdir()), [])
+
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        before = worker.store_snapshot()
+
+        with temporary_directory() as link_directory:
+            os.symlink(worker.db, Path(link_directory) / REVOKE_STORE)
+            result = run_revoke(link_directory, revoke_wire())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
+        os.chmod(worker.db, 0o640)
+        try:
+            result = run_revoke(worker.directory, revoke_wire())
+        finally:
+            os.chmod(worker.db, 0o600)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+        worker.assert_store_unchanged(before)
+
+    def test_failed_revocation_update_emits_no_acknowledgement(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        worker.finish()
+        with closing(sqlite3.connect(worker.db, timeout=1)) as db:
+            db.execute("""
+                CREATE TRIGGER reject_revocation_update
+                BEFORE UPDATE OF credential_revoked ON accounts
+                BEGIN
+                    SELECT RAISE(ABORT, 'fixture rejected revocation');
+                END
+            """)
+            db.commit()
+        before = worker.store_snapshot()
+        result = run_revoke(worker.directory, revoke_wire())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+        worker.assert_store_unchanged(before)
+
+    def test_lost_acknowledgement_is_unconfirmed_but_revocation_is_durable(self):
+        worker = WorkerProcess(self)
+        worker.setup()
+        before = worker.store_snapshot()
+        # No process ever holds the read end, so the operator's post-commit
+        # write must fail after the durable UPDATE.
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        child = subprocess.Popen(
+            ["/usr/bin/python3", "-I", "-B", str(REVOKE_SCRIPT)],
+            stdin=subprocess.PIPE,
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            cwd=worker.directory,
+            env={},
+            shell=False,
+            bufsize=0,
+        )
+        os.close(write_fd)
+        try:
+            child.stdin.write(revoke_wire())
+            child.stdin.close()
+            self.assertNotEqual(child.wait(timeout=TIMEOUT), 0)
+            self.assertEqual(child.stderr.read(), b"")
+        finally:
+            child.stderr.close()
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=TIMEOUT)
+
+        self.assertEqual(
+            worker.query(
+                "SELECT account_id, credential_revoked FROM accounts"
+                " ORDER BY account_id"
+            ),
+            [(GRANTED_ID, 1), (UNGRANTED_ID, 0)],
+        )
+        for name in ("usage", "global_usage", "requests"):
+            self.assertEqual(worker.store_snapshot()[name], before[name], name)
+        worker.send(infer_frame())
+        worker.expect("result", code="denied", fake_sends=0)
+        worker.finish()

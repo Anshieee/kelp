@@ -102,3 +102,71 @@ through an authorized status path. A retained remote capability might
 remain usable until denial commits. Publish only fixed outcomes, counts
 and safe correlation metadata, not credentials, prompts, raw frames,
 exceptions, or database and WAL contents.
+
+## Fixture revocation operator
+
+`revoke_worker.py` is a separate one-shot test process. It is not a
+management command on the inference worker's stdin, not an authenticated
+management endpoint, and not wired into Kelp desktop or chat. It accepts
+exactly one bounded request frame from stdin followed by immediate EOF:
+
+```json
+{"v":1,"op":"revoke","account_id":"84a0fe28-a0f3-47d8-b220-11ad5cabaf95"}
+```
+
+The account id must already be the canonical lowercase UUID of a synthetic
+account supplied by the trusted harness. The process takes no arguments,
+environment, path, secret or socket input, never reads a credential, and
+never provisions a store. It loads the shared frame limit and canonical
+account helper from the sibling `stream_worker.py` by absolute path; it
+never imports through the current directory or `sys.path`, does not load
+`gateway.py`, and does not add an operation to the inference worker. It
+requires the existing `preview-worker.sqlite3`
+in its trusted current directory to be a private regular file owned by the
+same UID; symlinks, group- or other-accessible modes, and a missing file are
+refused. It opens the database with SQLite URI `mode=rw` and a bounded busy
+timeout, so it can never create the file. These are fixture hygiene checks,
+not a same-UID adversary boundary.
+
+The operator also pins its own connection to `PRAGMA synchronous = FULL`
+before `BEGIN IMMEDIATE` and reads the numeric pragma back, refusing with
+no acknowledgement unless it is `2`. This removes dependence on a host
+SQLite build's default synchronous level. It does not provide a
+crash-proof or power-loss-proof guarantee: durability still depends on the
+OS, filesystem and storage honoring flushes, and on the process surviving
+the interval between `COMMIT` returning and the acknowledgement write.
+
+A subprocess test also converts a completed fixture store to a DELETE
+(rollback) journal, holds a read transaction, and runs the operator. The
+reader's shared lock lets the writer begin and apply its UPDATE, but the
+commit cannot acquire the exclusive lock before the bounded busy timeout;
+the operator exits nonzero with no acknowledgement and the store keeps its
+prior rows. Releasing the reader is the positive control: the same bounded
+operator then commits and emits the exact frame above.
+
+Inside one `BEGIN IMMEDIATE` transaction it executes one
+`UPDATE accounts SET credential_revoked = 1 WHERE account_id = ?` and
+changes nothing else. The update is idempotent and must match exactly one
+row. Success is acknowledged only after `COMMIT` returns and the connection
+is closed, with exactly this frame on stdout, exit status 0 and empty
+stderr:
+
+```json
+{"v":1,"type":"revocation","code":"committed","account_id":"84a0fe28-a0f3-47d8-b220-11ad5cabaf95"}
+```
+
+Any malformed, duplicate-key, additional-field or trailing-byte input, an
+unknown non-canonical or missing target, an unprepared or non-private store,
+a failed transaction, or a failed acknowledgement write exits nonzero with
+no stdout or stderr acknowledgement and no diagnostic dump. In particular,
+closing the acknowledgement pipe after the commit leaves the caller
+unconfirmed even though denial is already durable; that is not a retry grant
+and must not be turned into a fake success. The tests also confirm that an
+inference frame sent to this operator and a management frame sent to the
+inference worker are both refused, and that the unrelated account keeps its
+prior denial reason. Run the worker and operator contract tests with:
+
+```sh
+python3 -B -m unittest discover -s evals/preview_gateway_fixture \
+  -p 'test_stream_worker.py' -v
+```
