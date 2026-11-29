@@ -29,7 +29,9 @@ from payments.entitlements import (
     ENTITLEMENT_PLAN_ENV,
     ENTITLEMENT_PLANS_ENV,
     ENTITLEMENT_TENANT_PLANS_ENV,
+    EntitlementConfigurationError,
     EntitlementDecision,
+    EntitlementUsageUnavailable,
     PlanLimits,
     StaticEntitlementStore,
 )
@@ -61,6 +63,10 @@ def _plan(**overrides: Any) -> PlanLimits:
     }
     values.update(overrides)
     return PlanLimits(**values)
+
+
+def _unexpected_read(*args: Any) -> Any:
+    raise AssertionError("usage must not be read")
 
 
 class _SpendThatMustNotRun:
@@ -285,6 +291,314 @@ def test_retry_passes_the_entitlement_gate_before_new_work(tmp_path: Path) -> No
         store.close()
 
 
+# -- authoritative usage readings -----------------------------------------
+
+
+def test_finite_turn_ceiling_without_counter_fails_closed(
+    tmp_path: Path,
+) -> None:
+    entitled = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=2)},
+        default_plan_id="owner-test",
+    )
+    store = ChatStore(tmp_path / "chat.db")
+    provider = StubProvider([text_script("never")])
+    service = ChatService(
+        store=store, provider=provider, model=MODEL, entitlements=entitled
+    )
+    try:
+        thread = service.create_thread()
+        with pytest.raises(ChatError) as caught:
+            asyncio.run(
+                service.send(
+                    thread["id"], text="hi", client_turn_id="ct-no-counter"
+                )
+            )
+        error = caught.value
+        assert error.code == "internal_error"
+        assert error.status == 500
+        assert error.error["message"] == (
+            "The plan check failed, so the request was refused."
+        )
+        assert provider.requests == []
+        assert store.latest_turn(thread["id"]) is None
+        assert store.list_runs(tenant_id="owner") == []
+    finally:
+        store.close()
+
+
+def test_missing_counter_raises_fixed_usage_error() -> None:
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=2)},
+        default_plan_id="owner-test",
+    )
+    with pytest.raises(EntitlementUsageUnavailable) as caught:
+        store.decide(tenant_id="owner", task_type="chat")
+    assert str(caught.value) == "entitlement usage is unavailable"
+
+
+@pytest.mark.parametrize("reading", [True, -1, 1.5, "2", None])
+def test_malformed_counter_reading_fails_closed(reading: Any) -> None:
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=2)},
+        default_plan_id="owner-test",
+        counter=lambda tenant, task, window: reading,
+    )
+    with pytest.raises(EntitlementUsageUnavailable):
+        store.decide(tenant_id="owner", task_type="chat")
+
+
+def test_counter_fault_maps_to_bounded_internal_error(
+    tmp_path: Path,
+) -> None:
+    sentinel = "counter-explosion-detail"
+
+    def broken_counter(tenant: str, task: str, window: str) -> int:
+        raise RuntimeError(sentinel)
+
+    entitled = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=2)},
+        default_plan_id="owner-test",
+        counter=broken_counter,
+    )
+    store = ChatStore(tmp_path / "chat.db")
+    provider = StubProvider([text_script("never")])
+    service = ChatService(
+        store=store, provider=provider, model=MODEL, entitlements=entitled
+    )
+    try:
+        thread = service.create_thread()
+        with pytest.raises(ChatError) as caught:
+            asyncio.run(
+                service.send(
+                    thread["id"], text="hi", client_turn_id="ct-broken-counter"
+                )
+            )
+        error = caught.value
+        assert error.code == "internal_error"
+        assert error.status == 500
+        body = json.dumps(error.to_body())
+        assert sentinel not in body
+        assert "RuntimeError" not in body
+        assert provider.requests == []
+        assert store.latest_turn(thread["id"]) is None
+        assert store.list_runs(tenant_id="owner") == []
+    finally:
+        store.close()
+
+
+def test_api_client_sees_only_a_bounded_internal_error(
+    tmp_path: Path,
+) -> None:
+    sentinel = "api-counter-explosion-detail"
+
+    def broken_counter(tenant: str, task: str, window: str) -> int:
+        raise RuntimeError(sentinel)
+
+    entitled = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=2)},
+        default_plan_id="owner-test",
+        counter=broken_counter,
+    )
+    store = ChatStore(tmp_path / "chat.db")
+    provider = StubProvider([text_script("never")])
+    service = ChatService(
+        store=store, provider=provider, model=MODEL, entitlements=entitled
+    )
+    api = ChatAPI(service, auth_token="tok", csrf_token="csrf")
+    try:
+        response = _api_call(api, "POST", "/api/runs", {"text": "hi"})
+        assert response.status == 500
+        rendered = response.body.decode()
+        body = json.loads(rendered)
+        assert body["error"]["code"] == "internal_error"
+        assert sentinel not in rendered
+        assert "RuntimeError" not in rendered
+        assert provider.requests == []
+        assert store.list_threads(tenant_id="owner")[0] == []
+        assert store.list_runs(tenant_id="owner") == []
+    finally:
+        api.close()
+        store.close()
+
+
+def test_authoritative_zero_usage_allows() -> None:
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=2, max_runs=1, max_cost_usd=1.0)},
+        default_plan_id="owner-test",
+        counter=lambda tenant, task, window: 0,
+        cost=lambda tenant, window: 0.0,
+    )
+    decision = store.decide(tenant_id="owner", task_type="chat")
+    assert decision.allowed is True
+    assert decision.code == "ok"
+
+
+def test_finite_cost_ceiling_without_cost_source_fails_closed() -> None:
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(max_cost_usd=1.0)},
+        default_plan_id="owner-test",
+    )
+    with pytest.raises(EntitlementUsageUnavailable):
+        store.decide(tenant_id="owner", task_type="chat")
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        True, -0.5, float("nan"), float("inf"), "1.0", None, object(),
+        pytest.param(10**400, id="overflowing-integer"),
+    ],
+)
+def test_malformed_cost_reading_fails_closed(reading: Any) -> None:
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(max_cost_usd=1.0)},
+        default_plan_id="owner-test",
+        cost=lambda tenant, window: reading,
+    )
+    with pytest.raises(EntitlementUsageUnavailable):
+        store.decide(tenant_id="owner", task_type="chat")
+
+
+def test_cost_source_fault_maps_to_bounded_internal_error(
+    tmp_path: Path,
+) -> None:
+    sentinel = "cost-explosion-detail"
+
+    def broken_cost(tenant: str, window: str) -> float:
+        raise RuntimeError(sentinel)
+
+    entitled = StaticEntitlementStore(
+        {"owner-test": _plan(max_cost_usd=1.0)},
+        default_plan_id="owner-test",
+        cost=broken_cost,
+    )
+    store = ChatStore(tmp_path / "chat.db")
+    provider = StubProvider([text_script("never")])
+    service = ChatService(
+        store=store, provider=provider, model=MODEL, entitlements=entitled
+    )
+    try:
+        thread = service.create_thread()
+        with pytest.raises(ChatError) as caught:
+            asyncio.run(
+                service.send(
+                    thread["id"], text="hi", client_turn_id="ct-broken-cost"
+                )
+            )
+        assert caught.value.code == "internal_error"
+        assert caught.value.status == 500
+        assert sentinel not in json.dumps(caught.value.to_body())
+        assert provider.requests == []
+        assert store.latest_turn(thread["id"]) is None
+    finally:
+        store.close()
+
+
+def test_zero_caps_exhaust_without_a_usage_read() -> None:
+    cases: list[tuple[dict[str, Any], int | None]] = [
+        ({"max_turns": 0}, 0),
+        ({"max_runs": 0}, 0),
+        ({"max_cost_usd": 0.0}, None),
+    ]
+    for overrides, expected_limit in cases:
+        store = StaticEntitlementStore(
+            {"owner-test": _plan(**overrides)},
+            default_plan_id="owner-test",
+            counter=_unexpected_read,
+            cost=_unexpected_read,
+        )
+        decision = store.decide(tenant_id="owner", task_type="chat")
+        assert decision.code == "entitlement_exhausted"
+        assert decision.decision == "deny"
+        assert decision.limit == expected_limit
+
+
+def test_zero_turn_cap_exhausts_even_without_a_window() -> None:
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(window=None, max_turns=0)},
+        default_plan_id="owner-test",
+        counter=_unexpected_read,
+    )
+    decision = store.decide(tenant_id="owner", task_type="chat")
+    assert decision.code == "entitlement_exhausted"
+    assert decision.limit == 0
+    assert decision.window is None
+
+
+def test_zero_turn_cap_is_honoured_by_the_service(tmp_path: Path) -> None:
+    entitled = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=0)},
+        default_plan_id="owner-test",
+        counter=_unexpected_read,
+    )
+    store = ChatStore(tmp_path / "chat.db")
+    provider = StubProvider([text_script("never")])
+    service = ChatService(
+        store=store, provider=provider, model=MODEL, entitlements=entitled
+    )
+    try:
+        thread = service.create_thread()
+        with pytest.raises(ChatError) as caught:
+            asyncio.run(
+                service.send(
+                    thread["id"], text="hi", client_turn_id="ct-zero-cap"
+                )
+            )
+        assert caught.value.code == "entitlement_exhausted"
+        assert caught.value.status == 429
+        assert caught.value.error["details"]["limit"] == 0
+        assert provider.requests == []
+        assert store.latest_turn(thread["id"]) is None
+    finally:
+        store.close()
+
+
+def test_finite_ceiling_without_a_window_is_invalid_configuration() -> None:
+    for overrides in (
+        {"window": None, "max_turns": 2},
+        {"window": None, "max_runs": 2},
+        {"window": None, "max_cost_usd": 1.0},
+    ):
+        store = StaticEntitlementStore(
+            {"owner-test": _plan(**overrides)},
+            default_plan_id="owner-test",
+            counter=_unexpected_read,
+            cost=_unexpected_read,
+        )
+        with pytest.raises(EntitlementConfigurationError):
+            store.decide(tenant_id="owner", task_type="chat")
+
+
+def test_unwindowed_plan_still_applies_task_type_restrictions() -> None:
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(window=None, allowed_task_types=("chat",))},
+        default_plan_id="owner-test",
+    )
+    assert store.decide(tenant_id="owner", task_type="chat").allowed is True
+    denied = store.decide(tenant_id="owner", task_type="plugin")
+    assert denied.code == "entitlement_denied"
+    assert denied.plan_id == "owner-test"
+
+
+def test_shared_turn_and_run_ceiling_reads_the_counter_once() -> None:
+    calls: list[tuple[str, str, str]] = []
+
+    def counter(tenant: str, task: str, window: str) -> int:
+        calls.append((tenant, task, window))
+        return 3
+
+    store = StaticEntitlementStore(
+        {"owner-test": _plan(max_turns=5, max_runs=3)},
+        default_plan_id="owner-test",
+        counter=counter,
+    )
+    decision = store.decide(tenant_id="owner", task_type="chat")
+    assert decision.code == "entitlement_exhausted"
+    assert decision.limit == 3
+    assert calls == [("owner", "chat", "day")]
+
+
 # -- API submission gate ---------------------------------------------------
 
 
@@ -397,9 +711,21 @@ def test_static_store_parses_plan_and_tenant_configuration() -> None:
     assert plan.max_cost_usd == 1.5
     assert plan.allowed_task_types == ("chat", "scheduled")
 
-    allowed = store.decide(tenant_id="owner", task_type="chat")
+    # The parsed plan has positive ceilings, so without an authoritative
+    # reader the decision fails closed rather than treating usage as zero.
+    with pytest.raises(EntitlementUsageUnavailable):
+        store.decide(tenant_id="owner", task_type="chat")
+
+    entitled = StaticEntitlementStore(
+        store.plans,
+        tenant_plans={"owner": "owner-trial"},
+        default_plan_id="owner-unlimited",
+        counter=lambda tenant, task, window: 0,
+        cost=lambda tenant, window: 0.0,
+    )
+    allowed = entitled.decide(tenant_id="owner", task_type="chat")
     assert allowed.allowed is True
-    denied = store.decide(tenant_id="owner", task_type="plugin")
+    denied = entitled.decide(tenant_id="owner", task_type="plugin")
     assert denied.code == "entitlement_denied"
     assert denied.plan_id == "owner-trial"
 

@@ -356,16 +356,23 @@ changed by P6.
 
 - **The entitlement gate is consulted twice per accepted `POST /api/runs`.** The
   submission path checks it once at the HTTP boundary and the service checks it
-  again inside `send`. In the shipped server no usage counter is injected into
-  the entitlement store, so plan ceilings (`max_turns`, `max_runs`,
-  `max_cost_usd`) are parsed but not enforced and `entitlement_exhausted` is
-  never returned (see `docs/DEPLOY.md` §3). If an embedder injects a counter
-  that increments per gate check, each accepted run would be counted twice. The
-  admin usage/spend views read persisted usage records, so they do not expose a
-  synthetic "checks" count.
-- **`max_turns` and `max_runs` share one injected usage counter.** A plan that
-  sets both to the same value is not counting two independent series. This
-  matters only once a counter is injected.
+  again inside `send`. If an embedder injects a counter that increments per gate
+  check, each accepted run would be counted twice. The admin usage/spend views
+  read persisted usage records, so they do not expose a synthetic "checks"
+  count.
+- **Ceilings fail closed without an authoritative reading.** The shipped server
+  injects no usage counter or cost source into the entitlement store. A plan
+  with a positive `max_turns`, `max_runs`, or `max_cost_usd` therefore refuses
+  work with `500 internal_error` instead of admitting it with unchecked usage
+  (see `docs/DEPLOY.md` §3). A zero ceiling answers `429 entitlement_exhausted`
+  without a usage read; a positive ceiling without a `window`, or a missing,
+  failed, or malformed counter/cost reading, also fails closed with
+  `internal_error`. The built-in `owner-unlimited` plan has no ceilings. Checks
+  are point-in-time, not reservations: concurrent requests can both observe
+  usage below a ceiling.
+- **`max_turns` and `max_runs` share one injected usage counter.** The counter is
+  read once per decision when either ceiling is positive. A plan that sets both
+  is not counting two independent series.
 - **Plan snapshots are recorder-side.** The frozen `TaskRun` field order has no
   plan column. `GET /api/admin/tenants/{tenant_id}` reports the current plan
   configuration; it does not invent per-run plan history.

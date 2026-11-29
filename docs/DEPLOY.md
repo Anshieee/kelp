@@ -167,7 +167,7 @@ baked into the image; the process refuses to start without all three, exit `2`.
 | `KELP_SPEND_UNKNOWN_PRICE_MODE` | no | `block` | no | `block` or `count_as`: what an unpriced turn means for the cap |
 | `KELP_SPEND_UNKNOWN_PRICE_USD` | no | `0.01` | no | Amount charged per unpriced turn in `count_as` mode |
 | `KELP_ENTITLEMENT_PLAN` | no | `owner-unlimited` | no | Plan id used for tenants without an explicit mapping |
-| `KELP_ENTITLEMENT_PLANS_JSON` | no | built-in `owner-unlimited` | no | JSON object of `plan_id` to `{window, max_turns, max_runs, max_cost_usd, allowed_task_types}`. A tenant with no mapping gets `KELP_ENTITLEMENT_PLAN`; a tenant mapped to a plan id not in this table, or a task type outside the plan's `allowed_task_types`, is denied; a missing decision is never an allow |
+| `KELP_ENTITLEMENT_PLANS_JSON` | no | built-in `owner-unlimited` | no | JSON object of `plan_id` to `{window, max_turns, max_runs, max_cost_usd, allowed_task_types}`. A tenant with no mapping gets `KELP_ENTITLEMENT_PLAN`; a tenant mapped to a plan id not in this table, or a task type outside the plan's `allowed_task_types`, is denied; a missing decision is never an allow. A positive ceiling requires an authoritative usage counter/cost source and fails closed with `internal_error` when it is missing, failed, or malformed; a positive ceiling without a `window` is invalid configuration; a zero ceiling answers `entitlement_exhausted` without a usage read |
 | `KELP_ENTITLEMENT_TENANT_PLANS_JSON` | no | `{}` | no | JSON object mapping `tenant_id` to a configured plan id |
 | `KELP_LOG_LEVEL` | no | `info` | no | `debug` / `info` / `warning` / `error` |
 | `KELP_RATE_LIMIT_ENABLED` | no | `1` | no | Token buckets on; `0` disables them (concurrency caps stay on) |
@@ -227,11 +227,20 @@ with no entry in `KELP_ENTITLEMENT_TENANT_PLANS_JSON` gets the fallback plan, so
 with the defaults every tenant that passes the tenant gate is unlimited. A tenant
 mapped to a plan id missing from the table, or a task type outside the plan's
 `allowed_task_types`, is denied with `entitlement_denied`; a malformed plan table
-fails startup. The ceilings (`max_turns`, `max_runs`, `max_cost_usd`) are parsed
-and validated, but this build does not wire a usage counter into
-`StaticEntitlementStore`, so a configured ceiling is not enforced yet and never
-answers `entitlement_exhausted` in the running server. Use the spend caps (§13.1)
-to bound cost today. Billing is an internal terminal
+fails startup. Ceilings are fail-closed. A positive `max_turns`, `max_runs`, or
+`max_cost_usd` requires an authoritative counter/cost reading from the
+embedder; this build does not inject one, so a plan with a positive ceiling
+refuses the request with `500 internal_error` instead of admitting it with
+unchecked usage. A zero ceiling answers `entitlement_exhausted` without a usage
+read. A positive ceiling without a `window` is invalid configuration; a missing
+or failed reader, or a malformed reading (a boolean, negative, or non-integer
+count; or a cost that is not a nonnegative `int` or `float` representable as a
+finite `float`, excluding booleans), is invalid state. Both fail closed with
+`internal_error`; the fixed message never carries the raw fault. The built-in
+`owner-unlimited` plan has no ceilings and is unaffected. Checks are
+point-in-time: the gate does not reserve capacity, so concurrent requests can
+both observe usage below a ceiling. Use the spend caps (§13.1) to bound cost
+today. Billing is an internal terminal
 hook and needs no environment variable; it receives usage fields and the plan
 snapshot, never prompt text.
 

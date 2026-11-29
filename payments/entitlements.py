@@ -22,8 +22,12 @@ answers from a plan table and an optional usage counter:
 * a task type outside a plan's ``allowed_task_types`` is denied with
   ``entitlement_denied``; ``allowed_task_types`` of ``None`` puts no restriction
   on task types, which is the owner plan's setting;
-* a configured ceiling is checked against a caller-injected counter, so the
-  plan limit and the persisted usage source stay separate concerns.
+* a configured positive ceiling needs an authoritative caller-injected
+  counter/cost reading, so the plan limit and the persisted usage source stay
+  separate concerns; a missing, failed, or malformed reading fails the request
+  closed instead of being counted as zero, and a positive ceiling without a
+  window is invalid configuration;
+* a zero ceiling is already exhausted and is answered without a usage read.
 
 Configuration (names only; no values are read here):
 
@@ -49,8 +53,10 @@ __all__ = [
     "ENTITLEMENT_PLANS_ENV",
     "ENTITLEMENT_PLAN_ENV",
     "ENTITLEMENT_TENANT_PLANS_ENV",
+    "EntitlementConfigurationError",
     "EntitlementDecision",
     "EntitlementStore",
+    "EntitlementUsageUnavailable",
     "OWNER_UNLIMITED_PLAN",
     "PLAN_WINDOWS",
     "PlanLimits",
@@ -66,6 +72,29 @@ ENTITLEMENT_TENANT_PLANS_ENV = "KELP_ENTITLEMENT_TENANT_PLANS_JSON"
 #: The one plan that exists today. Every ceiling is ``None``, which is an
 #: explicit unlimited value rather than an omitted decision.
 DEFAULT_OWNER_PLAN_ID = "owner-unlimited"
+
+
+class EntitlementUsageUnavailable(RuntimeError):
+    """A finite ceiling has no trustworthy authoritative usage reading.
+
+    The message is fixed and carries no tenant, task, callback output, or raw
+    exception text. The gate maps it to a bounded ``internal_error``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("entitlement usage is unavailable")
+
+
+class EntitlementConfigurationError(RuntimeError):
+    """A finite ceiling is configured without a window.
+
+    The message is fixed and carries no plan data. The gate maps it to a
+    bounded ``internal_error`` rather than guessing a window or skipping the
+    ceiling.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("entitlement plan is misconfigured")
 
 
 def _window(value: Any, *, field_name: str) -> str | None:
@@ -129,10 +158,12 @@ def _task_types(value: Any) -> tuple[str, ...] | None:
 class PlanLimits:
     """One plan's limits, including the explicit unlimited owner plan.
 
-    ``window`` applies to every configured ceiling. ``None`` means the limit is
-    not windowed, or (with all ceilings ``None``) that the plan is unlimited.
-    ``allowed_task_types`` is ``None`` for "no task-type restriction"; an empty
-    tuple denies every task type rather than silently allowing them.
+    ``window`` applies to every configured ceiling. ``None`` means no window: a
+    positive ceiling without one is invalid configuration, while a zero ceiling
+    is exhausted without a read. With every ceiling ``None`` the plan is
+    unlimited. ``allowed_task_types`` is ``None`` for "no task-type
+    restriction"; an empty tuple denies every task type rather than silently
+    allowing them.
     """
 
     plan_id: str
@@ -328,8 +359,10 @@ class StaticEntitlementStore:
 
     ``counter`` returns the number of turns or runs already counted for
     ``(tenant_id, task_type, window)``; ``cost`` returns the counted cost in US
-    dollars for ``(tenant_id, window)``. A caller that wires neither keeps the
-    ceilings unenforced, which is why the owner default is an explicit
+    dollars for ``(tenant_id, window)``. A plan with a positive ceiling requires
+    the matching authoritative reader: a missing, failed, or malformed reading
+    raises a fixed internal exception instead of being treated as zero usage. A
+    zero ceiling is exhausted without a read. The owner default is an explicit
     unlimited plan instead of an implicit empty check.
     """
 
@@ -423,15 +456,23 @@ class StaticEntitlementStore:
                 plan_id=plan.plan_id,
                 limits=plan.snapshot(),
             )
-        if plan.max_turns is not None and plan.window is not None:
+        zero_cap = self._zero_cap_denial(plan)
+        if zero_cap is not None:
+            return zero_cap
+        if self._has_positive_count_limit(plan):
+            if plan.window is None:
+                # A positive ceiling with no window cannot be evaluated. Do not
+                # guess a window and do not silently skip the ceiling.
+                raise EntitlementConfigurationError()
+            # max_turns and max_runs share one counter series; read it once.
             used = self._count(tenant_id, task_type, plan.window)
-            if used >= plan.max_turns:
+            if plan.max_turns is not None and used >= plan.max_turns:
                 return self._exhausted(plan, plan.max_turns)
-        if plan.max_runs is not None and plan.window is not None:
-            used = self._count(tenant_id, task_type, plan.window)
-            if used >= plan.max_runs:
+            if plan.max_runs is not None and used >= plan.max_runs:
                 return self._exhausted(plan, plan.max_runs)
-        if plan.max_cost_usd is not None and plan.window is not None:
+        if plan.max_cost_usd is not None and plan.max_cost_usd > 0:
+            if plan.window is None:
+                raise EntitlementConfigurationError()
             used_cost = self._cost_for(tenant_id, plan.window)
             if used_cost >= plan.max_cost_usd:
                 # The contract's ``limit`` is an integer; the dollar ceiling is
@@ -453,6 +494,30 @@ class StaticEntitlementStore:
             limits=plan.snapshot(),
         )
 
+    def _zero_cap_denial(self, plan: PlanLimits) -> EntitlementDecision | None:
+        """A zero ceiling admits nothing and needs no usage read."""
+
+        if plan.max_turns == 0:
+            return self._exhausted(plan, 0)
+        if plan.max_runs == 0:
+            return self._exhausted(plan, 0)
+        if plan.max_cost_usd == 0:
+            return EntitlementDecision(
+                decision="deny",
+                code="entitlement_exhausted",
+                limit=None,
+                window=plan.window,
+                plan_id=plan.plan_id,
+                limits=plan.snapshot(),
+            )
+        return None
+
+    @staticmethod
+    def _has_positive_count_limit(plan: PlanLimits) -> bool:
+        return (plan.max_turns is not None and plan.max_turns > 0) or (
+            plan.max_runs is not None and plan.max_runs > 0
+        )
+
     def _exhausted(self, plan: PlanLimits, limit: int) -> EntitlementDecision:
         return EntitlementDecision(
             decision="deny",
@@ -465,20 +530,28 @@ class StaticEntitlementStore:
 
     def _count(self, tenant_id: str, task_type: str, window: str) -> int:
         if self._counter is None:
-            return 0
+            raise EntitlementUsageUnavailable()
         try:
-            value = int(self._counter(str(tenant_id), str(task_type), str(window)))
-        except (TypeError, ValueError):
-            return 0
-        return max(0, value)
+            value = self._counter(str(tenant_id), str(task_type), str(window))
+        except Exception:  # noqa: BLE001 - any reader fault is a missing reading
+            raise EntitlementUsageUnavailable() from None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise EntitlementUsageUnavailable()
+        return value
 
     def _cost_for(self, tenant_id: str, window: str) -> float:
         if self._cost is None:
-            return 0.0
+            raise EntitlementUsageUnavailable()
         try:
-            value = float(self._cost(str(tenant_id), str(window)))
-        except (TypeError, ValueError):
-            return 0.0
-        if not math.isfinite(value) or value < 0:
-            return 0.0
-        return value
+            value = self._cost(str(tenant_id), str(window))
+        except Exception:  # noqa: BLE001 - any reader fault is a missing reading
+            raise EntitlementUsageUnavailable() from None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise EntitlementUsageUnavailable()
+        try:
+            number = float(value)
+        except Exception:  # noqa: BLE001 - an unrepresentable reading is unavailable
+            raise EntitlementUsageUnavailable() from None
+        if not math.isfinite(number) or number < 0:
+            raise EntitlementUsageUnavailable()
+        return number

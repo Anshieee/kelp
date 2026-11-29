@@ -175,7 +175,7 @@ If the totals disagree with the file, capture an evidence bundle (below) and
 compare the newest rotated segment timestamps. Do not delete usage records to
 “reset” spend; that is a policy change and hides the real total.
 
-### Branch 5 — A task type is denied (`entitlement_denied`)
+### Branch 5 — The plan refuses work (`entitlement_denied`, `entitlement_exhausted`, `internal_error`)
 
 **First command** — read the current plan and the run counts:
 
@@ -184,18 +184,27 @@ curl -sS -H "Authorization: Bearer $KELP_AUTH_TOKEN" \
   "$KELP_BASE_URL/api/admin/tenants/owner" | python -m json.tool
 ```
 
-Compare `plan.allowed_task_types` with the task type being refused. Two known
-P5 facts:
+Compare `plan.allowed_task_types` with the task type being refused, then read
+`plan.window` and the ceilings. The gate is fail-closed:
 
-- In this build no usage counter is wired into the entitlement store, so
-  `max_turns`, `max_runs`, and `max_cost_usd` are parsed but not enforced and
-  `entitlement_exhausted` is never returned (`docs/DEPLOY.md` §3). Only
-  `entitlement_denied` occurs: the tenant's plan is missing, or the task type is
-  outside `allowed_task_types`. Use the spend caps to bound cost.
-- The gate is consulted **twice** per accepted `POST /api/runs` (boundary check
-  plus service check), and `max_turns` and `max_runs` share one injected counter
-  rather than being independent budgets. This matters only if a counter is
-  injected; it is documented, not rewired in P6.
+- `403 entitlement_denied` — the tenant's plan is missing, or the task type is
+  outside `allowed_task_types`. This check runs before any usage read.
+- `429 entitlement_exhausted` — a configured ceiling is zero, or an injected
+  authoritative counter/cost reading has reached a positive ceiling. A zero
+  ceiling is exhausted without a usage read.
+- `500 internal_error` — the plan has a positive ceiling but no authoritative
+  counter/cost source, the reader raised, the reading was malformed (a boolean,
+  negative, or non-integer count; a non-finite or negative cost), or a positive
+  ceiling has no `window`. The response carries a fixed message and never the
+  raw fault. This build injects no counter or cost source into the shipped
+  server, so do not configure positive ceilings here; use the spend caps to
+  bound cost.
+
+The gate is consulted **twice** per accepted `POST /api/runs` (boundary check
+plus service check). `max_turns` and `max_runs` share one injected counter and
+it is read once per decision rather than being independent budgets. Checks are
+point-in-time, not reservations: concurrent requests can both observe usage
+below a ceiling.
 
 A plan change is configuration, not a contract change: update
 `KELP_ENTITLEMENT_PLANS_JSON` / `KELP_ENTITLEMENT_TENANT_PLANS_JSON`, validate,
@@ -506,6 +515,8 @@ delete `var/chat.db` to “start clean” without a backup and owner approval.
 - [ ] The operator knows the six admin endpoints, the triage tree above, and how
       to build an evidence bundle.
 - [ ] The on-call owner has read the known P5 interactions: the entitlement gate
-      is consulted twice per accepted run, `max_turns`/`max_runs`/`max_cost_usd`
-      are not enforced in this build (shared counter if one is injected), and
+      is consulted twice per accepted run, a positive
+      `max_turns`/`max_runs`/`max_cost_usd` fails closed with `internal_error`
+      because no counter is injected in this build, zero ceilings answer
+      `entitlement_exhausted` without a read, checks are not reservations, and
       the tenant view shows the current plan, not history.
