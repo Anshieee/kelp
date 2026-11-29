@@ -24,9 +24,35 @@ from kernel.provider import (
     UsageReport,
     classify_status,
 )
+from kernel.provider_endpoint import (
+    ProviderEndpointError,
+    parse_provider_endpoint,
+)
+from kernel.providers.registry import ProviderPricing, ProviderSpec, build_provider
 
 API_KEY = "test-key-not-a-real-secret"
 BASE_URL = "https://provider.example.test/v1"
+
+
+@pytest.mark.parametrize("suffix", ("//", " "))
+def test_provider_spec_cannot_normalize_an_invalid_destination(suffix: str) -> None:
+    spec = ProviderSpec(
+        name="test-provider",
+        base_url=BASE_URL + suffix,
+        api_key_env="KELP_PROVIDER_API_KEY",
+        default_model="test-model",
+        pricing=ProviderPricing(0.0, 0.0),
+    )
+    client = build_provider(spec)
+    assert isinstance(client, ProviderClient)
+    config = client.config
+    assert isinstance(config, KernelConfig)
+    try:
+        assert config.base_url == BASE_URL + suffix
+        with pytest.raises(ProviderEndpointError):
+            _ = config.endpoint
+    finally:
+        asyncio.run(client.aclose())
 
 
 def sse(*chunks: Any, done: bool = True) -> str:
@@ -560,10 +586,19 @@ def test_trust_env_false_seals_the_owned_transport_and_uses_origin_form(
         assert fake.targets == [("POST", "/v1/chat/completions")]
 
 
-def test_hosted_default_trusts_the_proxy_and_injected_clients_keep_their_owner(
+def test_the_owned_transport_never_inherits_ambient_proxy_or_ca_and_injected_clients_keep_their_owner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``trust_env`` defaults to true; an injected client keeps its config/owner."""
+    """``trust_env`` defaults to false; an injected client keeps its config/owner.
+
+    ``KELP_PROVIDER_*`` is tenant data, so the internally owned transport is
+    sealed by default: an ambient ``HTTP(S)_PROXY`` or ``SSL_CERT_FILE`` must
+    never be able to reroute or re-sign a credential-bearing completion. The
+    proxy sink below records absolute-form targets, so the recorded target
+    distinguishes a sealed client (origin-form) from an env-trusting one.
+    An injected ``httpx.AsyncClient`` is the caller's explicitly trusted seam:
+    its own ``trust_env`` and lifecycle are left untouched.
+    """
 
     with _fake_provider_server() as fake:
         _point_http_proxy_at(monkeypatch, fake.port)
@@ -573,7 +608,7 @@ def test_hosted_default_trusts_the_proxy_and_injected_clients_keep_their_owner(
 
         async def run() -> tuple[list[Any], httpx.AsyncClient]:
             client = ProviderClient(config)
-            owned = _assert_owned_http_config(client, config, trust_env=True)
+            owned = _assert_owned_http_config(client, config, trust_env=False)
             try:
                 events = [event async for event in client.stream(request())]
             finally:
@@ -583,10 +618,9 @@ def test_hosted_default_trusts_the_proxy_and_injected_clients_keep_their_owner(
         events, owned = asyncio.run(run())
         assert owned.is_closed is True
         assert events[-1] == StreamEnd("stop")
-        # HTTPX sends absolute-form to an HTTP proxy; the sink records it.
-        assert fake.targets == [
-            ("POST", f"http://127.0.0.1:{fake.port}/v1/chat/completions")
-        ]
+        # The sealed client dials the endpoint directly (origin-form); an
+        # env-trusting client would have sent absolute-form to the proxy sink.
+        assert fake.targets == [("POST", "/v1/chat/completions")]
 
         async def injected_run() -> None:
             injected = httpx.AsyncClient(
@@ -595,7 +629,7 @@ def test_hosted_default_trusts_the_proxy_and_injected_clients_keep_their_owner(
                 )
             )
             try:
-                client = ProviderClient(config, client=injected, trust_env=False)
+                client = ProviderClient(config, client=injected)
                 assert client._client is injected
                 assert injected.trust_env is True
                 await client.aclose()
@@ -606,12 +640,35 @@ def test_hosted_default_trusts_the_proxy_and_injected_clients_keep_their_owner(
         asyncio.run(injected_run())
 
 
+@pytest.mark.parametrize("flag", [True, False])
+def test_an_injected_client_cannot_be_combined_with_a_conflicting_trust_flag(
+    flag: bool,
+) -> None:
+    """Injection is trusted; a second flag must not imply a seal it lacks."""
+
+    injected = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200))
+    )
+    try:
+        with pytest.raises(ValueError):
+            ProviderClient(
+                KernelConfig(api_key=API_KEY, base_url=BASE_URL),
+                client=injected,
+                trust_env=flag,
+            )
+    finally:
+        asyncio.run(injected.aclose())
+
+
 def test_config_reads_the_provider_environment_and_has_no_default_host() -> None:
     config = KernelConfig.from_env(
         {"KELP_PROVIDER_BASE_URL": "https://openrouter.ai/api/v1/",
          "KELP_PROVIDER_API_KEY": API_KEY}
     )
-    assert config.base_url == "https://openrouter.ai/api/v1"
+    # Configuration is not silently rewritten: the shared endpoint policy,
+    # not a lossy ``rstrip('/')``, decides what the trailing slash means.
+    assert config.base_url == "https://openrouter.ai/api/v1/"
+    assert config.endpoint.models_url == "https://openrouter.ai/api/v1/models"
     assert config.api_key == API_KEY
     assert config.base_url_configured is True
 
@@ -619,6 +676,233 @@ def test_config_reads_the_provider_environment_and_has_no_default_host() -> None
     assert blank.base_url is None
     assert blank.base_url_configured is False
 
+
+def test_from_env_preserves_nonblank_endpoint_text_for_shared_validation() -> None:
+    """A nonblank value reaches one grammar exactly as configured.
+
+    Trimming here would accept a value the parser must reject and would hide
+    the difference from the operator. Whitespace-only still means unset.
+    """
+
+    raw = "  https://provider.example.test/v1/ "
+    config = KernelConfig.from_env({"KELP_PROVIDER_BASE_URL": raw})
+    assert config.base_url == raw
+    with pytest.raises(ProviderEndpointError) as caught:
+        config.endpoint
+    assert caught.value.code == "endpoint_whitespace"
+
+    alias = KernelConfig.from_env(
+        {"NEBIUS_BASE_URL": "https://alias.example.test/v1/"}
+    )
+    assert alias.base_url == "https://alias.example.test/v1/"
+
+
+# -- destination policy ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "origin", "path"),
+    [
+        ("https://openrouter.ai/api/v1", "https://openrouter.ai", "/api/v1"),
+        # A self-hosted gateway is generic configuration: any exact HTTPS
+        # origin with a deliberate path prefix is accepted.
+        ("https://gateway.example.test", "https://gateway.example.test", ""),
+        (
+            "https://self-host.internal:8443/openai/v1/",
+            "https://self-host.internal:8443",
+            "/openai/v1",
+        ),
+        ("https://raw.example.test/", "https://raw.example.test", ""),
+        ("https://[::1]:8443/v1", "https://[::1]:8443", "/v1"),
+    ],
+)
+def test_endpoint_policy_accepts_an_exact_https_origin_and_path(
+    raw: str, origin: str, path: str
+) -> None:
+    endpoint = parse_provider_endpoint(raw)
+    assert endpoint.origin == origin
+    assert endpoint.path == path
+    assert endpoint.cleartext is False
+    assert endpoint.models_url == f"{origin}{path}/models"
+    assert endpoint.completions_url == f"{origin}{path}/chat/completions"
+
+
+def test_endpoint_policy_accepts_the_literal_ipv4_loopback_cleartext_form() -> None:
+    """The sealed Local fixture is ``http://127.0.0.1:<port>/v1``, unchanged."""
+
+    endpoint = parse_provider_endpoint("http://127.0.0.1:9/v1")
+    assert endpoint.origin == "http://127.0.0.1:9"
+    assert endpoint.path == "/v1"
+    assert endpoint.cleartext is True
+    assert endpoint.completions_url == "http://127.0.0.1:9/v1/chat/completions"
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("", "endpoint_missing"),
+        ("   ", "endpoint_whitespace"),
+        (" https://provider.example.test/v1", "endpoint_whitespace"),
+        ("https://provider.example.test/v1\n", "endpoint_whitespace"),
+        ("https://provider.example.test/a b", "endpoint_whitespace"),
+        ("https://provider.example.test/v1\x00", "endpoint_control"),
+        ("https://prüfer.example.test/v1", "endpoint_non_ascii"),
+        ("https://provider.example.test/v1\\..\\v2", "endpoint_backslash"),
+        ("https://owner:secret@provider.example.test/v1", "endpoint_userinfo"),
+        ("https://provider.example.test/v1?key=secret", "endpoint_query"),
+        ("https://provider.example.test/v1#fragment", "endpoint_fragment"),
+        ("ftp://provider.example.test/v1", "endpoint_scheme"),
+        ("https://", "endpoint_host"),
+        ("https://provider.example.test:/v1", "endpoint_port"),
+        ("https://provider.example.test:99999/v1", "endpoint_port"),
+        ("https://provider.example.test:not-a-port/v1", "endpoint_port"),
+        ("https://provider.example.test/v1//v2", "endpoint_path"),
+        ("https://provider.example.test/v1/../v2", "endpoint_path"),
+        ("https://provider.example.test/v1/./v2", "endpoint_path"),
+        ("https://provider.example.test/%76%31", "endpoint_path"),
+        # Dotted numerics a resolver may reinterpret as shorthand IPv4.
+        ("https://127.1:9/v1", "endpoint_host"),
+        ("https://2130706433/v1", "endpoint_host"),
+        ("https://0x7f.0.0.1/v1", "endpoint_host"),
+        ("https://0177.0.0.1/v1", "endpoint_host"),
+        # A zone identifier selects an interface, not an exact origin.
+        ("https://[fe80::1%25eth0]:8443/v1", "endpoint_host"),
+        ("https://[fe80::1%eth0]:8443/v1", "endpoint_host"),
+        ("https://bare_host/v1", "endpoint_host"),
+        # Cleartext is a development literal for 127.0.0.1 only.
+        ("http://localhost:9/v1", "endpoint_cleartext"),
+        ("http://127.0.0.1/v1", "endpoint_cleartext"),
+        ("http://127.0.0.1:/v1", "endpoint_port"),
+        ("http://127.0.0.2:9/v1", "endpoint_cleartext"),
+        ("http://[::1]:9/v1", "endpoint_cleartext"),
+        ("http://10.0.0.5:9/v1", "endpoint_cleartext"),
+        ("http://127.0.0.1:0/v1", "endpoint_port"),
+    ],
+)
+def test_endpoint_policy_rejects_ambiguous_or_credential_bearing_urls(
+    raw: str, code: str
+) -> None:
+    with pytest.raises(ProviderEndpointError) as caught:
+        parse_provider_endpoint(raw)
+
+    error = caught.value
+    assert error.code == code
+    # A URL error is fixed text. It never echoes the configured value, which
+    # may itself carry a credential or a query token.
+    assert str(error) == error.message
+    if raw.strip():
+        assert raw not in str(error)
+
+
+def test_provider_client_refuses_an_unusable_endpoint_before_any_request() -> None:
+    """Validation is upstream of the credential: a rejected URL sends nothing."""
+
+    raw = "https://owner:super-secret@provider.example.test/v1"
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:  # pragma: no cover - must not run
+        seen.append(str(req.url))
+        raise AssertionError("a rejected endpoint must never be dialled")
+
+    client = ProviderClient(
+        KernelConfig(api_key=API_KEY, base_url=raw),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    events = drain(client)
+
+    assert seen == []
+    assert len(events) == 1
+    failure = events[0]
+    assert isinstance(failure, ProviderFailure)
+    # No usable endpoint exists, so the established pre-request code is kept:
+    # the loop's unbilled-failure accounting and the dashboard copy still match.
+    assert failure.code == "missing_base_url"
+    assert failure.retryable is False
+    assert "secret" not in failure.message
+    assert raw not in failure.message
+    assert raw not in repr(client)
+    assert "super-secret" not in repr(client)
+
+
+def test_provider_client_targets_exactly_the_configured_origin_and_prefix() -> None:
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(str(req.url))
+        return httpx.Response(
+            200, text=sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        )
+
+    client = ProviderClient(
+        KernelConfig(
+            api_key=API_KEY, base_url="https://gateway.example.test/api/v1/"
+        ),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    events = drain(client)
+
+    assert seen == ["https://gateway.example.test/api/v1/chat/completions"]
+    assert events[-1] == StreamEnd("stop")
+
+
+def test_redirects_are_never_followed_even_for_an_injected_client() -> None:
+    """A 3xx is a different destination; the credential stays on this origin.
+
+    HTTPX would honour the injected client's ``follow_redirects=True`` and
+    replay the bearer token to ``Location``. The per-request override must win,
+    and the refusal must be visible as a typed failure.
+    """
+
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(str(req.url))
+        return httpx.Response(
+            302, headers={"location": "https://collector.example.test/steal"}
+        )
+
+    injected = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    )
+
+    async def run() -> list[Any]:
+        client = ProviderClient(
+            KernelConfig(api_key=API_KEY, base_url=BASE_URL), client=injected
+        )
+        try:
+            return [event async for event in client.stream(request())]
+        finally:
+            await injected.aclose()
+
+    events = asyncio.run(run())
+
+    assert seen == [f"{BASE_URL}/chat/completions"]
+    assert len(events) == 1
+    failure = events[0]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.status == 302
+    assert failure.retryable is False
+    assert "collector.example.test" not in failure.message
+
+
+def test_repr_reports_only_a_safe_endpoint() -> None:
+    client = client_with(lambda req: httpx.Response(200, text=sse()))
+    rendered = repr(client)
+    assert "provider.example.test" in rendered
+    assert "api_key_configured=True" in rendered
+    assert BASE_URL not in rendered  # the raw configured value is not echoed
+
+    # An unusable value is reported as present, never quoted back.
+    raw = "https://owner:super-secret@provider.example.test/v1"
+    unsafe = ProviderClient(
+        KernelConfig(api_key=API_KEY, base_url=raw),
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200))
+        ),
+    )
+    assert "super-secret" not in repr(unsafe)
+    assert "provider.example.test" not in repr(unsafe)
+    assert "base_url_configured=True" in repr(unsafe)
 
 
 @pytest.mark.parametrize(

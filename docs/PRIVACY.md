@@ -77,12 +77,14 @@ Two consequences worth stating plainly:
 
 ### 2.1 The provider health probe
 
-Readiness (`GET /api/readyz`) sends one bounded `GET {base_url}/models` to the
+Readiness (`GET /api/readyz`) sends one streamed `GET {base_url}/models` to the
 model provider, cached for 30 seconds (`chat/api.py`). It carries the API key in
 a header and **no user content**. It is still outbound traffic, so it writes one
 ledger row with `purpose = "provider.health"`, `request_bytes = 0`. The row says
 what the upstream did: `completed` with the status on a 2xx, or `provider_error`
-with the status on a rejection — a failing probe is never filed as a success.
+with the status on a rejection. `response_bytes` counts at most 64 KiB of raw
+sampled bytes, not the full response. The sample stops after 250 ms even if the
+body is still arriving; no body is decoded, stored, or used to determine health.
 
 ### 2.2 What is not a recipient
 

@@ -641,7 +641,25 @@ def test_provider_health_probe_writes_a_content_free_row(tmp_path: Path) -> None
 class _StubProbeResponse:
     def __init__(self, status: int, content: bytes = b"") -> None:
         self.status_code = status
-        self.content = content
+        self._chunks = [content] if content else []
+
+    async def aiter_raw(self) -> Any:
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _StubProbeStream:
+    def __init__(self, response: _StubProbeResponse) -> None:
+        self._response = response
+
+    async def __aenter__(self) -> _StubProbeResponse:
+        return self._response
+
+    async def __aexit__(self, *exc_info: Any) -> bool:
+        return False
 
 
 class _StubProbeClient:
@@ -657,9 +675,11 @@ class _StubProbeClient:
     async def __aexit__(self, *exc_info: Any) -> bool:
         return False
 
-    async def get(self, url: str, headers: Any = None) -> _StubProbeResponse:
+    def stream(
+        self, method: str, url: str, headers: Any = None, **_kwargs: Any
+    ) -> _StubProbeStream:
         self.requested.append(url)
-        return self._response
+        return _StubProbeStream(self._response)
 
 
 def _stub_probe(

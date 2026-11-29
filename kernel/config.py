@@ -16,6 +16,16 @@ Secrets are read from the environment at construction time and are never echoed.
 ``KernelConfig.from_env`` is deliberately tolerant: a missing API key does not
 crash startup, it produces a typed ``missing_api_key`` event on first use (the
 server entry point does refuse to start without one).
+
+The endpoint value is not validated at construction either. ``KernelConfig.endpoint``
+applies :mod:`kernel.provider_endpoint` on demand, which is the one policy the
+readiness probe and the streaming client both consume; a value that carries
+credentials, a query, or an ambiguous path is rejected there with fixed text.
+``from_env`` preserves every nonblank endpoint byte (including a trailing
+slash) so that one grammar, not a preprocessing trim, decides what the value
+means; whitespace-only still means unset. ``repr`` renders at most the
+validated origin, so a log line can never be the place a raw configured URL
+leaks.
 """
 
 from __future__ import annotations
@@ -24,8 +34,14 @@ import json
 import os
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cached_property
 from typing import Mapping
 
+from .provider_endpoint import (
+    ProviderEndpoint,
+    ProviderEndpointError,
+    parse_provider_endpoint,
+)
 from .secrets import TENANT_SECRETS_FILE_ENV
 
 __all__ = [
@@ -123,6 +139,27 @@ def _text(source: Mapping[str, str], name: str) -> str:
     return ""
 
 
+def _endpoint_text(source: Mapping[str, str], name: str) -> str:
+    """The endpoint exactly as configured, or ``""`` when unset.
+
+    The endpoint is the one value a parser must see verbatim. Trimming or
+    stripping a trailing slash here would accept a spelling the shared policy
+    would otherwise reject, and would hide that difference from the operator.
+    Whitespace-only remains unset, matching the historical environment
+    contract; every nonblank byte is preserved for
+    :func:`kernel.provider_endpoint.parse_provider_endpoint`.
+    """
+
+    raw = source.get(name)
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    for alias in LEGACY_ENV_ALIASES.get(name, ()):
+        candidate = source.get(alias)
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    return ""
+
+
 def _secret(source: Mapping[str, str], name: str) -> str | None:
     """Read a key without trimming its value; whitespace-only means unset."""
 
@@ -198,7 +235,7 @@ class KernelConfig:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "KernelConfig":
         source = os.environ if env is None else env
-        base_url = _text(source, BASE_URL_ENV).rstrip("/") or None
+        base_url = _endpoint_text(source, BASE_URL_ENV) or None
         return cls(
             provider=_text(source, PROVIDER_ENV) or DEFAULT_PROVIDER,
             base_url=base_url,
@@ -218,6 +255,35 @@ class KernelConfig:
     @property
     def base_url_configured(self) -> bool:
         return bool(self.base_url)
+
+    @cached_property
+    def endpoint(self) -> ProviderEndpoint:
+        """The validated, shared destination for readiness and completions.
+
+        Parsed once per configuration object (``frozen=True`` does not prevent
+        ``cached_property`` from populating ``__dict__``) through
+        :func:`kernel.provider_endpoint.parse_provider_endpoint`, so both the
+        readiness probe and the streaming client agree on the exact origin and
+        path prefix. A missing or unsafe value raises
+        :class:`~kernel.provider_endpoint.ProviderEndpointError` with fixed
+        text; neither the exception nor this object's ``repr`` echoes the raw
+        configured URL.
+
+        ``KernelConfig.from_env`` deliberately stays tolerant (a missing key
+        must not crash startup), so this property, not construction, is where
+        a caller converts the value into a destination.
+        """
+
+        return parse_provider_endpoint(self.base_url)
+
+    def _endpoint_label(self) -> str:
+        """A safe rendering for ``repr``: origin only, never the raw value."""
+
+        try:
+            endpoint = self.endpoint
+        except ProviderEndpointError:
+            return "configured" if self.base_url else "unset"
+        return endpoint.origin
 
     def model_for(self, role: ModelRole | str) -> str:
         try:
@@ -242,7 +308,7 @@ class KernelConfig:
         return (
             "KernelConfig("
             f"provider={self.provider!r}, "
-            f"base_url={self.base_url!r}, "
+            f"base_url={self._endpoint_label()!r}, "
             f"primary_model={self.primary_model!r}, "
             f"background_model={self.background_model!r}, "
             f"tenant_secrets_file_configured={self.tenant_secrets_file is not None}, "

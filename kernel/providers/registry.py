@@ -106,7 +106,9 @@ def _config_from_spec(
         environ=environ,
     )
     return KernelConfig(
-        base_url=(spec.base_url or "").strip().rstrip("/") or None,
+        # Keep the input exact; the shared endpoint policy, not the adapter,
+        # decides which spelling and path boundaries are valid.
+        base_url=spec.base_url or None,
         primary_model=spec.default_model,
         api_key=key,
     )

@@ -57,6 +57,14 @@ the variable is unset or blank. What happens then, verified in the code:
   non-retryable, and sends nothing — a misconfigured process cannot fall back
   to an inherited host.
 
+Configure an explicit HTTPS origin and, if needed, a plain path prefix such as
+`/v1`. The sole cleartext development form is `http://127.0.0.1:<port>` with
+an optional prefix. The shared parser rejects userinfo, queries, fragments,
+whitespace, and ambiguous path segments rather than repairing them. Invalid
+values send no request. Internally constructed clients do not follow redirects
+or use ambient proxy/CA settings by default; embedders needing a custom
+completion transport must configure it explicitly.
+
 **The API key behaves the same way, twice over.** The server refuses to start
 without it too (`ConfigError("missing_api_key", ...)` in `chat/server.py`), and
 `ProviderClient.stream` yields the typed `missing_api_key` failure on first use
@@ -305,7 +313,8 @@ recipient of the full transcript, visible in the audit trail as `unlisted` —
 point the variable only at endpoints you have decided to trust.
 
 Two smaller facts from the same review, for completeness: the readiness probe
-sends one bounded `GET {base_url}/models` with the key but no user content
+sends one `GET {base_url}/models` with the key but no user content. It decides
+health from the HTTP status and counts only a bounded raw body sample
 (`purpose = "provider.health"`, `docs/PRIVACY.md` §2.1), and the ledger stores
 counts and fixed labels only — never content (`openshell/egress_ledger.py`).
 

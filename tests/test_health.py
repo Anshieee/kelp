@@ -13,7 +13,7 @@ from typing import Any, Mapping
 import pytest
 
 from chat import ArtifactRegistry, ChatAPI, ChatService, ChatStore, Request
-from chat.api import HealthProbe, _http_provider_probe
+from chat.api import HealthProbe, _http_provider_probe, _read_provider_probe_sample
 from chat.server import ServerConfig, build_app
 from kernel.usage import JsonlUsageStore, UsageRecord
 from openshell.audit import AuditLog
@@ -76,23 +76,63 @@ class UpstreamProvider:
         yield  # pragma: no cover - keeps this an async generator
 
 
+class _FakeProviderTransport:
+    """A recorder for the readiness probe's ``httpx.AsyncClient`` usage."""
+
+    def __init__(self, status_code: int, chunks: Any) -> None:
+        self.status_code = status_code
+        self.chunks = chunks
+        self.calls: list[tuple[str, str]] = []
+        self.headers: list[dict[str, str]] = []
+        self.client_kwargs: dict[str, Any] = {}
+        self.stream_kwargs: list[dict[str, Any]] = []
+        self.clients_constructed = 0
+        self.raw_chunks_pulled = 0
+        self.response_exits = 0
+
+
 def _fake_httpx(
-    monkeypatch: pytest.MonkeyPatch, *, status_code: int = 200
-) -> tuple[list[tuple[str, dict[str, str]]], dict[str, Any]]:
-    """Replace ``httpx.AsyncClient`` with a recorder; return calls and kwargs."""
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    status_code: int = 200,
+    content: bytes = b"{}",
+    chunks: Any | None = None,
+) -> _FakeProviderTransport:
+    """Replace ``httpx.AsyncClient`` with a streaming recorder.
+
+    The probe must use ``client.stream`` and ``response.aiter_raw`` so a body
+    larger than the sample bound cannot be buffered or decoded first.
+    """
 
     import httpx
 
-    calls: list[tuple[str, dict[str, str]]] = []
-    client_kwargs: dict[str, Any] = {}
+    record = _FakeProviderTransport(
+        status_code, [content] if chunks is None and content else (chunks or [])
+    )
 
     class FakeResponse:
-        def __init__(self) -> None:
-            self.status_code = status_code
+        status_code = record.status_code
+
+        async def aiter_raw(self) -> Any:
+            for chunk in record.chunks:
+                record.raw_chunks_pulled += 1
+                yield chunk
+
+        async def aclose(self) -> None:
+            return None
+
+    class FakeStream:
+        async def __aenter__(self) -> FakeResponse:
+            return FakeResponse()
+
+        async def __aexit__(self, *_exc: object) -> None:
+            record.response_exits += 1
+            return None
 
     class FakeAsyncClient:
         def __init__(self, *_args: Any, **kwargs: Any) -> None:
-            client_kwargs.update(kwargs)
+            record.clients_constructed += 1
+            record.client_kwargs.update(kwargs)
 
         async def __aenter__(self) -> "FakeAsyncClient":
             return self
@@ -100,14 +140,23 @@ def _fake_httpx(
         async def __aexit__(self, *_exc: object) -> None:
             return None
 
-        async def get(
-            self, url: str, headers: Mapping[str, str] | None = None
-        ) -> FakeResponse:
-            calls.append((url, dict(headers or {})))
-            return FakeResponse()
+        def stream(
+            self,
+            method: str,
+            url: str,
+            headers: Mapping[str, str] | None = None,
+            **kwargs: Any,
+        ) -> FakeStream:
+            record.calls.append((method, url))
+            record.headers.append(dict(headers or {}))
+            record.stream_kwargs.append(kwargs)
+            return FakeStream()
+
+        async def get(self, *_args: Any, **_kwargs: Any) -> FakeResponse:
+            raise AssertionError("the provider probe must stream, not buffer")
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
-    return calls, client_kwargs
+    return record
 
 
 class Stack:
@@ -463,18 +512,19 @@ def test_a_falsy_but_present_probe_is_used(stack: Stack) -> None:
 def test_http_provider_probe_accepts_a_2xx(
     monkeypatch: pytest.MonkeyPatch, status_code: int
 ) -> None:
-    calls, client_kwargs = _fake_httpx(monkeypatch, status_code=status_code)
+    record = _fake_httpx(monkeypatch, status_code=status_code)
 
     asyncio.run(_http_provider_probe("https://upstream.example/v1/", "key-123"))
 
-    assert calls == [
-        (
-            "https://upstream.example/v1/models",
-            {"Authorization": "Bearer key-123"},
-        )
+    assert record.calls == [("GET", "https://upstream.example/v1/models")]
+    assert record.headers == [
+        {"Accept-Encoding": "identity", "Authorization": "Bearer key-123"}
     ]
     # A redirect is never chased: it would be a different upstream answering.
-    assert client_kwargs["follow_redirects"] is False
+    # The internally owned transport is also sealed from ambient proxy/CA
+    # configuration, so a tenant key cannot be rerouted by the environment.
+    assert record.client_kwargs["follow_redirects"] is False
+    assert record.client_kwargs["trust_env"] is False
 
 
 @pytest.mark.parametrize(
@@ -483,18 +533,170 @@ def test_http_provider_probe_accepts_a_2xx(
 def test_http_provider_probe_rejects_every_non_2xx(
     monkeypatch: pytest.MonkeyPatch, status_code: int
 ) -> None:
-    calls, _ = _fake_httpx(monkeypatch, status_code=status_code)
+    record = _fake_httpx(monkeypatch, status_code=status_code)
 
     with pytest.raises(OSError):
         asyncio.run(_http_provider_probe("https://upstream.example/v1", None))
 
-    assert calls == [("https://upstream.example/v1/models", {})]
+    assert record.calls == [("GET", "https://upstream.example/v1/models")]
+    assert record.headers == [{"Accept-Encoding": "identity"}]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://owner:super-secret@upstream.example/v1",
+        "https://upstream.example/v1?token=super-secret",
+        "http://upstream.example/v1",
+        "https://upstream.example/v1/../admin",
+        "https://upstream.example/v1//collect",
+    ],
+)
+def test_http_provider_probe_refuses_an_unsafe_endpoint_before_any_client(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """Destination policy runs before the credentialed request is built."""
+
+    record = _fake_httpx(monkeypatch, status_code=204)
+
+    with pytest.raises(OSError) as caught:
+        asyncio.run(_http_provider_probe(raw, "key-123"))
+
+    assert raw not in str(caught.value)
+    assert record.clients_constructed == 0
+    assert record.calls == []
+
+
+def test_http_provider_probe_counts_only_the_raw_sample_free_of_interpretation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the status decides; the raw bytes are counted, never decoded."""
+
+    record = _fake_httpx(
+        monkeypatch,
+        status_code=200,
+        content=b"x" * 4096,
+    )
+    rows: list[dict[str, Any]] = []
+
+    class Recorder:
+        def record(self, **kwargs: Any) -> None:
+            rows.append(kwargs)
+
+    asyncio.run(
+        _http_provider_probe("https://upstream.example/v1", "key-123", Recorder())
+    )
+
+    assert len(record.calls) == 1
+    assert rows[0]["response_bytes"] == 4096
+    assert rows[0]["outcome"] == "completed"
+    assert record.response_exits == 1
+
+
+def test_provider_probe_sample_stops_when_the_body_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("chat.api._PROVIDER_PROBE_SAMPLE_TIMEOUT", 0.01)
+
+    class Response:
+        async def aiter_raw(self) -> Any:
+            yield b"received"
+            await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        assert await asyncio.wait_for(
+            _read_provider_probe_sample(Response(), limit=65536), timeout=0.5
+        ) == len(b"received")
+
+    asyncio.run(scenario())
+
+
+def test_http_provider_probe_stops_at_64_kib_without_pulling_later_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A longer body is not a health signal and is never fully buffered."""
+
+    pulled: list[int] = []
+
+    def chunks() -> Any:
+        pulled.append(0)
+        yield b"a" * 4096
+        pulled.append(1)
+        yield b"b" * (64 * 1024)
+        pulled.append(2)  # pragma: no cover - must never be reached
+        raise AssertionError("the probe pulled a chunk after the sample cutoff")
+
+    record = _fake_httpx(monkeypatch, status_code=200, chunks=chunks())
+    rows: list[dict[str, Any]] = []
+
+    class Recorder:
+        def record(self, **kwargs: Any) -> None:
+            rows.append(kwargs)
+
+    asyncio.run(
+        _http_provider_probe("https://upstream.example/v1", "key-123", Recorder())
+    )
+
+    assert pulled == [0, 1]
+    assert record.raw_chunks_pulled == 2
+    assert record.response_exits == 1
+    assert rows[0]["response_bytes"] == 64 * 1024
+    assert rows[0]["outcome"] == "completed"
+
+
+def test_http_provider_probe_keeps_a_known_2xx_when_the_body_is_larger_than_the_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Readiness is the status, not the body size or body syntax."""
+
+    record = _fake_httpx(
+        monkeypatch, status_code=204, content=b"not-json" + b"x" * (128 * 1024)
+    )
+    rows: list[dict[str, Any]] = []
+
+    class Recorder:
+        def record(self, **kwargs: Any) -> None:
+            rows.append(kwargs)
+
+    asyncio.run(
+        _http_provider_probe("https://upstream.example/v1", None, Recorder())
+    )
+
+    assert record.raw_chunks_pulled == 1
+    assert record.response_exits == 1
+    assert rows[0]["response_bytes"] == 64 * 1024
+    assert rows[0]["outcome"] == "completed"
+    assert rows[0]["status"] == 204
+
+
+def test_readyz_is_degraded_and_content_free_for_an_unsafe_endpoint(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _fake_httpx(monkeypatch, status_code=204)
+    provider = SimpleNamespace(
+        config=SimpleNamespace(
+            base_url="https://owner:super-secret@upstream.example/v1",
+            api_key="key-abc",
+        )
+    )
+    stack.api.health = stack.make_probe(provider=provider, provider_check=None)
+
+    response = call(stack.api, "/api/readyz", auth=True)
+
+    assert response.status == 503
+    body = payload(response)
+    assert body["checks"]["provider"]["detail"] == "unavailable"
+    text = response.body.decode("utf-8")
+    assert "super-secret" not in text
+    assert "upstream.example" not in text
+    assert record.clients_constructed == 0
+    assert record.calls == []
 
 
 def test_provider_check_walks_the_http_path_for_a_configured_upstream(
     stack: Stack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls, _ = _fake_httpx(monkeypatch, status_code=204)
+    record = _fake_httpx(monkeypatch, status_code=204)
     provider = SimpleNamespace(
         config=SimpleNamespace(
             base_url="https://upstream.example/v1", api_key="key-abc"
@@ -510,8 +712,9 @@ def test_provider_check_walks_the_http_path_for_a_configured_upstream(
         "cached": False,
         "age_seconds": 0.0,
     }
-    assert calls == [
-        ("https://upstream.example/v1/models", {"Authorization": "Bearer key-abc"})
+    assert record.calls == [("GET", "https://upstream.example/v1/models")]
+    assert record.headers == [
+        {"Accept-Encoding": "identity", "Authorization": "Bearer key-abc"}
     ]
 
     # A redirect is not a healthy upstream: the same wiring yields a 503.
@@ -623,7 +826,7 @@ def test_from_service_skips_only_a_provider_without_an_upstream(stack: Stack) ->
 def test_build_app_wires_every_check_to_a_real_component(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls, _ = _fake_httpx(monkeypatch, status_code=200)
+    record = _fake_httpx(monkeypatch, status_code=200)
     env = _server_env(tmp_path)
     app = build_app(
         ServerConfig.from_env(env), provider=UpstreamProvider(), environ=env
@@ -640,11 +843,12 @@ def test_build_app_wires_every_check_to_a_real_component(
             assert check.get("detail") != "not_configured", (name, check)
         # The provider check reached the configured upstream, not a stub hook.
         assert body["checks"]["provider"]["cached"] is False
-        assert calls == [
-            (
-                "https://upstream.example/v1/models",
-                {"Authorization": "Bearer upstream-key-123456"},
-            )
+        assert record.calls == [("GET", "https://upstream.example/v1/models")]
+        assert record.headers == [
+            {
+                "Accept-Encoding": "identity",
+                "Authorization": "Bearer upstream-key-123456",
+            }
         ]
         # Readiness checks the server's own audit log, which is what a
         # deployment needs: boot recovery writes through the same object.

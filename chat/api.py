@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from kernel.provider_endpoint import ProviderEndpointError, parse_provider_endpoint
 from openshell.egress_ledger import recipient_for_host
 
 from .artifacts import ArtifactError, MAX_UPLOAD_BYTES
@@ -204,6 +205,11 @@ _MAX_SHARE_STREAMS_ENV = "KELP_MAX_SHARE_STREAMS"
 _PROVIDER_TTL_SECONDS = 30.0
 _PROVIDER_PROBE_TIMEOUT = 3.0
 _PROVIDER_HTTP_TIMEOUT = 2.0
+#: Readiness never needs the whole body: the status is the health signal and
+#: this raw sample is only an egress byte count. A larger body is not a
+#: failure, so the probe stops reading at this bound and closes.
+_PROVIDER_PROBE_SAMPLE_BYTES = 64 * 1024
+_PROVIDER_PROBE_SAMPLE_TIMEOUT = 0.25
 _COMMIT_ENV = ("KELP_GIT_COMMIT", "GIT_COMMIT", "SOURCE_COMMIT")
 _VERSION_ENV = "KELP_VERSION"
 
@@ -618,40 +624,100 @@ def _usage_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-async def _http_provider_probe(
-    base_url: str, api_key: str | None, ledger: Any | None = None
-) -> None:
-    """One bounded ``GET /models``: only a 2xx means reachable and authenticated.
+async def _read_provider_probe_sample(response: Any, limit: int) -> int:
+    """Count at most ``limit`` raw response bytes, without decoding them.
 
-    A redirect, an auth rejection, or a gateway error is not a healthy upstream,
-    so anything outside ``200..299`` fails the check. The row it writes says
-    which: a rejected status is ``provider_error`` with the status code, never
-    ``completed``. The call carries no user content — the key in a header and
-    nothing else — but it is still an outbound request, so it writes one
-    content-free ledger row (KEL-22).
+    ``aiter_raw`` yields the transport bytes before content decoding, so this
+    never asks an HTTP library to decompress or buffer a body to decide health.
+    The loop stops at the sample bound or a short absolute body deadline; the
+    caller's stream context then closes the response. Neither an exhausted
+    body deadline nor a read error changes the status-derived outcome.
     """
 
     import httpx
 
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    sampled = 0
+    if limit <= 0:
+        return 0
+    try:
+        async with asyncio.timeout(_PROVIDER_PROBE_SAMPLE_TIMEOUT):
+            async for chunk in response.aiter_raw():
+                remaining = limit - sampled
+                sampled += min(len(chunk), remaining)
+                if len(chunk) >= remaining:
+                    break
+    except (TimeoutError, httpx.HTTPError):
+        # Already sampled bytes remain honest accounting for a body whose read
+        # failed; the HTTP status has already decided reachability.
+        return sampled
+    return sampled
+
+
+async def _http_provider_probe(
+    base_url: str, api_key: str | None, ledger: Any | None = None
+) -> None:
+    """One bounded, streamed ``GET /models``: only a 2xx is healthy.
+
+    The configured value goes through the shared destination policy
+    (:mod:`kernel.provider_endpoint`) *before* a transport exists or a header is
+    built, so a URL carrying userinfo, a query, a normalisable path, or
+    cleartext to a host other than literal ``127.0.0.1`` is refused without a
+    credentialed request. The refusal is a fixed ``OSError`` that never repeats
+    the raw value.
+
+    The transport is internally owned and therefore sealed: ``trust_env=False``
+    keeps ambient ``HTTP(S)_PROXY`` and ``SSL_CERT_FILE``/``SSL_CERT_DIR`` out,
+    and the client refuses redirects, because a 3xx is a different destination
+    for the bearer token. Only a 2xx counts as healthy.
+
+    The status alone decides health and authentication. The response body is
+    streamed only far enough to account for at most
+    :data:`_PROVIDER_PROBE_SAMPLE_BYTES` raw bytes; it is never decoded, parsed,
+    or accumulated, and a body larger than that does not make a known 2xx
+    unhealthy. ``Accept-Encoding: identity`` asks the upstream not to compress
+    a body this probe will not decode, while ``aiter_raw`` remains safe if a
+    server ignores that request. The stream context closes after at most a
+    quarter-second body sample, the byte bound, or the body ends.
+
+    The call carries no user content — the key in a header and nothing else —
+    but it is still an outbound request, so it writes one content-free ledger
+    row (KEL-22). ``response_bytes`` records bytes actually sampled, not the
+    upstream's declared or total body length.
+    """
+
+    import httpx
+
+    try:
+        endpoint = parse_provider_endpoint(base_url)
+    except ProviderEndpointError:
+        raise OSError("provider endpoint failed the destination policy") from None
+
+    headers = {"Accept-Encoding": "identity"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     timeout = httpx.Timeout(
         _PROVIDER_HTTP_TIMEOUT, connect=min(1.0, _PROVIDER_HTTP_TIMEOUT)
     )
-    url = f"{base_url.rstrip('/')}/models"
+    url = endpoint.models_url
     response_bytes = 0
     status: int | None = None
     outcome = "failed"
     try:
         async with httpx.AsyncClient(
-            timeout=timeout, follow_redirects=False
+            timeout=timeout, follow_redirects=False, trust_env=False
         ) as client:
-            response = await client.get(url, headers=headers)
-        status = int(response.status_code)
-        response_bytes = len(getattr(response, "content", b"") or b"")
-        outcome = "completed" if 200 <= status < 300 else "provider_error"
+            async with client.stream("GET", url, headers=headers) as response:
+                status = int(response.status_code)
+                outcome = "completed" if 200 <= status < 300 else "provider_error"
+                response_bytes = await _read_provider_probe_sample(
+                    response, _PROVIDER_PROBE_SAMPLE_BYTES
+                )
     except httpx.HTTPError:
-        outcome = "unreachable"
-        raise
+        # Before a status, the transport failed. After a status, keep the
+        # status-derived outcome: the health signal was already received.
+        if status is None:
+            outcome = "unreachable"
+            raise OSError("provider probe could not reach the endpoint") from None
     finally:
         _record_probe_egress(ledger, url, response_bytes, outcome, status)
     if status is None or not 200 <= status < 300:

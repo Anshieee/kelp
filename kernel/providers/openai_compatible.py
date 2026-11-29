@@ -12,6 +12,19 @@ Design rules:
 - The API key is never included in an exception, event, or ``repr``.
 - ``ChatRequest.tenant_id`` must equal the tenant this client is bound to, and
   it is never written into the request body.
+- The destination is the one policy in :mod:`kernel.provider_endpoint`: the
+  configured HTTPS origin plus a deliberate path prefix, or the literal IPv4
+  loopback cleartext development endpoint. A value that fails that policy is a
+  typed ``missing_base_url`` failure before any header is built, and the raw
+  configured URL never appears in an event or ``repr``.
+- Redirects are refused per request, so even an injected client configured with
+  ``follow_redirects=True`` cannot replay the bearer token to another origin.
+  The internally owned client also defaults to ``trust_env=False``: ambient
+  ``HTTP(S)_PROXY``/``SSL_CERT_FILE`` settings never reroute or re-sign a
+  credential-bearing completion. An injected client is the caller's explicitly
+  trusted seam and keeps its own transport configuration and lifecycle;
+  combining it with ``trust_env`` is refused rather than letting the flag
+  imply a sealing the injected transport does not have.
 - Tool names are rewritten onto the provider's function-name alphabet
   (``^[a-zA-Z0-9_-]{1,64}$``) and restored before events reach the loop, so a
   skill keeps its dotted name whatever the endpoint accepts.
@@ -31,6 +44,11 @@ import httpx
 from openshell.egress_ledger import EgressLedger, recipient_for_host
 
 from ..config import KernelConfig
+from ..provider_endpoint import (
+    ProviderEndpoint,
+    ProviderEndpointError,
+    parse_provider_endpoint,
+)
 from .base import (
     OWNER_TENANT_ID,
     ChatRequest,
@@ -284,8 +302,17 @@ class OpenAICompatibleClient:
         client: httpx.AsyncClient | None = None,
         ledger: EgressLedger | None = None,
         tenant_id: str = OWNER_TENANT_ID,
-        trust_env: bool = True,
+        trust_env: bool | None = None,
     ):
+        if client is not None and trust_env is not None:
+            # The injected client owns its transport policy. Accepting a second
+            # flag would let ``client=..., trust_env=False`` look sealed while
+            # the supplied client still trusts the environment. Refuse the
+            # ambiguous call instead of silently ignoring one of the two.
+            raise ValueError(
+                "trust_env cannot be combined with an injected client: the "
+                "injected client owns its own transport policy"
+            )
         self._config = config
         self.tenant_id = tenant_id
         self._owns_client = client is None
@@ -293,13 +320,29 @@ class OpenAICompatibleClient:
         #: process ledger after construction, keeping ``ProviderClient(config)``
         #: a one-argument call for deployments and test harnesses that replace it.
         self.ledger = ledger
-        #: ``trust_env=False`` seals the internally owned transport against this
-        #: process's HTTP configuration: no ``HTTP(S)_PROXY`` and no
-        #: ``SSL_CERT_FILE``/``SSL_CERT_DIR``. The Local sidecar selects it with
-        #: ``functools.partial(OpenAICompatibleClient, trust_env=False)`` so its
-        #: loopback model is reached directly. It is inert unless passed, so
-        #: hosted deployments keep inheriting the environment. An injected
-        #: ``client`` keeps its own configuration and ownership untouched.
+        #: The validated destination, or the fixed reason it is unusable. Both
+        #: the completion URL and ``repr`` come from here; neither is built by
+        #: concatenating the configured string.
+        self._endpoint: ProviderEndpoint | None = None
+        self._endpoint_error: ProviderEndpointError | None = None
+        if config.base_url:
+            try:
+                self._endpoint = parse_provider_endpoint(config.base_url)
+            except ProviderEndpointError as exc:
+                self._endpoint_error = exc
+        #: ``trust_env`` defaults to **false**: the internally owned transport
+        #: must not inherit the process's ``HTTP(S)_PROXY`` or
+        #: ``SSL_CERT_FILE``/``SSL_CERT_DIR``. A provider key and a transcript
+        #: are tenant data, so an ambient proxy or CA bundle cannot be allowed
+        #: to choose the peer that sees them. Deployments that deliberately
+        #: front their endpoint with an environment-configured proxy or a
+        #: private CA pass ``trust_env=True`` explicitly.
+        #:
+        #: An injected ``client`` is the caller's explicitly trusted seam: its
+        #: transport configuration and lifecycle are used as given, and
+        #: ``trust_env`` must be omitted. Passing both is refused so a flag
+        #: cannot imply a sealing the injected client does not actually have.
+        #: Redirects are still refused per request either way.
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=config.connect_timeout_s,
@@ -308,7 +351,7 @@ class OpenAICompatibleClient:
                 pool=config.connect_timeout_s,
             ),
             follow_redirects=False,
-            trust_env=trust_env,
+            trust_env=False if trust_env is None else bool(trust_env),
         )
 
     @classmethod
@@ -330,7 +373,14 @@ class OpenAICompatibleClient:
         await self.aclose()
 
     def __repr__(self) -> str:
-        return f"ProviderClient(base_url={self._config.base_url!r}, api_key_configured={self._config.api_key_configured})"
+        endpoint = self._endpoint
+        origin = f"{endpoint.origin!r}" if endpoint is not None else "None"
+        return (
+            "ProviderClient("
+            f"origin={origin}, "
+            f"base_url_configured={self._config.base_url_configured}, "
+            f"api_key_configured={self._config.api_key_configured})"
+        )
 
     __str__ = __repr__
 
@@ -374,6 +424,20 @@ class OpenAICompatibleClient:
                 retryable=False,
             )
             return
+        endpoint = self._endpoint
+        if endpoint is None:
+            # The value exists but fails the shared destination policy. The
+            # message is the fixed policy text: it never repeats the
+            # configured URL, which may carry a credential or a query token.
+            # ``missing_base_url`` keeps the pre-request code the loop's
+            # unbilled-failure accounting and the dashboard already know.
+            message = (
+                self._endpoint_error.message
+                if self._endpoint_error is not None
+                else "The model provider base URL is unusable."
+            )
+            yield ProviderFailure("missing_base_url", message, retryable=False)
+            return
         if not self._config.api_key:
             yield ProviderFailure(
                 "missing_api_key",
@@ -403,7 +467,7 @@ class OpenAICompatibleClient:
             payload["tools"] = [_wire_tool(names, tool) for tool in request.tools]
             payload["tool_choice"] = "auto"
 
-        url = f"{base_url}/chat/completions"
+        url = endpoint.completions_url
         # KEL-22: one ledger row per call. Counts only — the payload itself
         # (the transcript) never touches the ledger.
         request_bytes = len(
@@ -415,8 +479,21 @@ class OpenAICompatibleClient:
         outcome = "failed"
         try:
             async with self._client.stream(
-                "POST", url, headers=headers, json=payload
+                "POST",
+                url,
+                headers=headers,
+                json=payload,
+                # Even an injected client with ``follow_redirects=True`` must
+                # not replay the bearer token to the ``Location`` origin.
+                follow_redirects=False,
             ) as response:
+                if 300 <= response.status_code < 400:
+                    # A redirect is a different destination. Report it as the
+                    # status failure it is; the credential never follows. The
+                    # ledger keeps the existing ``provider_error`` outcome.
+                    outcome = "provider_error"
+                    yield _status_failure(response.status_code)
+                    return
                 if response.status_code >= 400:
                     outcome = "provider_error"
                     yield _status_failure(response.status_code)
