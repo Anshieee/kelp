@@ -75,6 +75,7 @@ from .tenancy import (
     current_tenant,
     tenant_for,
 )
+from .tool_projection import BUILTIN_TOOLS, ToolProjection
 
 __all__ = ["ChatService", "MESSAGE_STATUS_BY_REASON", "TurnBudget"]
 
@@ -168,25 +169,26 @@ def _artifact_key(value: Any) -> tuple[str, str] | None:
     """``(handle, kind)`` for an artifact reference, or ``None`` if unusable.
 
     Used on the settled tool output's ``artifact`` block, which the registry
-    already validated. The shape check keeps a custom executor's malformed
-    envelope from reaching the projection code.
+    already validated. Only an exact plain dict and exact strings are read: a
+    Mapping subclass would run its own accessors, and the shape check keeps a
+    custom executor's malformed envelope from reaching the projection code.
     """
 
-    if not isinstance(value, Mapping):
+    if type(value) is not dict:
         return None
     handle = value.get("handle")
     kind = value.get("kind")
-    if not isinstance(handle, str) or not HANDLE_RE.match(handle):
+    if type(handle) is not str or not HANDLE_RE.match(handle):
         return None
-    if kind not in {"pdf", "csv"}:
+    if type(kind) is not str or kind not in {"pdf", "csv"}:
         return None
-    return handle, str(kind)
+    return handle, kind
 
 
 def _docs_reference(arguments: Any) -> tuple[str, str] | None:
     """The reference a ``docs.answer`` call requested, from its arguments."""
 
-    if not isinstance(arguments, Mapping):
+    if type(arguments) is not dict:
         return None
     return _artifact_key(
         {"handle": arguments.get("artifact"), "kind": arguments.get("kind")}
@@ -412,6 +414,7 @@ class ChatService:
         entitlements: EntitlementStore | None = None,
         billing: BillingSink | None = None,
         scrub_values: Sequence[str] = (),
+        tool_projection: ToolProjection | None = None,
     ):
         self.store = store
         self.bus = EventBus()
@@ -460,6 +463,15 @@ class ChatService:
         )
         self._workspace_root = workspace_root
         self._tool_executor_factory = tool_executor_factory
+        # One projector, constructed here in the real ChatService path so a
+        # Hosted turn can never hand the loop an uncurated envelope. It is
+        # handed to AgentLoop and nowhere else: the loop is the single
+        # projection boundary for each recipient, and the events this layer
+        # persists already carry its output. Calling it again in the service
+        # would project twice and could fail after the loop had succeeded.
+        self._tool_projection = tool_projection or ToolProjection(
+            secrets=self._secret_values
+        )
         self._approval_ttl = float(approval_ttl_seconds)
         self._tools = list(tools)
         #: Names the model was actually offered. Anything else in a tool-call
@@ -739,6 +751,24 @@ class ChatService:
         """
 
         if isinstance(name, str) and name in self._offered_tools:
+            return _shorten(name, _MAX_TOOL_NAME_CHARS)
+        return _UNKNOWN_TOOL
+
+    def _owner_tool_name(self, name: Any) -> str:
+        """The tool name the owner read model and card may display.
+
+        This is the same bounded observable bucket as telemetry, with one
+        addition: the fixed built-in identities in :data:`BUILTIN_TOOLS` are
+        known from code, so a service built without model-facing specs (the
+        tests and the local direct path) can still label a shipped tool's card.
+        Any other value is model-authored text and becomes ``unknown``. The
+        execution identity is ``call_id``, which is never rewritten; the raw
+        name stays paired with that id only in the provider transcript.
+        """
+
+        if type(name) is str and (
+            name in self._offered_tools or name in BUILTIN_TOOLS
+        ):
             return _shorten(name, _MAX_TOOL_NAME_CHARS)
         return _UNKNOWN_TOOL
 
@@ -1361,6 +1391,7 @@ class ChatService:
                 provider=self._provider,
                 config=self._config,
                 tool_executor=executor,
+                tool_projector=self._tool_projection,
                 budget=self._budget,
                 usage_store=self._usage_store,
                 model=self._model,
@@ -1535,6 +1566,7 @@ class ChatService:
             state.steps = max(state.steps, event.step)
             state.text_open = False
             tool_name = self._observable_tool(event.name)
+            display_name = self._owner_tool_name(event.name)
             log(
                 "tool_call_started",
                 thread_id=state.thread_id,
@@ -1544,15 +1576,21 @@ class ChatService:
                 step=event.step,
             )
             effects = self._effects_for(event.name)
+            # The loop is the projection boundary: ``event.arguments`` is
+            # already the owner-side projection (or inert when the seam failed),
+            # so this layer must not run the projector again. Only an exact dict
+            # is read: a Mapping subclass would run code on its own accessors,
+            # and projection already guarantees a plain object.
+            arguments = event.arguments if type(event.arguments) is dict else {}
             redacted = cards.redact_arguments(
-                event.arguments, secrets=self._secret_values
+                arguments, secrets=self._secret_values
             )
             block = {
                 "type": "tool_call",
                 "call_id": event.call_id,
-                "tool": event.name,
-                "label": cards.tool_label(event.name),
-                "summary": cards.summarize_arguments(event.name, redacted),
+                "tool": display_name,
+                "label": cards.tool_label(display_name),
+                "summary": cards.summarize_arguments(display_name, redacted),
                 "status": "running",
                 "duration_ms": None,
                 "effects": list(effects),
@@ -1569,7 +1607,7 @@ class ChatService:
             # output later claims. Ephemeral turn state only; the reducer pops
             # it when the call settles, so it is bounded by the tool budget.
             if event.name == "docs.answer":
-                requested = _docs_reference(event.arguments)
+                requested = _docs_reference(arguments)
                 if requested is not None:
                     state.requested_artifacts[event.call_id] = requested
             self._flush(state, force=True)
@@ -1580,7 +1618,7 @@ class ChatService:
                     "turn_id": state.turn["id"],
                     "message_id": state.assistant_id,
                     "call_id": event.call_id,
-                    "tool": event.name,
+                    "tool": display_name,
                     "label": block["label"],
                     "summary": block["summary"],
                     "arguments": block["detail"]["arguments"],
@@ -1594,13 +1632,14 @@ class ChatService:
             state.steps = max(state.steps, event.step)
             state.tool_calls += 1
             tool_name = self._observable_tool(event.name)
+            display_name = self._owner_tool_name(event.name)
             block = self._tool_block(state, event.call_id)
             if block is None:  # pragma: no cover - started always precedes
                 block = {
                     "type": "tool_call",
                     "call_id": event.call_id,
-                    "tool": event.name,
-                    "label": cards.tool_label(event.name),
+                    "tool": display_name,
+                    "label": cards.tool_label(display_name),
                     "summary": "",
                     "status": "running",
                     "duration_ms": None,
@@ -1610,13 +1649,16 @@ class ChatService:
                 }
                 state.blocks.append(block)
             block["status"] = "done" if event.ok else "failed"
+            # ``event.error`` and ``event.result`` are already the loop's
+            # owner-side projections (bounded, closed-vocabulary, exact plain
+            # dicts). Persist them directly; re-running the projector here would
+            # both duplicate work and turn a projector fault that the loop
+            # already contained into a failed turn. ``_scrub`` stays as tenant
+            # redaction only, and only an exact dict is traversed.
+            curated_error = event.error if type(event.error) is dict else None
             error_code: str | None = None
             if not event.ok:
-                code = (
-                    event.error.get("code")
-                    if isinstance(event.error, Mapping)
-                    else None
-                )
+                code = curated_error.get("code") if curated_error is not None else None
                 error_code = _error_code(code)
                 if code == "approval_denied":
                     block["status"] = "blocked"
@@ -1633,13 +1675,18 @@ class ChatService:
                         block["status"] = "blocked"
             block["duration_ms"] = event.duration_ms
             detail = block.setdefault("detail", {})
+            curated_result = event.result
             result = (
-                self._scrub(event.result)
-                if isinstance(event.result, Mapping)
-                else event.result
+                self._scrub(curated_result)
+                if type(curated_result) is dict
+                else curated_result
             )
             detail["result"] = result
-            detail["error"] = self._scrub(event.error)
+            detail["error"] = (
+                self._scrub(curated_error)
+                if curated_error is not None
+                else None
+            )
 
             artifact_meta = None
             docs_refused = False
@@ -1718,7 +1765,7 @@ class ChatService:
                     "turn_id": state.turn["id"],
                     "message_id": state.assistant_id,
                     "call_id": event.call_id,
-                    "tool": event.name,
+                    "tool": display_name,
                     "ok": event.ok,
                     "status": block["status"],
                     "duration_ms": event.duration_ms,
@@ -1831,9 +1878,9 @@ class ChatService:
         reference cannot project another file's answer into this thread.
         """
 
-        output = result.get("output") if isinstance(result, Mapping) else None
+        output = result.get("output") if type(result) is dict else None
         settled = _artifact_key(
-            output.get("artifact") if isinstance(output, Mapping) else None
+            output.get("artifact") if type(output) is dict else None
         )
         if expected is None or settled != expected:
             self._emit_error(
@@ -2864,13 +2911,13 @@ class ChatService:
         return max(0, int((time.monotonic() - state.started_mono) * 1000))
 
     def _scrub(self, value: Any) -> Any:
-        if isinstance(value, str):
+        if type(value) is str:
             for secret in self._secret_values:
                 value = value.replace(secret, "[redacted]")
             return value
-        if isinstance(value, Mapping):
+        if type(value) is dict:
             return {key: self._scrub(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
+        if type(value) in (list, tuple):
             return [self._scrub(item) for item in value]
         return value
 
@@ -2886,17 +2933,17 @@ class ChatService:
 def _result_summary(tool: str, result: Mapping[str, Any] | None, ok: bool) -> str:
     if not ok:
         return "failed"
-    output = result.get("output") if isinstance(result, Mapping) else None
-    if not isinstance(output, Mapping):
+    output = result.get("output") if type(result) is dict else None
+    if type(output) is not dict:
         return "done"
     if tool == "web.search":
         results = output.get("results")
-        return f"{len(results)} results" if isinstance(results, list) else "done"
+        return f"{len(results)} results" if type(results) is list else "done"
     if tool == "github.read":
         kind = output.get("kind")
-        if isinstance(output.get("repo"), Mapping):
+        if type(output.get("repo")) is dict:
             count = output["repo"].get("open_issues_count")
-            return f"{count} open issues" if isinstance(count, int) else "repository"
+            return f"{count} open issues" if type(count) is int else "repository"
         return f"{kind} found" if kind else "done"
     if tool == "docs.answer":
         return "answer ready"

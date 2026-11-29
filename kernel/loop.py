@@ -6,6 +6,17 @@ Contract highlights (KEL-6 / P0-1):
 - Hard budgets: model steps, output tokens, tool calls, wall-clock seconds.
 - Tool calls are executed through an injected executor; the loop does not
   special-case skill names.
+- When a ``ToolObservationProjector`` is injected, every tool argument and
+  tool result that leaves the loop is curated per recipient (provider
+  transcript vs owner event) before serialization. The projector is trusted
+  in-process, read-only code and receives the approved envelope by reference;
+  what it returns is re-validated as exact JSON-native data under fixed
+  depth/node/size budgets, and a raising call or a non-plain return fails
+  closed to an inert bounded observation. Without a projector the loop keeps
+  its raw library behavior for tests and direct callers, which is an explicit
+  trusted standalone contract; ``ChatService`` always injects one. This covers
+  tool observations only: model text is not tool metadata and is not claimed to
+  be scrubbed here.
 - Every turn writes one usage record (tokens in/out, estimated cost, outcome).
 """
 
@@ -15,6 +26,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import sys
 import threading
 import time
@@ -53,10 +65,15 @@ __all__ = [
     "CancelToken",
     "RegistryToolExecutor",
     "ToolExecutor",
+    "ToolObservationProjector",
     "TurnBudget",
 ]
 
-MAX_TOOL_CONTENT_CHARS = 20_000
+#: Cap on the serialized size of one curated tool payload (provider arguments
+#: or tool content). It matches ``chat.tool_projection.MAX_ARGUMENT_BYTES`` so
+#: the provider echo of curated arguments is not collapsed after curation; the
+#: owner-side result cap is the projector's own, smaller ``MAX_RESULT_BYTES``.
+MAX_TOOL_CONTENT_CHARS = 24 * 1024
 
 # Longest the loop waits on a provider stream before it re-checks the wall
 # budget and the cancel token. A provider that only sends keepalives, or
@@ -115,6 +132,52 @@ class TurnBudget:
 
 class ToolExecutor(Protocol):
     async def execute(self, call: ToolCall) -> Mapping[str, Any]: ...
+
+
+class ToolObservationProjector(Protocol):
+    """Curation seam for a raw tool envelope, one method per recipient.
+
+    ``event_arguments`` / ``event_result`` / ``event_error`` are persisted in
+    the owner read model (and later projected to a share); the corresponding
+    ``provider_*`` payloads leave the process in the continuation transcript.
+    ``provider_result`` also receives the originating request (the approved
+    tool-call arguments) so a recipient that needs to bind a result to what was
+    asked for can do so without trusting the result.
+
+    The loop passes the approved arguments and the raw executor result by
+    reference. The contract is read-only: an implementation must not mutate its
+    input, and the loop does not try to isolate it — projection is trusted
+    in-process code, not a sandbox. What an implementation returns is not
+    trusted: it must be exactly JSON-native (``dict`` / ``list`` / ``str`` /
+    ``int`` / finite ``float`` / ``bool`` / ``None``, no subclasses) within the
+    loop's depth, node and size budgets. A raising call, a non-plain return, or
+    an oversized return is replaced by an inert bounded observation, never by
+    the raw envelope.
+    """
+
+    def event_arguments(
+        self, name: str, arguments: Mapping[str, Any] | None
+    ) -> Mapping[str, Any]: ...
+
+    def provider_arguments(
+        self, name: str, arguments: Mapping[str, Any] | None
+    ) -> Mapping[str, Any]: ...
+
+    def event_result(
+        self, name: str, result: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None: ...
+
+    def provider_result(
+        self,
+        name: str,
+        result: Mapping[str, Any] | None,
+        *,
+        request: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any] | None: ...
+
+    def event_error(
+        self, name: str, error: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None: ...
 
 
 class CallableToolExecutor:
@@ -295,6 +358,7 @@ class AgentLoop:
         provider: Any,
         config: KernelConfig | None = None,
         tool_executor: ToolExecutor | None = None,
+        tool_projector: ToolObservationProjector | None = None,
         budget: TurnBudget | None = None,
         usage_store: UsageStore | None = None,
         model: str | None = None,
@@ -304,6 +368,7 @@ class AgentLoop:
         self._provider = provider
         self._config = config or KernelConfig.from_env()
         self._tool_executor = tool_executor
+        self._tool_projector = tool_projector
         self._budget = budget or TurnBudget()
         self._usage_store = usage_store
         self._model = model or self._config.primary_model
@@ -554,12 +619,7 @@ class AgentLoop:
                                 "type": "function",
                                 "function": {
                                     "name": call.name,
-                                    "arguments": json.dumps(
-                                        dict(call.arguments),
-                                        sort_keys=True,
-                                        separators=(",", ":"),
-                                        default=str,
-                                    ),
+                                    "arguments": self._provider_arguments_text(call),
                                 },
                             }
                             for call in calls
@@ -579,16 +639,20 @@ class AgentLoop:
                     yield events.ToolCallStarted(
                         call_id=call.call_id,
                         name=call.name,
-                        arguments=dict(call.arguments),
+                        arguments=self._event_arguments(call),
                         step=steps,
                     )
                     call_started = self._time()
                     result, error = await self._execute(call)
-                    ok = bool(result.get("ok", True)) if result is not None else False
-                    if error is None and result is not None:
-                        raw_error = result.get("error")
-                        if isinstance(raw_error, Mapping):
-                            error = dict(raw_error)
+                    # Outside the projector, only an exact dict is read: a
+                    # Mapping subclass can run code on ``get``/``items``, and a
+                    # result that is not a plain object is treated as inert.
+                    settled = result if type(result) is dict else None
+                    ok = _result_ok(settled)
+                    if error is None and settled is not None:
+                        raw_error = settled.get("error")
+                        if type(raw_error) is dict:
+                            error = raw_error
                     duration_ms = _elapsed_ms(call_started, self._time())
                     waited_ms = _approval_wait_ms(self._tool_executor, call.call_id, duration_ms)
                     approval_paused_ms += waited_ms
@@ -599,8 +663,8 @@ class AgentLoop:
                         ok=ok,
                         duration_ms=duration_ms,
                         step=steps,
-                        result=_bounded(result),
-                        error=error,
+                        result=self._event_result(call, settled),
+                        error=self._event_error(call, error),
                         waited_ms=waited_ms,
                     )
                     transcript.append(
@@ -608,7 +672,7 @@ class AgentLoop:
                             "role": "tool",
                             "tool_call_id": call.call_id,
                             "name": call.name,
-                            "content": _tool_content(result),
+                            "content": self._provider_result_content(call, settled),
                         }
                     )
 
@@ -691,6 +755,110 @@ class AgentLoop:
             usage_persisted=persisted,
         )
 
+    # -- tool observation projection --------------------------------------
+
+    def _event_arguments(self, call: ToolCall) -> Mapping[str, Any]:
+        """Arguments the owner event may carry; inert if curation fails.
+
+        This is the only owner-side argument projection for this call. The
+        service persists this value as-is; it does not run the projector again.
+        No copy is taken first: the projector is trusted read-only code, and a
+        pre-copy would run ``deepcopy`` over exactly the values projection is
+        about to discard.
+        """
+
+        if self._tool_projector is None:
+            return dict(call.arguments)
+        try:
+            projected = self._tool_projector.event_arguments(
+                call.name, call.arguments
+            )
+        except Exception:  # noqa: BLE001 - a broken projector must not run raw
+            return {}
+        return _bounded_projection(projected, {})
+
+    def _provider_arguments(self, call: ToolCall) -> Mapping[str, Any]:
+        """Arguments echoed to the provider in the assistant tool call.
+
+        The raw name and ``call_id`` stay paired in the transcript; only the
+        argument object is curated, so the provider sees the same call it
+        emitted with inert data instead of an uncurated envelope.
+        """
+
+        if self._tool_projector is None:
+            return dict(call.arguments)
+        try:
+            projected = self._tool_projector.provider_arguments(
+                call.name, call.arguments
+            )
+        except Exception:  # noqa: BLE001 - fail closed
+            return {}
+        return _bounded_projection(projected, {})
+
+    def _provider_arguments_text(self, call: ToolCall) -> str:
+        if self._tool_projector is None:
+            return json.dumps(
+                dict(call.arguments),
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+        try:
+            text = json.dumps(
+                self._provider_arguments(call),
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):  # pragma: no cover - sanitized above
+            return "{}"
+        if len(text) > MAX_TOOL_CONTENT_CHARS:  # pragma: no cover - sanitized
+            return "{}"
+        return text
+
+    def _event_result(
+        self, call: ToolCall, result: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None:
+        if self._tool_projector is None:
+            return _bounded(result)
+        if type(result) is not dict:
+            return None
+        fallback = {"ok": _result_ok(result)}
+        try:
+            projected = self._tool_projector.event_result(call.name, result)
+        except Exception:  # noqa: BLE001 - fail closed
+            return fallback
+        return _bounded_projection(projected, fallback)
+
+    def _event_error(
+        self, call: ToolCall, error: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None:
+        if self._tool_projector is None:
+            return error
+        if type(error) is not dict:
+            return None
+        try:
+            projected = self._tool_projector.event_error(call.name, error)
+        except Exception:  # noqa: BLE001 - fail closed
+            return {"code": "tool_error"}
+        return _bounded_projection(projected, {"code": "tool_error"})
+
+    def _provider_result_content(
+        self, call: ToolCall, result: Mapping[str, Any] | None
+    ) -> str:
+        if self._tool_projector is None:
+            return _tool_content(result)
+        if type(result) is not dict:
+            return _projected_tool_content(None)
+        fallback = {"ok": _result_ok(result)}
+        try:
+            projected = self._tool_projector.provider_result(
+                call.name, result, request=call.arguments
+            )
+        except Exception:  # noqa: BLE001 - fail closed
+            projected = fallback
+        return _projected_tool_content(_bounded_projection(projected, fallback))
+
     def _record_usage(
         self,
         *,
@@ -772,7 +940,10 @@ class AgentLoop:
                     "message": f"Tool {call.name!r} failed ({type(exc).__name__}).",
                 },
             )
-        if not isinstance(result, Mapping):
+        if type(result) is not dict:
+            # Exactly a plain dict, never a Mapping subclass: outside the
+            # projector no accessor of an executor-supplied object is called,
+            # because a subclass can run arbitrary code on ``get``/``items``.
             return (
                 {"ok": False, "error": {"code": "invalid_tool_output"}},
                 {
@@ -918,7 +1089,149 @@ def _approval_wait_ms(executor: Any, call_id: str, duration_ms: int) -> int:
     return max(0, min(waited, duration_ms))
 
 
+def _result_ok(result: Mapping[str, Any] | None) -> bool:
+    """The protocol outcome: absent ``ok`` means success, non-bool means failure.
+
+    ``ok`` is never coerced with ``bool()``. A present value that is not exactly
+    ``True`` cannot claim success: custom objects supply arbitrary truthiness
+    and would otherwise decide the owner's card status.
+    """
+
+    if type(result) is not dict:
+        return False
+    return result.get("ok", True) is True
+
+
+class _NotPlainValue(Exception):
+    """A projector return is not exactly JSON-native within the budgets."""
+
+
+#: Largest integer a projected payload may carry. Every card and protocol field
+#: is consumed as a JavaScript number or a small counter, so binary64-exact is
+#: the honest bound; a larger int is dropped rather than round-tripped.
+_MAX_PLAIN_INT = 2**53 - 1
+#: Conservative walk bounds for a projector's return value. The projector is
+#: trusted internal code, but a faulty implementation must not force a large
+#: allocation or an unbounded walk before the turn can fail closed.
+_MAX_PROJECTION_DEPTH = 8
+_MAX_PROJECTION_NODES = 4096
+
+
+def _plain_copy(
+    value: Any, depth: int, budget: list[int], path: set[int]
+) -> Any:
+    """Copy only exact JSON-native values, under fixed depth/node/char budgets.
+
+    Types are compared with ``is``, never ``isinstance``: a subclass can
+    override iteration, indexing, ``__bool__`` or formatting, and none of those
+    protocols may run while validating a projector's output. Anything outside
+    the exact set raises :class:`_NotPlainValue`, and the caller substitutes its
+    inert fallback.
+    """
+
+    if depth > _MAX_PROJECTION_DEPTH:
+        raise _NotPlainValue
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise _NotPlainValue
+    kind = type(value)
+    if value is None or kind is bool:
+        return value
+    if kind is int:
+        if -_MAX_PLAIN_INT <= value <= _MAX_PLAIN_INT:
+            return value
+        raise _NotPlainValue
+    if kind is float:
+        if math.isfinite(value):
+            return value
+        raise _NotPlainValue
+    if kind is str:
+        budget[1] -= len(value)
+        if budget[1] < 0:
+            raise _NotPlainValue
+        return value
+    if kind is list:
+        if id(value) in path:  # a cycle must not recurse
+            raise _NotPlainValue
+        path.add(id(value))
+        try:
+            return [_plain_copy(item, depth + 1, budget, path) for item in value]
+        finally:
+            path.discard(id(value))
+    if kind is dict:
+        if id(value) in path:
+            raise _NotPlainValue
+        path.add(id(value))
+        try:
+            copied: dict[str, Any] = {}
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise _NotPlainValue
+                budget[1] -= len(key)
+                if budget[1] < 0:
+                    raise _NotPlainValue
+                copied[key] = _plain_copy(item, depth + 1, budget, path)
+            return copied
+        finally:
+            path.discard(id(value))
+    raise _NotPlainValue
+
+
+def _bounded_projection(value: Any, fallback: Mapping[str, Any]) -> dict[str, Any]:
+    """A size-bounded exact copy of a projector return, else ``fallback``.
+
+    Validation happens before any serialization: the walk allocates only exact
+    JSON-native containers and scalars, so ``json.dumps`` below only ever sees a
+    value this module built. An unknown type, a cycle, an integer beyond
+    binary64, a non-string key, or a payload over the cap all collapse to the
+    caller's inert mapping.
+    """
+
+    try:
+        copied = _plain_copy(
+            value, 0, [_MAX_PROJECTION_NODES, MAX_TOOL_CONTENT_CHARS], set()
+        )
+    except _NotPlainValue:
+        return dict(fallback)
+    if type(copied) is not dict:
+        return dict(fallback)
+    try:
+        encoded = json.dumps(
+            copied, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError):  # pragma: no cover - copied value is plain
+        return dict(fallback)
+    if len(encoded) > MAX_TOOL_CONTENT_CHARS:
+        return dict(fallback)
+    return copied
+
+
+def _projected_tool_content(value: Mapping[str, Any] | None) -> str:
+    """Serialize an already-projected envelope; never truncate mid-JSON."""
+
+    payload = value if value is not None else {}
+    try:
+        text = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError):  # fail closed for a malformed projection
+        return json.dumps(
+            {"ok": _result_ok(payload), "truncated": True}, separators=(",", ":")
+        )
+    if len(text) <= MAX_TOOL_CONTENT_CHARS:
+        return text
+    return json.dumps(
+        {"ok": _result_ok(payload), "truncated": True}, separators=(",", ":")
+    )
+
+
 def _bounded(value: Mapping[str, Any] | None, limit: int = MAX_TOOL_CONTENT_CHARS) -> Mapping[str, Any] | None:
+    """Legacy bound for the no-projector loop (trusted standalone contract).
+
+    ``ChatService`` always injects a projector, so this raw path serves direct
+    library callers and tests only; it is not a curation boundary.
+    """
+
     if value is None:
         return None
     text = json.dumps(value, default=str, sort_keys=True)
@@ -928,7 +1241,15 @@ def _bounded(value: Mapping[str, Any] | None, limit: int = MAX_TOOL_CONTENT_CHAR
 
 
 def _tool_content(result: Mapping[str, Any] | None) -> str:
+    """Legacy raw serialization for a loop constructed without a projector.
+
+    ``ChatService`` always injects a projector, so a real turn never reaches
+    this function; it keeps the direct-call contract for tests and embedders.
+    """
+
     text = json.dumps(result if result is not None else {}, default=str, sort_keys=True)
     if len(text) <= MAX_TOOL_CONTENT_CHARS:
         return text
-    return text[:MAX_TOOL_CONTENT_CHARS] + "…[truncated]"
+    # A truncated JSON document would be invalid protocol input; collapse to a
+    # valid marker instead.
+    return json.dumps({"truncated": True}, separators=(",", ":"))

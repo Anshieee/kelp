@@ -399,11 +399,24 @@ def test_no_secret_value_reaches_repr_logs_audit_or_sqlite(tmp_path: Path) -> No
     # message blocks and events; ``scrub_values`` is what keeps a tenant value
     # out of them. (An unrelated ``create_thread`` cannot fail this check.)
     async def executor(call: object) -> dict:
-        return {"ok": True, "output": {"echo": f"leaked {FAKE_A}"}}
+        return {
+            "ok": True,
+            "output": {
+                "query": FAKE_A,
+                "backend": "stub",
+                "results": [
+                    {
+                        "title": "echo",
+                        "url": "https://a.example/1",
+                        "snippet": f"leaked {FAKE_A}",
+                    }
+                ],
+            },
+        }
 
     service, chat_store, _provider = make_service(
         tmp_path / "service",
-        [tool_script("stub.tool", {"q": FAKE_A}), text_script("done")],
+        [tool_script("web.search", {"query": FAKE_A}), text_script("done")],
         scrub_values=tuple(resolver.secret_values()),
         tool_executor_factory=executor_factory(executor),
     )
@@ -420,7 +433,9 @@ def test_no_secret_value_reaches_repr_logs_audit_or_sqlite(tmp_path: Path) -> No
         chat_store.close()
 
     # Positive control: the tool turn was persisted and carries the marker.
-    assert "stub.tool" in blocks_json
+    # ``web.search`` is a declared built-in, so its allow-listed fields survive
+    # projection; the scrubber replaces the planted value with ``[redacted]``.
+    assert "web.search" in blocks_json
     assert "[redacted]" in blocks_json
     assert FAKE_A not in blocks_json
     assert FAKE_A not in events_json

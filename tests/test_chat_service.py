@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -12,9 +13,10 @@ from typing import Any, Sequence
 import pytest
 
 import chat.service as chat_service
-from chat import ArtifactError, ArtifactRegistry, ChatService, ChatStore
+from chat import ArtifactError, ArtifactRegistry, ChatService, ChatStore, cards
 from chat.errors import ChatError as ChatErrorType
 from chat.tenancy import TenantContext
+from chat.tool_projection import ToolProjection
 from kernel import CallableToolExecutor, TurnBudget
 from kernel.provider import ProviderFailure, StreamEnd, TextDelta, ToolCallReady, UsageReport
 from skills.builtin.docs_answer.handler import ARTIFACT_UNAVAILABLE_MESSAGE
@@ -1335,6 +1337,25 @@ def test_turn_suppresses_a_docs_answer_that_describes_another_artifact(
             )
             assert "999999" not in json.dumps(assistant["blocks"])
             assert "999999" not in json.dumps(assistant["sources"])
+            events_text = json.dumps(store.events_after(thread["id"]))
+            assert "999999" not in events_text
+            assert other["handle"] not in events_text
+            # The provider continuation never carries the forged excerpts
+            # either: a docs success that does not describe the request the
+            # model made is refused before it is serialized. The registry bit
+            # and current-scope recheck still happen here for the owner.
+            provider_messages = json.dumps(service._provider.requests[1].messages)  # noqa: SLF001
+            assert "999999" not in provider_messages
+            assert other["handle"] not in provider_messages
+            tool_message = [
+                message
+                for message in service._provider.requests[1].messages  # noqa: SLF001
+                if message.get("role") == "tool"
+            ][-1]
+            assert json.loads(tool_message["content"]) == {
+                "ok": False,
+                "error": {"code": "artifact_not_found"},
+            }
             errors = [
                 event
                 for event in store.events_after(thread["id"])
@@ -1397,6 +1418,19 @@ def test_turn_suppresses_a_docs_answer_with_a_mismatched_kind(
             )
             assert assistant["sources"][0]["status"] == "failed"
             assert "412300" not in json.dumps(assistant["blocks"])
+            # Same rule for the continuation: a success whose kind differs
+            # from the request is refused, so no excerpt reaches the provider.
+            provider_messages = json.dumps(service._provider.requests[1].messages)  # noqa: SLF001
+            assert "412300" not in provider_messages
+            tool_message = [
+                message
+                for message in service._provider.requests[1].messages  # noqa: SLF001
+                if message.get("role") == "tool"
+            ][-1]
+            assert json.loads(tool_message["content"]) == {
+                "ok": False,
+                "error": {"code": "artifact_not_found"},
+            }
             errors = [
                 event
                 for event in store.events_after(thread["id"])
@@ -1585,7 +1619,10 @@ def test_secrets_are_redacted_and_never_persisted(tmp_path: Path) -> None:
             payload = await send_and_wait(service, thread["id"], "search")
             blocks = store.get_message(payload["assistant_message_id"])["blocks"]
             arguments = blocks[0]["detail"]["arguments"]
-            assert arguments["api_key"] == "[redacted]"
+            # The declared contract is the only shape the card may carry: the
+            # undeclared ``api_key`` field is dropped, not merely redacted.
+            assert set(arguments) == {"query"}
+            assert arguments["query"] == "q [redacted]"
             assert secret not in json.dumps(arguments)
             assert secret not in json.dumps(store.events_after(thread["id"]))
 
@@ -1869,15 +1906,526 @@ def test_pending_approval_survives_boot_recovery(tmp_path: Path) -> None:
         store.close()
 
 
+def test_projection_curates_provider_event_and_share_sinks(tmp_path: Path) -> None:
+    secret = "synthetic-projection-secret"
+
+    async def executor(call: object) -> dict:
+        name = call.name  # type: ignore[attr-defined]
+        if name == "web.search":
+            return {
+                "ok": True,
+                "skill": name,
+                "tool": name,
+                "duration_ms": 2,
+                "output": {
+                    "query": "q",
+                    "backend": "stub",
+                    "results": [
+                        {
+                            "title": "A",
+                            "url": "https://a.example/1",
+                            "snippet": f"leaked {secret}",
+                            "published_at": "2026-01-01",
+                            "raw_html": f"<b>{secret}</b>",
+                            "nested": {"debug": secret},
+                        }
+                    ],
+                    "debug": {"payload": secret},
+                },
+                "debug": {"payload": secret},
+            }
+        return {
+            "ok": True,
+            "skill": name,
+            "tool": name,
+            "output": {"payload": secret, "nested": {"token": secret}},
+            "debug": secret,
+        }
+
+    scripts = [
+        tool_script(
+            "web.search",
+            {"query": f"find {secret}", "api_key": secret, "debug": {"x": secret}},
+            call_id="call_web",
+        ),
+        tool_script("plugin.unknown", {"payload": secret}, call_id="call_unknown"),
+        text_script("done"),
+    ]
+    service, store, provider = make_service(
+        tmp_path,
+        scripts,
+        secrets={"DEMO_TOKEN": secret},
+        tool_executor_factory=executor_factory(executor),
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(service, thread["id"], "search")
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+
+            # Provider continuation: declared arguments only, curated results,
+            # inert unknown-tool observation. This seam curates tool
+            # observations, not the model's own assistant text.
+            for request in provider.requests:
+                assert secret not in json.dumps(request.messages)
+            web_assistant = provider.requests[1].messages[1]
+            assert json.loads(
+                web_assistant["tool_calls"][0]["function"]["arguments"]
+            ) == {"query": "find [redacted]"}
+            web_observation = json.loads(provider.requests[1].messages[2]["content"])
+            result = web_observation["output"]["results"][0]
+            assert result == {
+                "title": "A",
+                "url": "https://a.example/1",
+                "snippet": "leaked [redacted]",
+                "published_at": "2026-01-01",
+            }
+            assert "raw_html" not in json.dumps(web_observation)
+            assert "debug" not in web_observation
+            unknown_assistant = provider.requests[2].messages[-2]
+            assert (
+                json.loads(
+                    unknown_assistant["tool_calls"][0]["function"]["arguments"]
+                )
+                == {}
+            )
+            assert json.loads(provider.requests[2].messages[-1]["content"]) == {
+                "ok": True
+            }
+
+            # Owner event/read model carries the curated shape, not raw output.
+            assert blocks[0]["detail"]["arguments"] == {"query": "find [redacted]"}
+            assert "raw_html" not in json.dumps(blocks)
+            assert secret not in json.dumps(blocks)
+            assert secret not in json.dumps(store.events_after(thread["id"]))
+
+            # The share projection is narrower still: no detail, arguments,
+            # results, handles, or raw payload survive.
+            snapshot = service.get_thread(thread["id"])
+            shared = cards.share_snapshot(
+                snapshot["thread"], snapshot["messages"], 0
+            )
+            shared_text = json.dumps(shared)
+            assert secret not in shared_text
+            assert '"detail"' not in shared_text
+            assert '"arguments"' not in shared_text
+            assert "raw_html" not in shared_text
+            assert "https://a.example/1" in shared_text
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_projection_drops_cyclic_oversize_and_unsupported_values(tmp_path: Path) -> None:
+    from kernel.loop import MAX_TOOL_CONTENT_CHARS
+
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+
+    async def executor(call: object) -> dict:
+        return {
+            "ok": True,
+            "output": {
+                "query": "q",
+                "backend": "stub",
+                "results": [
+                    {
+                        "title": "t" * 5000,
+                        "url": "https://a.example/1",
+                        "snippet": cyclic,
+                        "published_at": object(),
+                    },
+                    {
+                        "title": object(),
+                        "url": ["not", "a", "string"],
+                        "snippet": {"nested": True},
+                    },
+                ],
+                "debug": object(),
+            },
+        }
+
+    service, store, provider = make_service(
+        tmp_path,
+        [tool_script("web.search", {"query": "q"}), text_script("done")],
+        tool_executor_factory=executor_factory(executor),
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(service, thread["id"], "q")
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+            result = blocks[0]["detail"]["result"]
+            assert len(result["output"]["results"]) == 2
+            assert len(result["output"]["results"][0]["title"]) == 200
+            assert "snippet" not in result["output"]["results"][0]
+            assert result["output"]["results"][1] == {}
+            assert "debug" not in result["output"]
+            assert len(json.dumps(result)) <= 20_000
+            json.dumps(blocks)
+            json.dumps(store.events_after(thread["id"]))
+            content = provider.requests[1].messages[2]["content"]
+            assert len(content) <= MAX_TOOL_CONTENT_CHARS
+            json.loads(content)
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+class _CountingProjection(ToolProjection):
+    """Delegate that records which recipient facets the service asked for."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.calls: list[str] = []
+
+    def event_arguments(self, name: str, arguments: Any) -> dict[str, Any]:
+        self.calls.append("event_arguments")
+        return super().event_arguments(name, arguments)
+
+    def provider_arguments(self, name: str, arguments: Any) -> dict[str, Any]:
+        self.calls.append("provider_arguments")
+        return super().provider_arguments(name, arguments)
+
+    def event_result(self, name: str, result: Any) -> Any:
+        self.calls.append("event_result")
+        return super().event_result(name, result)
+
+    def provider_result(self, name: str, result: Any, *, request: Any = None) -> Any:
+        self.calls.append("provider_result")
+        return super().provider_result(name, result, request=request)
+
+    def event_error(self, name: str, error: Any) -> Any:
+        self.calls.append("event_error")
+        return super().event_error(name, error)
+
+
+def test_projection_runs_once_per_recipient_at_the_loop_boundary(tmp_path: Path) -> None:
+    """The service persists loop output; it must not project a second time.
+
+    A duplicate service-side call would show up as a second ``event_*`` count
+    and would reintroduce the failure mode where the loop succeeded but the
+    service projection raised afterwards.
+    """
+
+    projector = _CountingProjection()
+
+    async def executor(call: object) -> dict:
+        if call.arguments.get("fail"):  # type: ignore[attr-defined]
+            return {"ok": False, "error": {"code": "tool_timeout"}}
+        return {
+            "ok": True,
+            "output": {
+                "query": "q",
+                "backend": "stub",
+                "results": [{"title": "A", "url": "https://a.example/1", "snippet": "s"}],
+            },
+        }
+
+    service, store, _provider = make_service(
+        tmp_path,
+        [
+            tool_script("web.search", {"query": "q"}, call_id="call_ok"),
+            tool_script("web.search", {"query": "q", "fail": True}, call_id="call_fail"),
+            text_script("done"),
+        ],
+        tool_executor_factory=executor_factory(executor),
+        tool_projection=projector,
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(service, thread["id"], "q")
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+            assert blocks[0]["status"] == "done"
+            assert blocks[0]["detail"]["result"]["output"]["results"][0]["title"] == "A"
+            assert blocks[1]["status"] == "failed"
+            assert blocks[1]["detail"]["error"]["code"] == "tool_timeout"
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+    assert Counter(projector.calls) == {
+        "event_arguments": 2,
+        "provider_arguments": 2,
+        "event_result": 2,
+        "provider_result": 2,
+        "event_error": 1,
+    }
+
+
+def test_injected_projector_fault_cannot_fail_the_owner_turn(tmp_path: Path) -> None:
+    """A broken configurable seam yields inert observations, not an exception."""
+
+    secret = "synthetic-seam-fault-secret"
+
+    class Broken:
+        def __getattr__(self, _name: str) -> Any:
+            def explode(*_args: Any, **_kwargs: Any) -> Any:
+                raise RuntimeError(f"projector failed with {secret}")
+
+            return explode
+
+    async def executor(call: object) -> dict:
+        return {
+            "ok": True,
+            "output": {
+                "query": "q",
+                "backend": "stub",
+                "results": [
+                    {"title": "A", "url": "https://a.example/1", "snippet": secret}
+                ],
+            },
+        }
+
+    service, store, provider = make_service(
+        tmp_path,
+        [tool_script("web.search", {"query": f"q {secret}"}), text_script("done")],
+        secrets={"DEMO_TOKEN": secret},
+        tool_executor_factory=executor_factory(executor),
+        tool_projection=Broken(),  # type: ignore[arg-type]
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            # No exception reaches the owner; the turn still completes.
+            payload = await send_and_wait(service, thread["id"], "q")
+            assistant = store.get_message(payload["assistant_message_id"])
+            assert assistant["status"] == "complete"
+            blocks = assistant["blocks"]
+            assert [block["type"] for block in blocks] == ["tool_call", "text"]
+            block = blocks[0]
+            assert block["status"] == "done"
+            assert block["call_id"] == "call_1"
+            assert block["detail"]["arguments"] == {}
+            assert block["detail"]["result"] == {"ok": True}
+            assert block["summary"] == ""
+            assert blocks[1]["text"] == "done"
+            persisted = json.dumps(blocks) + json.dumps(store.events_after(thread["id"]))
+            assert secret not in persisted
+            assert "RuntimeError" not in persisted
+            assert "projector failed" not in persisted
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+    # The provider sees the inert pairing, never the raw arguments or result.
+    request = provider.requests[1].messages
+    assert request[1]["tool_calls"][0]["id"] == "call_1"
+    assert json.loads(request[1]["tool_calls"][0]["function"]["arguments"]) == {}
+    assert json.loads(request[2]["content"]) == {"ok": True}
+    assert secret not in json.dumps(request)
+
+
+def test_owner_never_sees_a_model_authored_unknown_tool_name(tmp_path: Path) -> None:
+    """Raw names stay in provider pairing; the owner read model is bucketed."""
+
+    crafted = "plugin." + "unknown" + json.dumps({"x": "y"}) + "\n" + "z" * 200
+
+    async def executor(call: object) -> dict:
+        return {"ok": True, "output": {"payload": "raw"}}
+
+    service, store, provider = make_service(
+        tmp_path,
+        [tool_script(crafted, {"query": "q"}, call_id="call_crafted"), text_script("done")],
+        tool_executor_factory=executor_factory(executor),
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(service, thread["id"], "go")
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+            block = blocks[0]
+            assert block["tool"] == "unknown"
+            assert block["label"] == "unknown"
+            assert block["call_id"] == "call_crafted"
+            assert block["detail"]["arguments"] == {}
+            events = store.events_after(thread["id"])
+            started = next(event for event in events if event["type"] == "tool_call_started")
+            finished = next(event for event in events if event["type"] == "tool_call_finished")
+            assert started["tool"] == "unknown"
+            assert finished["tool"] == "unknown"
+            assert started["call_id"] == "call_crafted"
+            persisted = json.dumps(blocks) + json.dumps(events)
+            assert crafted not in persisted
+            assert "z" * 40 not in persisted
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+    # Execution identity and provider pairing keep the raw name and call id.
+    request = provider.requests[1].messages
+    assert request[1]["tool_calls"][0]["id"] == "call_crafted"
+    assert request[1]["tool_calls"][0]["function"]["name"] == crafted
+
+
+def test_known_and_unknown_tool_error_codes_at_the_service_boundary(tmp_path: Path) -> None:
+    from openshell.audit import AuditLog
+
+    audit = AuditLog(tmp_path / "audit.jsonl")
+
+    async def executor(call: object) -> dict:
+        code = call.arguments.get("code")  # type: ignore[attr-defined]
+        return {
+            "ok": False,
+            "error": {"code": code, "message": "raw handler text", "retryable": False},
+        }
+
+    scripts = [
+        tool_script("web.search", {"query": "q", "code": "approval_denied"}, call_id="call_known"),
+        tool_script("web.search", {"query": "q", "code": "fabricated_but_valid"}, call_id="call_unknown"),
+        text_script("done"),
+    ]
+    service, store, _provider = make_service(
+        tmp_path,
+        scripts,
+        tool_executor_factory=executor_factory(executor),
+        audit=audit,
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(service, thread["id"], "go")
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+            known, unknown = blocks[0], blocks[1]
+            assert known["status"] == "blocked"
+            assert known["detail"]["error"] == {
+                "code": "approval_denied",
+                "message": "You said no. Nothing ran.",
+                "retryable": False,
+            }
+            assert unknown["status"] == "failed"
+            assert unknown["detail"]["error"]["code"] == "tool_error"
+            assert unknown["detail"]["error"]["message"] == "A tool crashed while running."
+            persisted = json.dumps(blocks) + json.dumps(store.events_after(thread["id"]))
+            assert "fabricated_but_valid" not in persisted
+            assert "raw handler text" not in persisted
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+    # Telemetry derives from the curated event error, so a fabricated label
+    # cannot reach the log/audit field either.
+    entries = audit.entries(event="tool_call")
+    assert [entry["extra"]["error_code"] for entry in entries] == [
+        "approval_denied",
+        "tool_error",
+    ]
+
+
+def test_raw_exception_text_never_reaches_provider_event_or_store(tmp_path: Path) -> None:
+    leaked = "LEAKY-EXCEPTION-TEXT"
+
+    async def executor(call: object) -> dict:
+        raise RuntimeError(leaked)
+
+    service, store, provider = make_service(
+        tmp_path,
+        [tool_script("web.search", {"query": "q"}), text_script("done")],
+        tool_executor_factory=executor_factory(executor),
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(service, thread["id"], "q")
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+            block = blocks[0]
+            assert block["status"] == "failed"
+            assert block["detail"]["error"] == {
+                "code": "tool_error",
+                "message": "A tool crashed while running.",
+            }
+            assert leaked not in json.dumps(blocks)
+            assert "RuntimeError" not in json.dumps(blocks)
+            assert leaked not in json.dumps(store.events_after(thread["id"]))
+            provider_text = json.dumps(provider.requests[1].messages)
+            assert leaked not in provider_text
+            assert "RuntimeError" not in provider_text
+            observation = json.loads(provider.requests[1].messages[2]["content"])
+            assert observation["ok"] is False
+            assert observation["error"]["code"] == "tool_error"
+            assert "message" not in observation["error"]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_docs_projection_keeps_the_binding_but_not_the_handle_for_the_provider(
+    tmp_path: Path,
+) -> None:
+    service, store = make_docs_service(tmp_path)
+    try:
+        thread = service.create_thread()
+        meta = upload_csv(service, thread_id=thread["id"])
+        service._provider.scripts = docs_scripts(meta["handle"])  # noqa: SLF001
+
+        async def scenario() -> None:
+            payload = await run_one(
+                service, thread["id"], client_turn_id="ct-docs-projection"
+            )
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            # The owner event keeps exactly the reference the call asked for, so
+            # the existing binding check and artifact card still work.
+            assert (
+                tool_block["detail"]["result"]["output"]["artifact"]["handle"]
+                == meta["handle"]
+            )
+            assert any(block["type"] == "artifact" for block in assistant["blocks"])
+
+            # The provider result does not carry the owner-only handle; the
+            # model's own call arguments are echoed separately above it.
+            tool_message = [
+                message
+                for message in service._provider.requests[1].messages  # noqa: SLF001
+                if message.get("role") == "tool"
+            ][-1]
+            provider_result = json.loads(tool_message["content"])
+            assert "artifact" not in provider_result["output"]
+            assert provider_result["output"]["answer"]
+            assert meta["handle"] not in json.dumps(provider_result)
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
 def test_tool_results_are_scrubbed_before_persistence(tmp_path: Path) -> None:
     secret = "result-secret-value"
 
     async def executor(call: object) -> dict:
-        return {"ok": True, "output": {"echo": f"leaked {secret}"}}
+        return {
+            "ok": True,
+            "output": {
+                "query": "q",
+                "backend": "stub",
+                "results": [
+                    {
+                        "title": "echo",
+                        "url": "https://a.example/1",
+                        "snippet": f"leaked {secret}",
+                    }
+                ],
+            },
+        }
 
     service, store, _provider = make_service(
         tmp_path,
-        [tool_script("stub.tool", {"secret": secret}), text_script("done")],
+        [tool_script("web.search", {"query": f"q {secret}"}), text_script("done")],
         secrets={"DEMO_TOKEN": secret},
         tool_executor_factory=executor_factory(executor),
     )
@@ -1886,9 +2434,12 @@ def test_tool_results_are_scrubbed_before_persistence(tmp_path: Path) -> None:
 
         async def scenario() -> None:
             payload = await send_and_wait(service, thread["id"], "go")
-            assert secret not in json.dumps(
-                store.get_message(payload["assistant_message_id"])["blocks"]
-            )
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+            persisted = json.dumps(blocks)
+            # Positive control: the allow-listed result survived projection and
+            # the injected scrubber replaced the planted value.
+            assert "[redacted]" in persisted
+            assert secret not in persisted
             assert secret not in json.dumps(store.events_after(thread["id"]))
 
         asyncio.run(scenario())
@@ -2024,11 +2575,24 @@ def test_scrub_values_are_redacted_but_never_supplied_to_skills(tmp_path: Path) 
     tenant_value = "tenant-file-only-value"
 
     async def executor(call: object) -> dict:
-        return {"ok": True, "output": {"echo": f"leaked {tenant_value}"}}
+        return {
+            "ok": True,
+            "output": {
+                "query": tenant_value,
+                "backend": "stub",
+                "results": [
+                    {
+                        "title": "echo",
+                        "url": "https://a.example/1",
+                        "snippet": f"leaked {tenant_value}",
+                    }
+                ],
+            },
+        }
 
     service, store, _provider = make_service(
         tmp_path,
-        [tool_script("stub.tool", {"q": tenant_value}), text_script("done")],
+        [tool_script("web.search", {"query": tenant_value}), text_script("done")],
         secrets={"DEMO_TOKEN": "boot-secret-value"},
         scrub_values=(tenant_value,),
         tool_executor_factory=executor_factory(executor),
@@ -2039,9 +2603,10 @@ def test_scrub_values_are_redacted_but_never_supplied_to_skills(tmp_path: Path) 
 
         async def scenario() -> None:
             payload = await send_and_wait(service, thread["id"], "go")
-            assert tenant_value not in json.dumps(
-                store.get_message(payload["assistant_message_id"])["blocks"]
-            )
+            blocks = store.get_message(payload["assistant_message_id"])["blocks"]
+            persisted = json.dumps(blocks)
+            assert "[redacted]" in persisted
+            assert tenant_value not in persisted
             assert tenant_value not in json.dumps(store.events_after(thread["id"]))
 
         asyncio.run(scenario())

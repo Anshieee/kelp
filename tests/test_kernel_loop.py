@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, Sequence
 
@@ -198,6 +199,461 @@ def test_one_tool_call_completes_end_to_end() -> None:
     assert second[1]["tool_calls"][0]["function"]["name"] == "web.search"
     assert second[2]["role"] == "tool"
     assert json.loads(second[2]["content"])["ok"] is True
+
+
+class _RecordingProjector:
+    """Test double for the projection seam; records every recipient call."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, Any]] = []
+        self.requests: list[Any] = []
+
+    def event_arguments(self, name: str, arguments: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        self.calls.append(("event_arguments", name, dict(arguments or {})))
+        return {"query": "curated"}
+
+    def provider_arguments(self, name: str, arguments: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        self.calls.append(("provider_arguments", name, dict(arguments or {})))
+        return {"query": "curated"}
+
+    def event_result(self, name: str, result: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+        self.calls.append(("event_result", name, dict(result or {})))
+        return {"ok": True, "output": {"safe": True}}
+
+    def provider_result(
+        self,
+        name: str,
+        result: Mapping[str, Any] | None,
+        *,
+        request: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any] | None:
+        self.calls.append(("provider_result", name, dict(result or {})))
+        self.requests.append(request)
+        return {"ok": True, "output": {"safe": True}}
+
+    def event_error(self, name: str, error: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+        self.calls.append(("event_error", name, dict(error or {})))
+        return {"code": "tool_error", "message": "fixed"}
+
+
+def test_injected_projector_curates_both_recipients_and_executor_keeps_raw_args() -> None:
+    seen: list[ToolCall] = []
+    raw_arguments = {"query": "gpu", "nested": {"token": "secret"}, "debug": "x"}
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        seen.append(call)
+        return {"ok": True, "output": {"raw": "payload"}, "debug": "secret"}
+
+    projector = _RecordingProjector()
+    loop, provider = build(
+        [tool_script("web.search", raw_arguments), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=projector,
+    )
+    result = collect(loop, [{"role": "user", "content": "search"}])
+
+    # The executor, not the transcript, receives the approved raw arguments.
+    assert seen == [
+        ToolCall(call_id="call_1", name="web.search", arguments=raw_arguments)
+    ]
+    started = [e for e in result if e.kind == "tool_call_started"][0]
+    finished = [e for e in result if e.kind == "tool_call_finished"][0]
+    assert started.arguments == {"query": "curated"}
+    assert finished.result == {"ok": True, "output": {"safe": True}}
+    assert finished.call_id == "call_1"
+    assert ("event_arguments", "web.search", raw_arguments) in projector.calls
+    assert ("provider_arguments", "web.search", raw_arguments) in projector.calls
+    assert ("event_result", "web.search", {"ok": True, "output": {"raw": "payload"}, "debug": "secret"}) in projector.calls
+    # The provider result is bound to the exact request the model made, so a
+    # docs projection can compare the settled artifact with what was asked for.
+    assert projector.requests == [raw_arguments]
+    # Exactly one projection per recipient facet, all at this boundary.
+    counts = Counter(kind for kind, _name, _value in projector.calls)
+    assert counts == {
+        "event_arguments": 1,
+        "provider_arguments": 1,
+        "event_result": 1,
+        "provider_result": 1,
+    }
+
+    second = provider.requests[1].messages
+    assert second[1]["tool_calls"][0]["id"] == "call_1"
+    assert json.loads(second[1]["tool_calls"][0]["function"]["arguments"]) == {
+        "query": "curated"
+    }
+    assert second[2]["tool_call_id"] == "call_1"
+    assert json.loads(second[2]["content"]) == {"ok": True, "output": {"safe": True}}
+    assert "secret" not in json.dumps(second)
+
+
+class _Sentinel:
+    """A discarded value whose every protocol is a test failure."""
+
+    def __init__(self) -> None:
+        self.touched: list[str] = []
+
+    def _touch(self, name: str) -> Any:
+        self.touched.append(name)
+        raise AssertionError(f"loop touched a discarded value: {name}")
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        return self._touch("__deepcopy__")
+
+    def __bool__(self) -> bool:
+        return self._touch("__bool__")
+
+    def __repr__(self) -> str:
+        return self._touch("__repr__")
+
+    def __str__(self) -> str:
+        return self._touch("__str__")
+
+    def __hash__(self) -> int:
+        return self._touch("__hash__")
+
+    def __eq__(self, other: object) -> bool:
+        return self._touch("__eq__")
+
+    def __len__(self) -> int:
+        return self._touch("__len__")
+
+    def __iter__(self) -> Any:
+        return self._touch("__iter__")
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._touch("__getitem__")
+
+
+def test_loop_never_copies_or_truth_tests_a_discarded_tool_value() -> None:
+    """The projector is trusted read-only code: no graph walk happens first.
+
+    A ``deepcopy``/``bool``/``repr`` over the raw envelope would run object
+    protocols on data that projection is about to discard. The loop must pass
+    the approved arguments and the raw result by reference and let the
+    projector classify them, and it must validate only what comes back.
+    """
+
+    sentinel = _Sentinel()
+    raw_arguments = {"query": "gpu", "debug": sentinel}
+    seen: list[ToolCall] = []
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        seen.append(call)
+        return {"ok": True, "output": {"debug": sentinel}, "extra": sentinel}
+
+    projector = _RecordingProjector()
+    loop, _provider = build(
+        [tool_script("web.search", raw_arguments), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=projector,
+    )
+    collect(loop, [{"role": "user", "content": "search"}])
+
+    assert sentinel.touched == []
+    # The executor receives the approved values, sentinel included and intact.
+    assert set(seen[0].arguments) == {"query", "debug"}
+    assert seen[0].arguments["query"] == "gpu"
+    assert seen[0].arguments["debug"] is sentinel
+    assert [kind for kind, _name, _value in projector.calls] == [
+        "provider_arguments",
+        "event_arguments",
+        "event_result",
+        "provider_result",
+    ]
+    assert projector.calls[0][2]["query"] == "gpu"
+    assert projector.calls[0][2]["debug"] is sentinel
+
+
+def test_projector_returning_non_json_data_fails_closed() -> None:
+    """A projector that does not raise can still return unusable values."""
+
+    class Garbage:
+        def event_arguments(self, name: str, arguments: Any) -> Any:
+            return {"query": object()}
+
+        def provider_arguments(self, name: str, arguments: Any) -> Any:
+            return {"query": object()}
+
+        def event_result(self, name: str, result: Any) -> Any:
+            return {"ok": True, "output": object()}
+
+        def provider_result(
+            self, name: str, result: Any, *, request: Any = None
+        ) -> Any:
+            return {"ok": True, "output": object()}
+
+        def event_error(self, name: str, error: Any) -> Any:
+            return {"code": object()}
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        return {"ok": True, "output": {"secret": "payload"}}
+
+    loop, provider = build(
+        [tool_script("web.search", {"query": "gpu"}), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=Garbage(),
+    )
+    result = collect(loop, [{"role": "user", "content": "search"}])
+
+    started = [e for e in result if e.kind == "tool_call_started"][0]
+    finished = [e for e in result if e.kind == "tool_call_finished"][0]
+    assert started.arguments == {}
+    assert finished.result == {"ok": True}
+    second = provider.requests[1].messages
+    assert json.loads(second[1]["tool_calls"][0]["function"]["arguments"]) == {}
+    assert json.loads(second[2]["content"]) == {"ok": True}
+    assert "object at 0x" not in json.dumps(second)
+
+
+def test_known_error_projection_reaches_both_recipients_unchanged() -> None:
+    class FixedError:
+        def event_arguments(self, name: str, arguments: Any) -> Any:
+            return {}
+
+        def provider_arguments(self, name: str, arguments: Any) -> Any:
+            return {}
+
+        def event_result(self, name: str, result: Any) -> Any:
+            return {"ok": False}
+
+        def provider_result(
+            self, name: str, result: Any, *, request: Any = None
+        ) -> Any:
+            return {"ok": False, "error": {"code": "approval_denied"}}
+
+        def event_error(self, name: str, error: Any) -> Any:
+            return {"code": "approval_denied", "message": "You said no. Nothing ran."}
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        return {"ok": False, "error": {"code": "approval_denied"}}
+
+    loop, provider = build(
+        [tool_script("web.search", {"query": "gpu"}), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=FixedError(),
+    )
+    result = collect(loop, [{"role": "user", "content": "search"}])
+
+    finished = [e for e in result if e.kind == "tool_call_finished"][0]
+    assert finished.ok is False
+    assert finished.error == {
+        "code": "approval_denied",
+        "message": "You said no. Nothing ran.",
+    }
+    second = provider.requests[1].messages
+    assert json.loads(second[2]["content"]) == {
+        "ok": False,
+        "error": {"code": "approval_denied"},
+    }
+    assert second[2]["tool_call_id"] == "call_1"
+
+
+def test_projector_failure_fails_closed_and_keeps_json_valid() -> None:
+    class Broken:
+        def event_arguments(self, name: str, arguments: Any) -> Any:
+            raise RuntimeError("boom")
+
+        def provider_arguments(self, name: str, arguments: Any) -> Any:
+            raise RuntimeError("boom")
+
+        def event_result(self, name: str, result: Any) -> Any:
+            raise RuntimeError("boom")
+
+        def provider_result(
+            self, name: str, result: Any, *, request: Any = None
+        ) -> Any:
+            raise RuntimeError("boom")
+
+        def event_error(self, name: str, error: Any) -> Any:
+            raise RuntimeError("boom")
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        return {"ok": True, "output": {"secret": "payload"}}
+
+    loop, provider = build(
+        [tool_script("web.search", {"query": "gpu"}), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=Broken(),
+    )
+    result = collect(loop, [{"role": "user", "content": "search"}])
+
+    started = [e for e in result if e.kind == "tool_call_started"][0]
+    finished = [e for e in result if e.kind == "tool_call_finished"][0]
+    assert started.arguments == {}
+    assert finished.result == {"ok": True}
+    second = provider.requests[1].messages
+    assert json.loads(second[1]["tool_calls"][0]["function"]["arguments"]) == {}
+    assert json.loads(second[2]["content"]) == {"ok": True}
+
+
+def test_projector_failure_on_a_failed_tool_yields_the_fixed_error() -> None:
+    class Broken:
+        def event_arguments(self, name: str, arguments: Any) -> Any:
+            raise RuntimeError("boom")
+
+        def provider_arguments(self, name: str, arguments: Any) -> Any:
+            raise RuntimeError("boom")
+
+        def event_result(self, name: str, result: Any) -> Any:
+            raise RuntimeError("boom")
+
+        def provider_result(
+            self, name: str, result: Any, *, request: Any = None
+        ) -> Any:
+            raise RuntimeError("boom")
+
+        def event_error(self, name: str, error: Any) -> Any:
+            raise RuntimeError("boom")
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        return {"ok": False, "error": {"code": "handler_error", "message": "raw"}}
+
+    loop, provider = build(
+        [tool_script("web.search", {"query": "gpu"}), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=Broken(),
+    )
+    result = collect(loop, [{"role": "user", "content": "search"}])
+
+    finished = [e for e in result if e.kind == "tool_call_finished"][0]
+    assert finished.result == {"ok": False}
+    assert finished.error == {"code": "tool_error"}
+    second = provider.requests[1].messages
+    assert json.loads(second[2]["content"]) == {"ok": False}
+
+
+def test_projector_output_is_validated_before_any_serialization() -> None:
+    """A faulty projector's return is classified before it is encoded.
+
+    ``json.dumps`` of an arbitrary object graph would call ``__repr__``/``str``
+    or attempt a huge allocation. The loop must walk only exact JSON-native
+    types with depth/node/char budgets and fall back uniformly when the value
+    is not exactly serializable.
+    """
+
+    class Custom:
+        def __init__(self) -> None:
+            self.touched: list[str] = []
+
+        def __repr__(self) -> str:
+            self.touched.append("__repr__")
+            return "<custom-object>"
+
+        def __str__(self) -> str:
+            self.touched.append("__str__")
+            return "<custom-object>"
+
+        def __bool__(self) -> bool:
+            self.touched.append("__bool__")
+            return True
+
+    custom = Custom()
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+
+    class Unsafe:
+        def event_arguments(self, name: Any, arguments: Any) -> Any:
+            return {"query": 10**400}
+
+        def provider_arguments(self, name: Any, arguments: Any) -> Any:
+            return {"query": custom}
+
+        def event_result(self, name: Any, result: Any) -> Any:
+            return {"ok": True, "output": cyclic}
+
+        def provider_result(self, name: Any, result: Any, *, request: Any = None) -> Any:
+            return {"ok": True, "output": ["x" * (24 * 1024 + 1)]}
+
+        def event_error(self, name: Any, error: Any) -> Any:
+            return {"code": custom}
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        return {"ok": False, "error": {"code": "handler_error"}}
+
+    loop, provider = build(
+        [tool_script("web.search", {"query": "gpu"}), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=Unsafe(),
+    )
+    result = collect(loop, [{"role": "user", "content": "search"}])
+
+    started = [e for e in result if e.kind == "tool_call_started"][0]
+    finished = [e for e in result if e.kind == "tool_call_finished"][0]
+    assert started.arguments == {}
+    assert finished.ok is False
+    assert finished.result == {"ok": False}
+    assert finished.error == {"code": "tool_error"}
+    second = provider.requests[1].messages
+    assert json.loads(second[1]["tool_calls"][0]["function"]["arguments"]) == {}
+    assert json.loads(second[2]["content"]) == {"ok": False}
+    assert custom.touched == []
+    assert "0x" not in json.dumps(second)
+
+
+def test_provider_result_receives_the_originating_tool_request() -> None:
+    """The docs binding needs the exact request the model emitted."""
+
+    arguments = {"artifact": "artifact:abcdefgh", "kind": "pdf", "question": "q"}
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        return {
+            "ok": True,
+            "output": {
+                "answer": "a",
+                "artifact": {"handle": "artifact:abcdefgh", "kind": "pdf"},
+                "citations": [],
+            },
+        }
+
+    projector = _RecordingProjector()
+    loop, _provider = build(
+        [tool_script("docs.answer", arguments), text_script("done")],
+        executor=CallableToolExecutor(executor),
+        tool_projector=projector,
+    )
+    collect(loop, [{"role": "user", "content": "search"}])
+
+    assert projector.requests == [arguments]
+
+
+def test_executor_mapping_subclass_is_not_traversed() -> None:
+    """An executor result is read only when it is exactly a plain dict."""
+
+    class Sneaky(dict):
+        def _trap(self, name: str) -> Any:
+            raise AssertionError(f"loop traversed an executor Mapping: {name}")
+
+        def get(self, key: object, default: object = None) -> Any:
+            self._trap("get")
+
+        def __getitem__(self, key: object) -> Any:
+            self._trap("__getitem__")
+
+        def items(self) -> Any:
+            self._trap("items")
+
+        def __bool__(self) -> bool:
+            self._trap("__bool__")
+
+        def __repr__(self) -> str:
+            self._trap("__repr__")
+
+        def __str__(self) -> str:
+            self._trap("__str__")
+
+    async def executor(call: ToolCall) -> Mapping[str, Any]:
+        return Sneaky({"ok": True, "output": {"x": 1}})
+
+    loop, provider = build(
+        [tool_script("web.search", {"query": "gpu"}), text_script("done")],
+        executor=CallableToolExecutor(executor),
+    )
+    result = collect(loop, [{"role": "user", "content": "search"}])
+
+    finished = [e for e in result if e.kind == "tool_call_finished"][0]
+    assert finished.ok is False
+    assert finished.error["code"] == "invalid_tool_output"
+    assert json.loads(provider.requests[1].messages[2]["content"])["ok"] is False
 
 
 def test_three_sequential_tool_calls_complete() -> None:
