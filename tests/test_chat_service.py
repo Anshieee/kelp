@@ -3167,3 +3167,627 @@ def test_known_credential_split_across_text_blocks_is_not_replayed(
         asyncio.run(scenario())
     finally:
         store.close()
+
+
+# -- configured-value ingress guard ---------------------------------------
+
+
+def test_contains_known_value_matches_only_configured_values(tmp_path: Path) -> None:
+    short = "abcd"  # exactly the existing four-character minimum
+    ordinary = "synthetic-ordinary-configured-value"
+    below_minimum = "abc"
+    service, store, _provider = make_service(
+        tmp_path,
+        [text_script("unused")],
+        secrets={
+            "SHORT": short,
+            "ORDINARY": ordinary,
+            "BELOW_MINIMUM": below_minimum,
+        },
+    )
+    try:
+        assert service.contains_known_value(f"prefix {ordinary} suffix") is True
+        assert service.contains_known_value(short) is True
+        assert service.contains_known_value(ordinary) is True
+        assert service.contains_known_value(below_minimum) is False
+        assert service.contains_known_value("ordinary clean text") is False
+        assert service.contains_known_value(None) is False
+        assert service.contains_known_value(1234) is False
+        assert service.contains_known_value("") is False
+        # The predicate is bool-only and never renders the configured value.
+        result = service.contains_known_value(ordinary)
+        assert type(result) is bool
+        assert ordinary not in repr(result)
+        assert below_minimum not in service._secret_values
+    finally:
+        store.close()
+
+
+def test_contains_known_value_covers_scrub_values_but_not_short_ones(
+    tmp_path: Path,
+) -> None:
+    scrub = "synthetic-scrub-only-value"
+    ordinary = "synthetic-ordinary-secret-value"
+    below_minimum = "abc"
+    service, store, _provider = make_service(
+        tmp_path,
+        [text_script("unused")],
+        secrets={"ORDINARY": ordinary},
+        scrub_values=(scrub, below_minimum),
+    )
+    try:
+        assert service.contains_known_value(f"before {scrub} after") is True
+        assert service.contains_known_value(ordinary) is True
+        assert service.contains_known_value(below_minimum) is False
+        assert scrub not in service._secrets.values()
+        assert below_minimum not in service._secret_values
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("secret", ["abcd", "synthetic-ordinary-configured-value"])
+def test_send_refuses_a_configured_value_without_side_effects(
+    tmp_path: Path, secret: str
+) -> None:
+    service, store, provider = make_service(
+        tmp_path, [text_script("never")], secrets={"SYNTHETIC_KEY": secret}
+    )
+    try:
+        thread = service.create_thread()
+        before = store.get_thread(thread["id"])
+
+        async def scenario() -> None:
+            with pytest.raises(ChatErrorType) as refused:
+                await service.send(
+                    thread["id"],
+                    text=f"a harmless prefix {secret} a harmless suffix",
+                    client_turn_id="ct-known-denied",
+                )
+            assert refused.value.code == "invalid_message"
+            assert refused.value.status == 400
+            assert refused.value.error["field"] == "/text"
+            assert refused.value.error["user_fixable"] is True
+            assert secret not in refused.value.error["message"]
+            assert secret not in str(refused.value)
+
+        asyncio.run(scenario())
+        messages, _ = store.list_messages(thread["id"])
+        assert messages == []
+        assert store.latest_turn(thread["id"]) is None
+        assert store.list_runs(thread_id=thread["id"]) == []
+        assert store.events_after(thread["id"]) == []
+        after = store.get_thread(thread["id"])
+        assert after["title"] == before["title"]
+        assert after["title_source"] == before["title_source"]
+        assert provider.requests == []
+    finally:
+        store.close()
+
+
+def test_clean_idempotent_replay_is_preserved_but_poisoned_replay_is_denied(
+    tmp_path: Path,
+) -> None:
+    secret = "synthetic-replay-configured-value"
+    service, store, provider = make_service(
+        tmp_path, [text_script("ok")], secrets={"SYNTHETIC_KEY": secret}
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            first, created = await service.send(
+                thread["id"], text="hello", client_turn_id="ct-clean-replay"
+            )
+            assert created is True
+            await service.wait_for_turn(first["turn_id"])
+
+            replay, created_again = await service.send(
+                thread["id"], text="hello", client_turn_id="ct-clean-replay"
+            )
+            assert created_again is False
+            assert replay["idempotent"] is True
+            assert replay["turn_id"] == first["turn_id"]
+            assert replay["text"] == "hello"
+
+            with pytest.raises(ChatErrorType) as refused:
+                await service.send(
+                    thread["id"],
+                    text=f"poison {secret}",
+                    client_turn_id="ct-clean-replay",
+                )
+            assert refused.value.code == "invalid_message"
+            assert secret not in str(refused.value)
+
+        asyncio.run(scenario())
+        messages, _ = store.list_messages(thread["id"])
+        assert len(messages) == 2
+        assert len(store.list_runs(thread_id=thread["id"])) == 1
+        assert len(provider.requests) == 1
+    finally:
+        store.close()
+
+
+def test_replay_never_echoes_a_stored_configured_value(tmp_path: Path) -> None:
+    secret = "synthetic-legacy-stored-value"
+    service, store, provider = make_service(
+        tmp_path, [text_script("ok")], secrets={"SYNTHETIC_KEY": secret}
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            first, _ = await service.send(
+                thread["id"], text="hello", client_turn_id="ct-stored-poison"
+            )
+            await service.wait_for_turn(first["turn_id"])
+            events_before = len(store.events_after(thread["id"]))
+            # Simulate a legacy/corrupt row whose stored replay text carries a
+            # configured value. The duplicate path must not echo it.
+            store.update_message(
+                first["user_message_id"],
+                blocks=[{"type": "text", "text": f"leaked {secret}"}],
+            )
+            with pytest.raises(ChatErrorType) as refused:
+                await service.send(
+                    thread["id"], text="hello", client_turn_id="ct-stored-poison"
+                )
+            assert refused.value.code == "invalid_message"
+            assert secret not in str(refused.value)
+            assert len(store.events_after(thread["id"])) == events_before
+
+        asyncio.run(scenario())
+        messages, _ = store.list_messages(thread["id"])
+        assert len(messages) == 2
+        assert len(store.list_runs(thread_id=thread["id"])) == 1
+        assert len(provider.requests) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "stored_text",
+    ["", "x" * (chat_service._MAX_TEXT_CHARS + 1)],
+    ids=["empty", "oversize"],
+)
+def test_replay_refuses_empty_or_oversize_stored_text(
+    tmp_path: Path, stored_text: str
+) -> None:
+    service, store, provider = make_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            first, _ = await service.send(
+                thread["id"], text="hello", client_turn_id="ct-corrupt-replay"
+            )
+            await service.wait_for_turn(first["turn_id"])
+            store.update_message(
+                first["user_message_id"],
+                blocks=[{"type": "text", "text": stored_text}],
+            )
+            with pytest.raises(ChatErrorType) as refused:
+                await service.send(
+                    thread["id"], text="hello", client_turn_id="ct-corrupt-replay"
+                )
+            assert refused.value.code == "invalid_message"
+
+        asyncio.run(scenario())
+        messages, _ = store.list_messages(thread["id"])
+        assert len(messages) == 2
+        assert len(store.list_runs(thread_id=thread["id"])) == 1
+        assert len(provider.requests) == 1
+    finally:
+        store.close()
+
+
+def test_missing_legacy_replay_fails_closed_without_echoing_caller_text(
+    tmp_path: Path,
+) -> None:
+    service, store, provider = make_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            first, _ = await service.send(
+                thread["id"], text="hello", client_turn_id="ct-missing-replay"
+            )
+            await service.wait_for_turn(first["turn_id"])
+
+            # A malformed legacy turn can reference a user message that no
+            # longer exists. It was never accepted in the current scope, so the
+            # duplicate path must not echo caller text as a successful replay.
+            with store.transaction():
+                store._conn.execute(  # noqa: SLF001 - simulate a missing row
+                    "DELETE FROM blocks WHERE message_id = ?",
+                    (first["user_message_id"],),
+                )
+                store._conn.execute(  # noqa: SLF001 - simulate a missing row
+                    "DELETE FROM messages WHERE id = ?",
+                    (first["user_message_id"],),
+                )
+
+            before_messages, _ = store.list_messages(thread["id"])
+            before_events = len(store.events_after(thread["id"]))
+            with pytest.raises(ChatErrorType) as refused:
+                await service.send(
+                    thread["id"],
+                    text="caller-supplied replacement",
+                    client_turn_id="ct-missing-replay",
+                )
+            assert refused.value.code == "invalid_message"
+            assert "caller-supplied replacement" not in str(refused.value)
+            after_messages, _ = store.list_messages(thread["id"])
+            assert len(after_messages) == len(before_messages)
+            assert len(store.events_after(thread["id"])) == before_events
+
+        asyncio.run(scenario())
+        assert len(store.list_runs(thread_id=thread["id"])) == 1
+        assert len(provider.requests) == 1
+    finally:
+        store.close()
+
+
+def test_duplicate_oversized_incoming_body_is_ignored_when_stored_replay_is_valid(
+    tmp_path: Path,
+) -> None:
+    service, store, provider = make_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            first, _ = await service.send(
+                thread["id"], text="hello", client_turn_id="ct-oversize-replay"
+            )
+            await service.wait_for_turn(first["turn_id"])
+
+            replay, created = await service.send(
+                thread["id"],
+                text="x" * (chat_service._MAX_TEXT_CHARS + 1),
+                client_turn_id="ct-oversize-replay",
+            )
+            assert created is False
+            assert replay["idempotent"] is True
+            assert replay["text"] == "hello"
+
+        asyncio.run(scenario())
+        messages, _ = store.list_messages(thread["id"])
+        assert len(messages) == 2
+        assert len(store.list_runs(thread_id=thread["id"])) == 1
+        assert len(provider.requests) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["foreign-thread", "foreign-tenant", "non-user", "wrong-turn"],
+)
+def test_duplicate_replay_refuses_an_out_of_scope_stored_user(
+    tmp_path: Path, mode: str
+) -> None:
+    service, store, provider = make_service(tmp_path, [text_script("never")])
+    try:
+        thread = service.create_thread()
+        if mode == "foreign-thread":
+            other = store.create_thread()
+            target = store.create_message(
+                thread_id=other["id"],
+                turn_id=new_id("turn"),
+                role="user",
+                status="complete",
+                blocks=[{"type": "text", "text": "foreign question"}],
+            )["id"]
+        elif mode == "foreign-tenant":
+            other = store.create_thread(
+                thread_id="ses_acme_replay", tenant_id="acme"
+            )
+            target = store.create_message(
+                thread_id=other["id"],
+                turn_id=new_id("turn"),
+                role="user",
+                status="complete",
+                blocks=[{"type": "text", "text": "foreign tenant question"}],
+            )["id"]
+        elif mode == "non-user":
+            target = store.create_message(
+                thread_id=thread["id"],
+                turn_id=new_id("turn"),
+                role="assistant",
+                status="complete",
+                blocks=[],
+            )["id"]
+        else:
+            pair = seed_completed_pair(
+                store,
+                thread["id"],
+                user_text="legitimate other question",
+                assistant_text="other answer",
+            )
+            target = pair["user_id"]
+
+        turn_id = new_id("turn")
+        assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="assistant",
+            status="complete",
+            blocks=[],
+        )
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=target,
+            assistant_message_id=assistant["id"],
+            client_turn_id="ct-out-of-scope",
+            budget={},
+            turn_id=turn_id,
+        )
+        store.update_turn(turn_id, state="finished", reason="stop")
+
+        before_messages, _ = store.list_messages(thread["id"])
+        before_turn = store.latest_turn(thread["id"])
+        before_runs = store.list_runs(thread_id=thread["id"])
+        before_events = len(store.events_after(thread["id"]))
+
+        async def scenario() -> None:
+            with pytest.raises(ChatErrorType) as refused:
+                await service.send(
+                    thread["id"],
+                    text="caller text",
+                    client_turn_id="ct-out-of-scope",
+                )
+            assert refused.value.code == "invalid_message"
+            assert "caller text" not in str(refused.value)
+
+        asyncio.run(scenario())
+        after_messages, _ = store.list_messages(thread["id"])
+        assert len(after_messages) == len(before_messages)
+        assert store.latest_turn(thread["id"]) == before_turn
+        assert store.list_runs(thread_id=thread["id"]) == before_runs
+        assert len(store.events_after(thread["id"])) == before_events
+        assert provider.requests == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["foreign-thread", "foreign-tenant", "non-user"],
+)
+def test_retry_refuses_an_out_of_scope_stored_user_before_new_rows_or_provider(
+    tmp_path: Path, mode: str
+) -> None:
+    service, store, provider = make_service(tmp_path, [text_script("never")])
+    try:
+        thread = service.create_thread()
+        if mode == "foreign-thread":
+            other = store.create_thread()
+            target = store.create_message(
+                thread_id=other["id"],
+                turn_id=new_id("turn"),
+                role="user",
+                status="complete",
+                blocks=[{"type": "text", "text": "foreign question"}],
+            )["id"]
+        elif mode == "foreign-tenant":
+            other = store.create_thread(
+                thread_id="ses_acme_retry", tenant_id="acme"
+            )
+            target = store.create_message(
+                thread_id=other["id"],
+                turn_id=new_id("turn"),
+                role="user",
+                status="complete",
+                blocks=[{"type": "text", "text": "foreign tenant question"}],
+            )["id"]
+        else:
+            target = store.create_message(
+                thread_id=thread["id"],
+                turn_id=new_id("turn"),
+                role="assistant",
+                status="complete",
+                blocks=[],
+            )["id"]
+
+        turn_id = new_id("turn")
+        assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="assistant",
+            status="error",
+            blocks=[],
+        )
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=target,
+            assistant_message_id=assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id=turn_id,
+        )
+        store.update_turn(turn_id, state="finished", reason="error")
+
+        before_messages, _ = store.list_messages(thread["id"])
+        before_turn = store.latest_turn(thread["id"])
+        before_runs = store.list_runs(thread_id=thread["id"])
+        before_events = len(store.events_after(thread["id"]))
+
+        async def scenario() -> None:
+            with pytest.raises(ChatErrorType) as refused:
+                await service.retry(turn_id)
+            assert refused.value.code == "invalid_message"
+
+        asyncio.run(scenario())
+        after_messages, _ = store.list_messages(thread["id"])
+        assert len(after_messages) == len(before_messages)
+        assert store.latest_turn(thread["id"]) == before_turn
+        assert store.list_runs(thread_id=thread["id"]) == before_runs
+        assert len(store.events_after(thread["id"])) == before_events
+        assert provider.requests == []
+    finally:
+        store.close()
+
+
+def test_retry_refuses_a_stored_configured_value_before_new_rows_or_provider(
+    tmp_path: Path,
+) -> None:
+    secret = "synthetic-retry-configured-value"
+    failing = [
+        TextDelta("par"),
+        ProviderFailure("provider_timeout", "timed out", retryable=True),
+    ]
+    service, store, provider = make_service(
+        tmp_path,
+        [failing, text_script("never")],
+        secrets={"SYNTHETIC_KEY": secret},
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(
+                service, thread["id"], "question", client_turn_id="ct-retry-poison"
+            )
+            assert store.get_turn(payload["turn_id"])["reason"] == "error"
+            before_messages, _ = store.list_messages(thread["id"])
+            before_turn = store.latest_turn(thread["id"])
+            before_runs = store.list_runs(thread_id=thread["id"])
+            before_events = len(store.events_after(thread["id"]))
+            store.update_message(
+                payload["user_message_id"],
+                blocks=[{"type": "text", "text": f"leaked {secret}"}],
+            )
+
+            with pytest.raises(ChatErrorType) as refused:
+                await service.retry(payload["turn_id"])
+            assert refused.value.code == "invalid_message"
+            assert secret not in str(refused.value)
+
+            after_messages, _ = store.list_messages(thread["id"])
+            assert len(after_messages) == len(before_messages)
+            assert store.latest_turn(thread["id"]) == before_turn
+            assert store.list_runs(thread_id=thread["id"]) == before_runs
+            assert len(store.events_after(thread["id"])) == before_events
+
+        asyncio.run(scenario())
+        assert len(provider.requests) == 1
+    finally:
+        store.close()
+
+
+def test_run_turn_refuses_a_configured_value_before_history_or_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "synthetic-direct-run-turn-value"
+    service, store, provider = make_service(
+        tmp_path, [text_script("never")], secrets={"SYNTHETIC_KEY": secret}
+    )
+    try:
+        thread = service.create_thread()
+        turn_id = new_id("turn")
+        user = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="user",
+            status="pending",
+            blocks=[{"type": "text", "text": secret}],
+        )
+        assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="assistant",
+            status="streaming",
+            blocks=[],
+        )
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=user["id"],
+            assistant_message_id=assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id=turn_id,
+        )
+
+        history_reads: list[tuple[Any, ...]] = []
+
+        def refuse_history(*args: Any, **kwargs: Any) -> Any:
+            history_reads.append(args)
+            raise AssertionError("history must not be read for a refused turn")
+
+        monkeypatch.setattr(store, "history_pairs", refuse_history)
+        asyncio.run(service._run_turn(turn_id, secret))
+
+        assert history_reads == []
+        assert provider.requests == []
+        finished = store.get_turn(turn_id)
+        assert finished["state"] == "finished"
+        assert finished["reason"] == "error"
+        errors = [
+            event
+            for event in store.events_after(thread["id"])
+            if event["type"] == "error"
+        ]
+        assert errors
+        assert errors[-1]["code"] == "invalid_message"
+        assert secret not in json.dumps(store.events_after(thread["id"]))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    ["", "x" * (chat_service._MAX_TEXT_CHARS + 1)],
+    ids=["empty", "oversize"],
+)
+def test_run_turn_refuses_non_bounded_text_before_history_or_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_text: str
+) -> None:
+    service, store, provider = make_service(tmp_path, [text_script("never")])
+    try:
+        thread = service.create_thread()
+        turn_id = new_id("turn")
+        user = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="user",
+            status="pending",
+            blocks=[{"type": "text", "text": bad_text}],
+        )
+        assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="assistant",
+            status="streaming",
+            blocks=[],
+        )
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=user["id"],
+            assistant_message_id=assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id=turn_id,
+        )
+
+        history_reads: list[tuple[Any, ...]] = []
+
+        def refuse_history(*args: Any, **kwargs: Any) -> Any:
+            history_reads.append(args)
+            raise AssertionError("history must not be read for a refused turn")
+
+        monkeypatch.setattr(store, "history_pairs", refuse_history)
+        asyncio.run(service._run_turn(turn_id, bad_text))
+
+        assert history_reads == []
+        assert provider.requests == []
+        finished = store.get_turn(turn_id)
+        assert finished["state"] == "finished"
+        assert finished["reason"] == "error"
+        errors = [
+            event
+            for event in store.events_after(thread["id"])
+            if event["type"] == "error"
+        ]
+        assert errors
+        assert errors[-1]["code"] == "invalid_message"
+    finally:
+        store.close()

@@ -1162,6 +1162,46 @@ class ChatStore:
                 return None
             return self._message_record(row)
 
+    def get_original_user_message(
+        self,
+        message_id: str,
+        thread_id: str,
+        *,
+        tenant_id: str = OWNER_TENANT_ID,
+        turn_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """A user message only when its live thread scope and turn binding hold.
+
+        The message id, live thread id, tenant, and user role are qualified in
+        one statement, and the message must be the ``user_message_id`` of its
+        own turn in the same thread. Blocks are materialized only after that
+        row exists, so an out-of-scope or corrupt reference cannot select
+        another thread's, another tenant's, or an assistant's content.
+
+        A normal send replay passes ``turn_id`` to require the exact owning
+        turn. A retry omits it because the retry turn intentionally reuses the
+        original user message; the binding check still requires that message
+        to be the original turn's user message.
+        """
+
+        sql = (
+            "SELECT m.* FROM messages m "
+            "JOIN threads t ON t.id = m.thread_id "
+            "WHERE m.id = ? AND m.thread_id = ? AND m.role = 'user' "
+            "AND t.tenant_id = ? AND t.deleted_at IS NULL "
+            "AND EXISTS (SELECT 1 FROM turns owner "
+            "WHERE owner.id = m.turn_id "
+            "AND owner.thread_id = m.thread_id "
+            "AND owner.user_message_id = m.id)"
+        )
+        params: list[Any] = [message_id, thread_id, tenant_id]
+        if turn_id is not None:
+            sql += " AND m.turn_id = ?"
+            params.append(turn_id)
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+        return self._message_record(row) if row is not None else None
+
     def _message_record(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "id": row["id"],

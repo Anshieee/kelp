@@ -731,6 +731,264 @@ def _utf8_text(byte_count: int) -> str:
     return head + "a" * (byte_count - len(head.encode("utf-8")))
 
 
+def test_original_user_reader_scopes_thread_tenant_role_and_turn_binding(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        other = store.create_thread()
+        acme = store.create_thread(thread_id="ses_acme_original", tenant_id="acme")
+        pair = _add_pair(
+            store,
+            thread["id"],
+            user_text="owner question",
+            assistant_text="owner answer",
+        )
+        second = _add_pair(
+            store,
+            thread["id"],
+            user_text="second question",
+            assistant_text="second answer",
+        )
+        other_pair = _add_pair(
+            store,
+            other["id"],
+            user_text="other thread question",
+            assistant_text="other answer",
+        )
+        acme_pair = _add_pair(
+            store,
+            acme["id"],
+            user_text="other tenant question",
+            assistant_text="other answer",
+        )
+
+        read = store.get_original_user_message(
+            pair["user_id"],
+            thread["id"],
+            tenant_id="owner",
+            turn_id=pair["turn_id"],
+        )
+        assert read is not None
+        assert read["id"] == pair["user_id"]
+        assert read["blocks"] == [{"type": "text", "text": "owner question"}]
+
+        # A retry turn legitimately reuses the original user message. The
+        # unqualified read succeeds, but the message is not owned by the retry
+        # turn itself.
+        retry_turn_id = new_id("turn")
+        retry_assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id=retry_turn_id,
+            role="assistant",
+            status="streaming",
+        )
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=pair["user_id"],
+            assistant_message_id=retry_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id=retry_turn_id,
+        )
+        assert (
+            store.get_original_user_message(
+                pair["user_id"], thread["id"], tenant_id="owner"
+            )
+            is not None
+        )
+        assert (
+            store.get_original_user_message(
+                pair["user_id"],
+                thread["id"],
+                tenant_id="owner",
+                turn_id=retry_turn_id,
+            )
+            is None
+        )
+
+        assert (
+            store.get_original_user_message(
+                pair["user_id"], other["id"], tenant_id="owner"
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                pair["user_id"], thread["id"], tenant_id="acme"
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                pair["assistant_id"],
+                thread["id"],
+                tenant_id="owner",
+                turn_id=pair["turn_id"],
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                pair["user_id"],
+                thread["id"],
+                tenant_id="owner",
+                turn_id=second["turn_id"],
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                other_pair["user_id"], thread["id"], tenant_id="owner"
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                acme_pair["user_id"], thread["id"], tenant_id="owner"
+            )
+            is None
+        )
+
+        assert store.soft_delete_thread(thread["id"]) is True
+        assert (
+            store.get_original_user_message(
+                pair["user_id"], thread["id"], tenant_id="owner"
+            )
+            is None
+        )
+    finally:
+        store.close()
+
+
+def test_original_user_reader_requires_the_owning_turn_to_reference_it(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        other = _add_pair(
+            store,
+            thread["id"],
+            user_text="legitimate question",
+            assistant_text="legitimate answer",
+        )
+        turn_id = new_id("turn")
+        orphan = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "orphan question"}],
+        )
+        assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id=turn_id,
+            role="assistant",
+            status="complete",
+        )
+        # The message's own turn points at a different user message, so the
+        # original-user binding fails on both sides and nothing is returned.
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=other["user_id"],
+            assistant_message_id=assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id=turn_id,
+        )
+
+        assert (
+            store.get_original_user_message(
+                orphan["id"],
+                thread["id"],
+                tenant_id="owner",
+                turn_id=turn_id,
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                other["user_id"],
+                thread["id"],
+                tenant_id="owner",
+                turn_id=turn_id,
+            )
+            is None
+        )
+    finally:
+        store.close()
+
+
+def test_original_user_reader_does_not_materialize_out_of_scope_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        other = store.create_thread()
+        pair = _add_pair(
+            store,
+            thread["id"],
+            user_text="owner question",
+            assistant_text="owner answer",
+        )
+        second = _add_pair(
+            store,
+            thread["id"],
+            user_text="second question",
+            assistant_text="second answer",
+        )
+        real_message_record = store._message_record  # noqa: SLF001 - spy seam
+        materialized: list[str] = []
+
+        def spy(row: sqlite3.Row) -> dict[str, Any]:
+            materialized.append(row["id"])
+            return real_message_record(row)
+
+        monkeypatch.setattr(store, "_message_record", spy)
+
+        # Wrong thread, wrong tenant, and wrong role all stop in SQL before
+        # ``_message_record`` reads any block row.
+        assert (
+            store.get_original_user_message(
+                pair["user_id"], other["id"], tenant_id="owner"
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                pair["user_id"], thread["id"], tenant_id="acme"
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                pair["assistant_id"], thread["id"], tenant_id="owner"
+            )
+            is None
+        )
+        assert (
+            store.get_original_user_message(
+                pair["user_id"],
+                thread["id"],
+                tenant_id="owner",
+                turn_id=second["turn_id"],
+            )
+            is None
+        )
+        assert materialized == []
+
+        read = store.get_original_user_message(
+            pair["user_id"], thread["id"], tenant_id="owner"
+        )
+        assert read is not None
+        assert materialized == [pair["user_id"]]
+    finally:
+        store.close()
+
+
 def test_history_pairs_returns_the_recent_completed_suffix_oldest_first(
     tmp_path: Path,
 ) -> None:

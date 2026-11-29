@@ -107,6 +107,9 @@ _RUN_STATUS_BY_REASON = {
     "interrupted": RunStatus.INTERRUPTED,
 }
 _MAX_TEXT_CHARS = 8000
+# The existing configured-value policy: only exact strings of at least four
+# characters are captured for redaction and the ingress predicate.
+_MIN_SECRET_VALUE_CHARS = 4
 _MAX_ATTACHMENTS = 5
 _MAX_DECISION_NOTE = 200
 
@@ -459,7 +462,7 @@ class ChatService:
             dict.fromkeys(
                 value
                 for value in (*self._secrets.values(), *scrub_values)
-                if isinstance(value, str) and len(value) >= 4
+                if isinstance(value, str) and len(value) >= _MIN_SECRET_VALUE_CHARS
             )
         )
         self._workspace_root = workspace_root
@@ -492,6 +495,58 @@ class ChatService:
         # Whichever acquires this lock first defines whether execution began.
         self._approval_lock = threading.RLock()
         self._closing = False
+
+    # -- configured value ingress ------------------------------------------
+
+    def contains_known_value(self, text: object) -> bool:
+        """Whether ``text`` carries one of this service's configured values.
+
+        The only values considered are the exact strings captured at
+        construction from ``secrets`` and ``scrub_values`` under the existing
+        ``_MIN_SECRET_VALUE_CHARS`` minimum. This predicate itself is an
+        unbounded substring check over its input; ingress callers must bound
+        text through ``_known_value_in_text`` before using it. It is not
+        arbitrary secret detection: a rotated, differently-encoded, or
+        never-configured credential is outside its contract. It returns only a
+        bool and never returns, formats, or logs a value.
+        """
+
+        if not isinstance(text, str) or not text:
+            return False
+        return any(value in text for value in self._secret_values)
+
+    def _known_value_in_text(self, text: object) -> bool:
+        """Scan the bounded original and trimmed forms of ingress text.
+
+        The original form is searched only up to the existing text limit, and
+        the trimmed form only when it is itself within that limit. An oversized
+        body is therefore never fed to an unbounded substring search. A new
+        send rejects it through the existing length rule, and a duplicate never
+        echoes that raw form (only the separately scanned stored replay).
+        """
+
+        if not isinstance(text, str) or not text:
+            return False
+        if len(text) <= _MAX_TEXT_CHARS and self.contains_known_value(text):
+            return True
+        trimmed = text.strip()
+        return len(trimmed) <= _MAX_TEXT_CHARS and self.contains_known_value(trimmed)
+
+    def _refuse_invalid_text(self) -> None:
+        """Refuse an unsafe, out-of-scope, or unbounded ingress text.
+
+        The fixed copy never names a configured value, a stored reference, a
+        match source, or an offset. The code is the existing
+        ``invalid_message`` field so callers keep one user-fixable shape.
+        """
+
+        raise ChatError(
+            "invalid_message",
+            status=400,
+            message="This message cannot be sent.",
+            user_fixable=True,
+            field="/text",
+        )
 
     # -- audit -------------------------------------------------------------
 
@@ -935,12 +990,42 @@ class ChatService:
             raise ChatError("unknown_thread", status=404)
 
         if client_turn_id:
+            # The turn lookup is scoped to this live thread and tenant. The
+            # referenced user message is read through the scoped reader below,
+            # so a forged or legacy turn reference cannot select foreign
+            # content even though the turn id itself is globally unique.
             existing = self.store.find_turn_by_client_id(
                 thread_id, client_turn_id, tenant_id=context.tenant_id
             )
             if existing is not None:
-                stored = self.store.get_message(existing["user_message_id"])
-                accepted = _message_text(stored) if stored is not None else text
+                # The incoming body is client-controlled. Scan only its
+                # bounded original/trimmed forms: an oversized raw duplicate
+                # body is not scanned in full and is intentionally ignored
+                # when a valid stored replay exists, because it is never
+                # echoed or persisted. The authoritative stored text below is
+                # what may be returned, and it is bounded and scanned
+                # separately.
+                if self._known_value_in_text(text):
+                    self._refuse_invalid_text()
+                stored = self.store.get_original_user_message(
+                    existing["user_message_id"],
+                    thread_id,
+                    tenant_id=context.tenant_id,
+                    turn_id=existing["id"],
+                )
+                if stored is None:
+                    # A missing, foreign, wrong-role, or wrong-turn reference
+                    # was never an accepted user message in this live scope.
+                    # Fail closed instead of echoing the caller's text as a
+                    # successful replay.
+                    self._refuse_invalid_text()
+                accepted = _message_text(stored)
+                # Never echo a corrupt, empty, or oversize stored row: its
+                # text may predate the current persistence bounds.
+                if not 1 <= len(accepted) <= _MAX_TEXT_CHARS:
+                    self._refuse_invalid_text()
+                if self._known_value_in_text(accepted):
+                    self._refuse_invalid_text()
                 run = self.store.get_run_by_turn(
                     existing["id"], tenant_id=context.tenant_id
                 )
@@ -1012,6 +1097,13 @@ class ChatService:
         # Before a turn or a message exists: a capped request leaves the
         # thread untouched and never reaches the provider.
         self._refuse_if_over_spend(action="send", tenant=context)
+
+        # Run the configured-value gate after the existing length, attachment,
+        # active-turn, entitlement, and spend gates so their observable
+        # behavior is unchanged, but before any message, turn, run, title, or
+        # provider work exists.
+        if self._known_value_in_text(text):
+            self._refuse_invalid_text()
 
         turn_id = new_id("turn")
         user_id = new_id("msg")
@@ -1212,10 +1304,25 @@ class ChatService:
         ):
             raise ChatError("turn_not_retryable", status=409)
 
-        user_message = self.store.get_message(turn["user_message_id"])
-        if user_message is None:  # pragma: no cover - internal invariant
-            raise ChatError("unknown_turn", status=404)
+        # A retry legitimately reuses the original user message, so the
+        # scoped reader verifies that the message is a user row in this live
+        # thread and is bound as its own original turn's user message.
+        user_message = self.store.get_original_user_message(
+            turn["user_message_id"],
+            thread_id,
+            tenant_id=context.tenant_id,
+        )
+        if user_message is None:
+            # A missing, foreign, wrong-role, or wrong-turn reference was
+            # never an accepted question for this thread. Fail closed rather
+            # than replaying caller-controlled text.
+            self._refuse_invalid_text()
         text = _message_text(user_message)
+        # A retry replays the original stored question, so that exact text is
+        # the last untrusted boundary before a new turn, run, and provider
+        # request. Refuse it before any new persistence.
+        if not 1 <= len(text) <= _MAX_TEXT_CHARS or self._known_value_in_text(text):
+            self._refuse_invalid_text()
         previous_run = self.store.get_run_by_turn(
             turn_id, tenant_id=context.tenant_id
         )
@@ -1370,6 +1477,29 @@ class ChatService:
         self._transition_run(state, RunStatus.RUNNING)
         self.store.update_message(state.user_id, status="complete")
         try:
+            # Defense in depth: every send/retry path already refuses unsafe
+            # text before persistence, but a direct caller must not hand the
+            # loop a non-string, empty, oversize, or configured-value text.
+            # This is the authoritative 1.._MAX_TEXT_CHARS boundary and runs
+            # before history, provider construction, or ``AgentLoop`` use. The
+            # turn settles through the normal error path so cleanup happens.
+            if (
+                not isinstance(text, str)
+                or not 1 <= len(text) <= _MAX_TEXT_CHARS
+                or self._known_value_in_text(text)
+            ):
+                self._emit_error(
+                    state,
+                    "invalid_message",
+                    retryable=False,
+                    details=None,
+                    step=0,
+                )
+                self._finalize(
+                    state, "error", duration_ms=0, error_code="invalid_message"
+                )
+                return
+
             if self._provider is None:
                 self._emit_error(
                     state,
