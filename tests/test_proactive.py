@@ -34,8 +34,9 @@ from chat.proactive import (
 from chat.scheduler import ScheduleStore, SchedulerError, SchedulerRuntime
 from chat.server import ServerConfig, build_app
 from chat.stream import sse_frames
+from chat.tenancy import TenantContext
 from kernel import CallableToolExecutor
-from kernel.provider import StreamEnd, TextDelta, UsageReport
+from kernel.provider import ProviderFailure, StreamEnd, TextDelta, UsageReport
 from kernel.usage import (
     JsonlUsageStore,
     SpendCaps,
@@ -337,8 +338,12 @@ def test_headless_approval_denies_and_parks_the_schedule(tmp_path: Path) -> None
             for event in rig.store.events_after(thread_id)
             if event["type"] == "approval_resolved"
         ]
+        # Exactly one resolution: the service guard settles the card before the
+        # watcher can deny a second time.
+        assert len(resolved) == 1
         assert resolved[-1]["actor"] == "schedule"
         audit_resolutions = rig.audit.entries(event="approval_resolved")
+        assert len(audit_resolutions) == 1
         assert audit_resolutions[-1]["actor"] == "schedule"
 
         # A paused schedule is not runnable: the next tick starts nothing.
@@ -347,6 +352,528 @@ def test_headless_approval_denies_and_parks_the_schedule(tmp_path: Path) -> None
         assert rig.proactive.wait_for_idle(2.0) is True
         assert _turns(tmp_path / "chat.db", thread_id) == 1
         assert len(rig.audit.entries(event="schedule_run")) == 1
+    finally:
+        rig.close()
+
+
+def _counting_approval_factory(executions: list[str]) -> Any:
+    """A fake action that records every release to a handler.
+
+    The request is a normal skill approval; nothing here touches the network,
+    a command, GitHub, or a real filesystem path. ``executions`` is the only
+    observable side effect, so a blocked call leaves it empty.
+    """
+
+    def factory(hook: Any) -> Any:
+        async def handler(call: Any) -> dict[str, Any]:
+            request = ApprovalRequest(
+                skill="fs.write",
+                tool="fs.write",
+                arguments=dict(call.arguments),
+                argument_hash="a" * 64,
+                effects=("fs:write",),
+                scopes={"paths": ("/nonexistent/synthetic",)},
+                manifest_version="1.0",
+                requested_at="2026-10-30T12:00:00Z",
+                expires_at="2026-10-30T12:10:00Z",
+            )
+            allowed = await hook(request)
+            if not allowed:
+                return {
+                    "ok": False,
+                    "skill": "fs.write",
+                    "tool": "fs.write",
+                    "duration_ms": 1,
+                    "error": {
+                        "code": "approval_denied",
+                        "message": "The owner denied this action.",
+                        "retryable": False,
+                        "user_fixable": False,
+                    },
+                }
+            executions.append(str(call.call_id))
+            return {
+                "ok": True,
+                "skill": "fs.write",
+                "tool": "fs.write",
+                "duration_ms": 1,
+                "output": {"written": "synthetic"},
+            }
+
+        return CallableToolExecutor(handler)
+
+    return factory
+
+
+def test_scheduled_turn_is_denied_in_the_service_without_a_watcher(
+    tmp_path: Path,
+) -> None:
+    """A scheduled turn cannot release a skill handler even with no watcher.
+
+    The run is started through ``ChatService.send`` with the scheduler
+    provenance, not through ``ProactiveRunner``, so ``_watch_turn`` never runs.
+    The guard must still produce one deterministic denied card and leave the
+    fake handler's execution counter empty.
+    """
+
+    executions: list[str] = []
+    rig = Rig(
+        tmp_path,
+        scripts=[
+            tool_script("fs.write", {"path": "/nonexistent/synthetic"}),
+            text_script("Done."),
+        ],
+        tool_executor_factory=_counting_approval_factory(executions),
+    )
+    scheduler = TenantContext(
+        tenant_id="owner",
+        actor_id="scheduler",
+        role="owner",
+        surface="scheduler",
+    )
+    try:
+        thread = rig.service.create_thread()
+
+        async def scenario() -> dict[str, Any]:
+            payload, _created = await rig.service.send(
+                thread["id"],
+                text="write the synthetic file",
+                client_turn_id="ct-scheduled-service-guard",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await rig.service.wait_for_turn(payload["turn_id"])
+            return payload
+
+        payload = asyncio.run(scenario())
+
+        assert executions == []
+        assert rig.store.list_approvals(status="pending", limit=50) == []
+        assert rig.store.list_approvals(status="approved", limit=50) == []
+        cards = rig.store.list_approvals(status="denied", limit=50)
+        assert len(cards) == 1
+        assert cards[0]["turn_id"] == payload["turn_id"]
+
+        run = rig.store.get_run_by_turn(payload["turn_id"])
+        assert run is not None
+        assert run["surface"] == "scheduler"
+        assert run["task_type"] == "scheduled"
+
+        resolved = [
+            event
+            for event in rig.store.events_after(thread["id"])
+            if event["type"] == "approval_resolved"
+        ]
+        assert len(resolved) == 1
+        assert resolved[0]["status"] == "denied"
+        assert resolved[0]["actor"] == "schedule"
+        assert resolved[0]["executed"] is False
+    finally:
+        rig.close()
+
+
+def test_retry_of_a_scheduled_turn_cannot_gain_interactive_authority(
+    tmp_path: Path,
+) -> None:
+    """Retrying keeps the scheduled provenance from the persisted run.
+
+    The first turn is a failed scheduled firing. ``ChatService.retry`` is then
+    called with the ordinary interactive context, so the run's stored surface
+    and task type are the only provenance the guard can use.
+    """
+
+    executions: list[str] = []
+    failing = [
+        TextDelta("partial"),
+        ProviderFailure("provider_timeout", "timed out", retryable=True),
+    ]
+    rig = Rig(
+        tmp_path,
+        scripts=[
+            failing,
+            tool_script("fs.write", {"path": "/nonexistent/synthetic"}),
+            text_script("Done."),
+        ],
+        tool_executor_factory=_counting_approval_factory(executions),
+    )
+    scheduler = TenantContext(
+        tenant_id="owner",
+        actor_id="scheduler",
+        role="owner",
+        surface="scheduler",
+    )
+    try:
+        thread = rig.service.create_thread()
+
+        async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+            first, _created = await rig.service.send(
+                thread["id"],
+                text="write the synthetic file",
+                client_turn_id="ct-scheduled-retry-origin",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await rig.service.wait_for_turn(first["turn_id"])
+            assert rig.store.get_turn(first["turn_id"])["reason"] == "error"
+            retried = await rig.service.retry(first["turn_id"])
+            await rig.service.wait_for_turn(retried["turn_id"])
+            return first, retried
+
+        first, retried = asyncio.run(scenario())
+
+        assert executions == []
+        assert rig.store.get_run_by_turn(retried["turn_id"])["surface"] == "scheduler"
+        assert rig.store.get_run_by_turn(retried["turn_id"])["task_type"] == "scheduled"
+
+        cards = rig.store.list_approvals(status="denied", limit=50)
+        retried_cards = [
+            card for card in cards if card["turn_id"] == retried["turn_id"]
+        ]
+        assert len(retried_cards) == 1
+        assert rig.store.list_approvals(status="pending", limit=50) == []
+        assert rig.store.list_approvals(status="approved", limit=50) == []
+
+        resolved = [
+            event
+            for event in rig.store.events_after(thread["id"])
+            if event["type"] == "approval_resolved"
+            and event["turn_id"] == retried["turn_id"]
+        ]
+        assert len(resolved) == 1
+        assert resolved[0]["status"] == "denied"
+        assert resolved[0]["actor"] == "schedule"
+        assert resolved[0]["executed"] is False
+    finally:
+        rig.close()
+
+
+def test_scheduled_turn_stays_fail_closed_when_approval_lands_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An approval that wins the row race still cannot release the handler.
+
+    The wrapper approves each freshly saved pending card before the schedule
+    guard reaches its own resolution. That forces the guarded denial to lose,
+    exercising the fallback where the card is closed without execution rather
+    than left approved and consumable.
+    """
+
+    executions: list[str] = []
+    rig = Rig(
+        tmp_path,
+        scripts=[
+            tool_script("fs.write", {"path": "/nonexistent/synthetic"}),
+            text_script("Done."),
+        ],
+        tool_executor_factory=_counting_approval_factory(executions),
+    )
+    scheduler = TenantContext(
+        tenant_id="owner",
+        actor_id="scheduler",
+        role="owner",
+        surface="scheduler",
+    )
+    try:
+        thread = rig.service.create_thread()
+        original_save = rig.store.save_approval
+
+        def approve_immediately(
+            card: dict[str, Any], *, tenant_id: str = "owner"
+        ) -> dict[str, Any]:
+            saved = original_save(card, tenant_id=tenant_id)
+            if card.get("status") == "pending":
+                rig.service.decide(str(card["id"]), "approve")
+            return saved
+
+        monkeypatch.setattr(rig.store, "save_approval", approve_immediately)
+
+        async def scenario() -> dict[str, Any]:
+            payload, _created = await rig.service.send(
+                thread["id"],
+                text="write the synthetic file",
+                client_turn_id="ct-scheduled-approved-first",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await rig.service.wait_for_turn(payload["turn_id"])
+            return payload
+
+        payload = asyncio.run(scenario())
+
+        assert executions == []
+        assert rig.store.list_approvals(status="pending", limit=50) == []
+        assert rig.store.list_approvals(status="approved", limit=50) == []
+        cards = rig.store.list_approvals(thread_id=thread["id"], limit=50)
+        assert len(cards) == 1
+        assert cards[0]["turn_id"] == payload["turn_id"]
+        assert cards[0]["status"] == "consumed"
+        assert cards[0]["consumed_at"] is not None
+
+        resolved = [
+            event
+            for event in rig.store.events_after(thread["id"])
+            if event["type"] == "approval_resolved"
+        ]
+        assert [event["status"] for event in resolved] == ["approved", "consumed"]
+        assert resolved[-1]["actor"] == "schedule"
+        assert resolved[-1]["executed"] is False
+    finally:
+        rig.close()
+
+
+def test_turn_provenance_uses_the_turns_own_run_not_a_foreign_run_id(
+    tmp_path: Path,
+) -> None:
+    """A run id for another turn cannot select this turn's labels.
+
+    The by-turn row is authoritative. A stale or mismatched internal run id
+    must not turn an interactive turn into scheduled work, nor hide a scheduled
+    turn's labels behind an interactive run.
+    """
+
+    rig = Rig(
+        tmp_path,
+        scripts=[text_script("scheduled answer"), text_script("interactive answer")],
+    )
+    scheduler = TenantContext(
+        tenant_id="owner",
+        actor_id="scheduler",
+        role="owner",
+        surface="scheduler",
+    )
+    try:
+        scheduled_thread = rig.service.create_thread()
+        interactive_thread = rig.service.create_thread()
+
+        async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+            scheduled, _created = await rig.service.send(
+                scheduled_thread["id"],
+                text="scheduled work",
+                client_turn_id="ct-provenance-scheduled",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await rig.service.wait_for_turn(scheduled["turn_id"])
+            interactive, _created = await rig.service.send(
+                interactive_thread["id"],
+                text="interactive work",
+                client_turn_id="ct-provenance-interactive",
+            )
+            await rig.service.wait_for_turn(interactive["turn_id"])
+            return scheduled, interactive
+
+        scheduled, interactive = asyncio.run(scenario())
+        scheduled_run = rig.store.get_run_by_turn(scheduled["turn_id"])
+        interactive_run = rig.store.get_run_by_turn(interactive["turn_id"])
+        assert scheduled_run is not None
+        assert interactive_run is not None
+
+        # A foreign scheduled id must not grant the interactive turn scheduled
+        # authority (which would auto-deny its approvals).
+        assert rig.service._turn_provenance(
+            TenantContext(),
+            interactive["turn_id"],
+            str(scheduled_run["run_id"]),
+        ) == (False, False)
+        # A foreign interactive id must not hide the scheduled turn's labels.
+        assert rig.service._turn_provenance(
+            TenantContext(),
+            scheduled["turn_id"],
+            str(interactive_run["run_id"]),
+        ) == (True, False)
+        # A direct no-run seam (no run id, no row) keeps its old behavior
+        # instead of being treated as an anomalous run-backed turn.
+        assert rig.service._turn_provenance(
+            TenantContext(),
+            "turn_without_a_run",
+            None,
+        ) == (False, False)
+    finally:
+        rig.close()
+
+
+def test_missing_authoritative_run_denies_approvals_but_runs_the_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run-backed turn with no scoped run row fails approvals closed.
+
+    The prompt still reaches the provider and settles normally; only the
+    approval authority is denied. This keeps an anomalous run link from
+    silently becoming an interactive approval path.
+    """
+
+    executions: list[str] = []
+    rig = Rig(
+        tmp_path,
+        scripts=[
+            tool_script("fs.write", {"path": "/nonexistent/synthetic"}),
+            text_script("Done."),
+        ],
+        tool_executor_factory=_counting_approval_factory(executions),
+    )
+    try:
+        thread = rig.service.create_thread()
+        monkeypatch.setattr(
+            rig.store,
+            "get_run_by_turn",
+            lambda *args, **kwargs: None,
+        )
+
+        async def scenario() -> dict[str, Any]:
+            payload, _created = await rig.service.send(
+                thread["id"],
+                text="write the synthetic file",
+                client_turn_id="ct-missing-authoritative-run",
+            )
+            await rig.service.wait_for_turn(payload["turn_id"])
+            return payload
+
+        payload = asyncio.run(scenario())
+
+        assert executions == []
+        # The prompt still made both provider requests: the tool call and the
+        # follow-up assistant text after the denial.
+        assert len(rig.provider.requests) == 2
+        turn = rig.store.get_turn(payload["turn_id"])
+        assert turn is not None
+        assert turn["state"] == "finished"
+        assert turn["reason"] == "stop"
+
+        cards = rig.store.list_approvals(status="denied", limit=50)
+        assert len(cards) == 1
+        assert cards[0]["turn_id"] == payload["turn_id"]
+        assert rig.store.list_approvals(status="pending", limit=50) == []
+        assert rig.store.list_approvals(status="approved", limit=50) == []
+
+        resolved = [
+            event
+            for event in rig.store.events_after(thread["id"])
+            if event["type"] == "approval_resolved"
+        ]
+        assert len(resolved) == 1
+        assert resolved[0]["status"] == "denied"
+        assert resolved[0]["actor"] == "system"
+        assert resolved[0]["executed"] is False
+    finally:
+        rig.close()
+
+
+def test_schedule_actor_is_trusted_even_on_an_interactive_surface(
+    tmp_path: Path,
+) -> None:
+    """The live scheduler actor is provenance even without the surface label."""
+
+    executions: list[str] = []
+    rig = Rig(
+        tmp_path,
+        scripts=[
+            tool_script("fs.write", {"path": "/nonexistent/synthetic"}),
+            text_script("Done."),
+        ],
+        tool_executor_factory=_counting_approval_factory(executions),
+    )
+    schedule_actor = TenantContext(
+        tenant_id="owner",
+        actor_id="schedule",
+        role="owner",
+        surface="web",
+    )
+    try:
+        thread = rig.service.create_thread()
+
+        async def scenario() -> dict[str, Any]:
+            payload, _created = await rig.service.send(
+                thread["id"],
+                text="write the synthetic file",
+                client_turn_id="ct-schedule-actor",
+                tenant=schedule_actor,
+            )
+            await rig.service.wait_for_turn(payload["turn_id"])
+            return payload
+
+        payload = asyncio.run(scenario())
+
+        assert executions == []
+        run = rig.store.get_run_by_turn(payload["turn_id"])
+        assert run is not None
+        assert run["surface"] == "web"
+        assert run["task_type"] == "chat"
+
+        cards = rig.store.list_approvals(status="denied", limit=50)
+        assert len(cards) == 1
+        assert cards[0]["turn_id"] == payload["turn_id"]
+
+        resolved = [
+            event
+            for event in rig.store.events_after(thread["id"])
+            if event["type"] == "approval_resolved"
+        ]
+        assert len(resolved) == 1
+        assert resolved[0]["status"] == "denied"
+        assert resolved[0]["actor"] == "schedule"
+        assert resolved[0]["executed"] is False
+    finally:
+        rig.close()
+
+
+def test_retry_of_a_scheduled_turn_stays_current_only_for_history(
+    tmp_path: Path,
+) -> None:
+    """A scheduled retry does not replay prior scheduled pairs as context."""
+
+    failing = [
+        TextDelta("partial"),
+        ProviderFailure("provider_timeout", "timed out", retryable=True),
+    ]
+    rig = Rig(
+        tmp_path,
+        scripts=[text_script("first answer"), failing, text_script("retry answer")],
+    )
+    scheduler = TenantContext(
+        tenant_id="owner",
+        actor_id="scheduler",
+        role="owner",
+        surface="scheduler",
+    )
+    try:
+        thread = rig.service.create_thread()
+
+        async def scenario() -> dict[str, Any]:
+            first, _created = await rig.service.send(
+                thread["id"],
+                text="first scheduled",
+                client_turn_id="ct-history-first",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await rig.service.wait_for_turn(first["turn_id"])
+            second, _created = await rig.service.send(
+                thread["id"],
+                text="second scheduled",
+                client_turn_id="ct-history-second",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await rig.service.wait_for_turn(second["turn_id"])
+            assert rig.store.get_turn(second["turn_id"])["reason"] == "error"
+            retried = await rig.service.retry(second["turn_id"])
+            await rig.service.wait_for_turn(retried["turn_id"])
+            return retried
+
+        asyncio.run(scenario())
+
+        last_request = rig.provider.requests[-1]
+        assert list(last_request.messages) == [
+            {"role": "user", "content": "second scheduled"}
+        ]
     finally:
         rig.close()
 

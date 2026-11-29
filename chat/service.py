@@ -123,6 +123,14 @@ _HARD_CANCEL_RETRY = 0.25
 _HARD_CANCEL_ATTEMPTS = 40
 _APPROVAL_POLL_SECONDS = 0.05
 
+#: The proactive runner's trusted provenance labels. A scheduled turn is
+#: non-interactive work: it may display a card but it cannot approve its own
+#: side effects. Keep these in sync with ``chat.proactive`` (which cannot be
+#: imported here without a cycle) and ``runs.SURFACES``.
+_SCHEDULER_SURFACE = "scheduler"
+_SCHEDULED_TASK_TYPE = "scheduled"
+_SCHEDULE_ACTOR = "schedule"
+
 #: A tool name and an error code reach logs, audit entries, and metric labels.
 #: Both are bounded so a model-authored string cannot create unbounded label
 #: cardinality or a multi-kilobyte log line; a name outside the offered set
@@ -231,6 +239,15 @@ class _TurnState:
     #: entry is popped when its call settles and the whole map is cleared when
     #: the turn finishes.
     requested_artifacts: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: Trusted provenance: true when this turn acts for the scheduler (or a
+    #: retry of such a run). Scheduled work has no approval authority, so the
+    #: approval hook denies before any handler can be released, regardless of
+    #: card visibility or the proactive watcher.
+    scheduled: bool = False
+    #: Fail-closed approval denial for a run-backed turn whose authoritative
+    #: tenant-scoped run row is missing. The prompt still runs; only approval
+    #: authority is removed.
+    approvals_denied: bool = False
 
 
 class _ScopedArtifacts:
@@ -1451,6 +1468,44 @@ class ChatService:
 
     # -- turn runner -------------------------------------------------------
 
+    def _turn_provenance(
+        self,
+        context: TenantContext,
+        turn_id: str,
+        run_id: str | None,
+    ) -> tuple[bool, bool]:
+        """Return ``(scheduled, approvals_denied)`` for one turn.
+
+        The authoritative source is the tenant-scoped run row for *this* turn.
+        The ``run_id`` supplied by ``_run_turn`` is internal narration, not a
+        selector: a stale or mismatched id must not hide this turn's scheduler
+        labels, nor turn an interactive turn into scheduled work.
+
+        The live proactive path labels both its tenant actor (``schedule``) and
+        its surface (``scheduler``), so either is trusted before any lookup. A
+        retry is started by an interactive caller but inherits the retried
+        run's ``surface``/``task_type``, which the by-turn row recovers.
+
+        A run-backed turn with no authoritative scoped row fails its approvals
+        closed. The prompt itself still runs, and direct no-run seams (where
+        ``_run_turn`` was not given a run id and no row exists) keep their
+        existing behavior.
+        """
+
+        if (
+            context.surface == _SCHEDULER_SURFACE
+            or context.actor_id == _SCHEDULE_ACTOR
+        ):
+            return True, False
+        run = self.store.get_run_by_turn(turn_id, tenant_id=context.tenant_id)
+        if run is not None:
+            scheduled = (
+                str(run.get("surface") or "") == _SCHEDULER_SURFACE
+                or str(run.get("task_type") or "") == _SCHEDULED_TASK_TYPE
+            )
+            return scheduled, False
+        return False, run_id is not None
+
     async def _run_turn(
         self,
         turn_id: str,
@@ -1463,6 +1518,9 @@ class ChatService:
         turn = self.store.get_turn(turn_id)
         if turn is None:  # pragma: no cover - internal invariant
             return
+        scheduled, approvals_denied = self._turn_provenance(
+            context, turn_id, run_id
+        )
         state = _TurnState(
             turn=turn,
             thread_id=turn["thread_id"],
@@ -1471,6 +1529,8 @@ class ChatService:
             model=self._model,
             tenant=context,
             run_id=run_id,
+            scheduled=scheduled,
+            approvals_denied=approvals_denied,
         )
         state.started_mono = time.monotonic()
         self._live_blocks[state.assistant_id] = state.blocks
@@ -1629,10 +1689,12 @@ class ChatService:
         Only each pair's exact text blocks are serialized: tool arguments,
         cards, attachments, and sources are never part of the prompt.
 
-        Scheduled firings stay current-only. A proactive run acts on the
+        Scheduled runs stay current-only. A proactive run acts on the
         ``scheduler`` surface (``ProactiveRunner._tenant_context``), reuses one
         dedicated thread per schedule, and must not accumulate unattended
-        prompt history, so its turns get no prior pairs at all.
+        prompt history, so its turns get no prior pairs at all. A retry whose
+        persisted run keeps the scheduler labels is also current-only even
+        though the retry request itself is interactive.
 
         A pair whose text carries a configured known secret value is dropped
         together with every older pair. The scan covers the wire projection and
@@ -1645,7 +1707,7 @@ class ChatService:
         failing the turn.
         """
 
-        if state.tenant.surface == "scheduler":
+        if state.scheduled:
             return []
         try:
             pairs = self.store.history_pairs(
@@ -2356,6 +2418,30 @@ class ChatService:
             decision="pending",
             argument_hash=request.argument_hash,
         )
+        if state.scheduled or state.approvals_denied:
+            # Scheduled work has no approval authority. A run-backed turn whose
+            # authoritative run row is missing also fails closed here, while
+            # its prompt still runs. Settle the card as a denied resolution
+            # synchronously, before a waiter is installed or the handler can be
+            # released. The approval row does exist transiently, but dispatch is
+            # never granted: if another writer races a decision onto it, the
+            # denial loses and the card is closed without execution. The denial
+            # keeps the existing reason behavior: the proactive runner still
+            # observes a denied card and parks the run.
+            actor = _SCHEDULE_ACTOR if state.scheduled else "system"
+            _resolved, applied = self._record_resolution(
+                state,
+                approval_id,
+                "denied",
+                executed=False,
+                actor=actor,
+            )
+            if not applied:
+                # Another writer won (for example an approval landed first).
+                # The handler is still not released; close that card without
+                # executing anything rather than leaving it consumable.
+                self._abandon_approval(state, approval_id, actor=actor)
+            return False
         waiter = asyncio.Event()
         loop = asyncio.get_running_loop()
         self._waiters[approval_id] = waiter
@@ -2466,7 +2552,13 @@ class ChatService:
                 continue
             self._abandon_approval(state, str(card["id"]))
 
-    def _abandon_approval(self, state: _TurnState, approval_id: str) -> None:
+    def _abandon_approval(
+        self,
+        state: _TurnState,
+        approval_id: str,
+        *,
+        actor: str = "owner",
+    ) -> None:
         """Settle one approval whose turn is over.
 
         A card left ``pending`` stays decidable, and a later Approve would have
@@ -2480,7 +2572,9 @@ class ChatService:
         if card is None or card.get("source") == "openshell":
             return
         if card.get("status") == "pending":
-            self._record_resolution(state, approval_id, "expired", executed=False)
+            self._record_resolution(
+                state, approval_id, "expired", executed=False, actor=actor
+            )
         elif card.get("status") == "approved":
             self._record_resolution(
                 state,
@@ -2488,6 +2582,7 @@ class ChatService:
                 "consumed",
                 executed=False,
                 allowed_from=("approved",),
+                actor=actor,
             )
 
     def _current_call_id(self, state: _TurnState) -> str | None:
