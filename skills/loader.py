@@ -1259,9 +1259,15 @@ class SkillRegistry:
         policy: "PolicyConfig | PolicyEngine | None" = None,
         audit: "AuditLog | None" = None,
         plugin_root: str | Path | None = None,
+        allow_plugins: bool = True,
     ):
         self.root = Path(root)
-        self.plugin_root = Path(plugin_root) if plugin_root is not None else None
+        self.allow_plugins = bool(allow_plugins)
+        self.plugin_root = (
+            Path(plugin_root)
+            if self.allow_plugins and plugin_root is not None
+            else None
+        )
         self._skills: dict[str, LoadedSkill] = dict(skills)
         self._by_tool: dict[str, LoadedSkill] = {
             tool: skill for skill in self._skills.values() for tool in skill.tool_names
@@ -1280,6 +1286,7 @@ class SkillRegistry:
         audit: "AuditLog | None" = None,
         plugin_root: str | Path | None = None,
         environ: Mapping[str, str] | None = None,
+        allow_plugins: bool = True,
     ) -> "SkillRegistry":
         root_path = Path(root) if root is not None else DEFAULT_SKILL_ROOT
         if not root_path.is_dir():
@@ -1349,15 +1356,29 @@ class SkillRegistry:
 
         # KEL-25: installed packages load after built-ins so a fresh plugin can
         # never redefine a shipped tool. Any violation here aborts startup.
-        plugins_root = (
-            Path(plugin_root) if plugin_root is not None else default_plugin_root(environ)
-        )
-        _load_plugins(plugins_root, loaded, origins, violations, environ=environ)
+        # ``allow_plugins=False`` is the private first-party boundary: discovery
+        # is skipped outright, so no plugin root, lock, or package is read and
+        # the registry carries no plugin capability for a later install.
+        plugins_root: Path | None = None
+        if allow_plugins:
+            plugins_root = (
+                Path(plugin_root)
+                if plugin_root is not None
+                else default_plugin_root(environ)
+            )
+            _load_plugins(plugins_root, loaded, origins, violations, environ=environ)
 
         if violations:
             raise SkillManifestError(root_path, violations)
 
-        return cls(loaded, root_path, policy=policy, audit=audit, plugin_root=plugins_root)
+        return cls(
+            loaded,
+            root_path,
+            policy=policy,
+            audit=audit,
+            plugin_root=plugins_root,
+            allow_plugins=allow_plugins,
+        )
 
     # -- introspection -----------------------------------------------------
 
@@ -1387,6 +1408,7 @@ class SkillRegistry:
             policy=self._policy,
             audit=self._audit,
             plugin_root=self.plugin_root,
+            allow_plugins=self.allow_plugins,
         )
 
     # -- runtime -----------------------------------------------------------
@@ -2043,7 +2065,13 @@ def load_registry(
     *,
     plugin_root: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
+    allow_plugins: bool = True,
 ) -> SkillRegistry:
     """Convenience wrapper used at startup: ``registry = load_registry()``."""
 
-    return SkillRegistry.load(root, plugin_root=plugin_root, environ=environ)
+    return SkillRegistry.load(
+        root,
+        plugin_root=plugin_root,
+        environ=environ,
+        allow_plugins=allow_plugins,
+    )

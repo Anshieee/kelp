@@ -52,7 +52,7 @@ Out of scope (explicitly deferred):
 | I4 | `invoke()` never raises for skill-level failures; it returns the error envelope in §8. |
 | I5 | Read by default. `write` requires approval. `execute` is forbidden in v1.0. |
 | I6 | Secrets are referenced by env-var name only; values are resolved at invocation and never logged, never placed in manifests, never echoed in errors. |
-| I7 | Manifests are trusted local files. Installed plugins (M4-D) are pinned by SHA-256 digest in `plugins.lock.json`: a digest or version mismatch aborts startup naming the plugin, and unpinned packages are refused unless `KELP_PLUGINS_ALLOW_UNPINNED=1`. Remote schema `$ref`s are rejected. |
+| I7 | Manifests are trusted local files. In the explicit standalone plugin surface (never Hosted), installed plugins (M4-D) are pinned by SHA-256 digest in `plugins.lock.json`: a digest or version mismatch aborts that load naming the plugin, and unpinned packages are refused unless `KELP_PLUGINS_ALLOW_UNPINNED=1`. Hosted loads only the release-owned built-in tree with `allow_plugins=False`, so it performs no plugin discovery and reads no plugin path. Remote schema `$ref`s are rejected. |
 | I8 | Every handler call has an enforced timeout. |
 | I9 | The declared schemas are the whole interface. The kernel MUST NOT special-case skill names. |
 
@@ -648,6 +648,16 @@ A **plugin package** is a directory or a `.zip` archive containing `manifest.jso
 plus the module named by `entry.path`. Plugins use the same manifest shape, meta-schema,
 semantic rules, and invocation pipeline as built-ins, with three differences:
 
+**Hosted boundary.** `chat.server.build_app`, `serve`, and `main --check` call
+`SkillRegistry.load(DEFAULT_SKILL_ROOT, allow_plugins=False)`. That flag is a runtime
+capability, not a path filter: discovery is skipped outright, `plugin_root` is `None`, both
+facts survive `reload`, and `RegistryToolExecutor` checks the capability before
+`find_pinned_plugin`. Hosted therefore reads no plugin root, lock, or package, never searches
+a catalog for an unknown model tool, and has no install or approval path. A non-built-in
+`KELP_SKILL_ROOT` is refused with the fixed `hosted_skill_root_refused` code before state
+directories or locks are created. The plugin rules below describe explicit standalone
+in-process use only; they are not a sandbox and are not enabled by Hosted configuration.
+
 - `entry.path` is a package-relative POSIX path (for example `"handler.py"`). It is an additive
   optional field; `manifest_version` stays `1.0`. The value is normalized before lookup
   (`./handler.py` and `handler.py` are the same entry), and `..`, absolute paths, backslashes,
@@ -662,12 +672,12 @@ semantic rules, and invocation pipeline as built-ins, with three differences:
 Layout and pinning:
 
 ```
-var/plugins/                      # KELP_PLUGIN_ROOT (default)
+var/plugins/                      # KELP_PLUGIN_ROOT (standalone default)
   plugins.lock.json               # pins: {name: {name, version, digest}}
   plugins.echo/                   # installed package (or plugins.echo.zip)
     manifest.json
     handler.py
-var/skill-store/                  # KELP_PLUGIN_STORE (default; local catalog)
+var/skill-store/                  # KELP_PLUGIN_STORE (standalone catalog default)
   plugins.echo/                   # package and matching plugins.lock.json pin
   plugins.lock.json
 ```
@@ -688,8 +698,8 @@ Excluded cache bytes are also never imported: both install and boot write a priv
 the digest-covered entry set and import from that tree, so a planted `.pyc` that matches the
 source's mtime and size cannot execute.
 
-**Boot rules (fail fast, I2).** Installed packages are discovered after built-ins, in sorted
-order. A package is refused when:
+**Boot rules (fail fast, I2).** When an explicit standalone registry enables plugins, installed
+packages are discovered after built-ins, in sorted order. A package is refused when:
 
 - its total uncompressed content exceeds **8 MiB** or it has more than **4096** entries;
 - it contains `..` segments, absolute paths, backslashes, symlinks (directories or zip members),
@@ -710,16 +720,18 @@ must be self-contained; plain `import sibling` statements inside a plugin are no
 safety, planted-cache regression, and the no-`sys.path` guarantee (35 cases when this section
 was written). Keep that count in sync with §16 when cases are added.
 
-### 15.2 Local plugin store and approved installation (KEL-30)
+### 15.2 Local plugin store and approved installation (KEL-30, standalone only)
 
-`KELP_PLUGIN_STORE` selects a local catalog directory (default `var/skill-store`). Catalog
-packages use the same directory/zip format as installed plugins and MUST have a matching
-`plugins.lock.json` pin. The catalog is local-only: no remote registry lookup or network fetch is
-performed. Seed or update the catalog with `python -m skills.cli install <package> --root
-<catalog>`; this validates, copies, and pins the package just like an installation.
+`KELP_PLUGIN_STORE` selects a local catalog directory (default `var/skill-store`) for an
+explicit standalone registry. Catalog packages use the same directory/zip format as installed
+plugins and MUST have a matching `plugins.lock.json` pin. The catalog is local-only: no remote
+registry lookup or network fetch is performed. Seed or update the catalog with
+`python -m skills.cli install <package> --root <catalog>`; this validates, copies, and pins the
+package just like an installation. Hosted never reads this variable or the catalog.
 
-When the model requests a tool absent from the loaded registry, the executor looks for an
-exactly named package with a valid manifest and matching digest and version pin in the catalog.
+When a standalone registry with plugin capability requests a tool absent from the loaded
+registry, the executor looks for an exactly named package with a valid manifest and matching
+digest and version pin in the catalog.
 If none exists, normal `unknown_skill` behavior is unchanged. If one exists, the executor submits
 a `skill.install` request to the existing approval hook, including the skill name, version, and
 digest and limiting the declared write scope to the configured plugin root. It MUST NOT install
@@ -732,7 +744,9 @@ package's own invocation approval requirements.
 
 The local store is a trust boundary: catalog packages must be vetted before being pinned. The
 approval screen confirms the exact package digest but does not replace operator review or
-sandboxing. Installation remains unavailable when no approval hook is configured.
+sandboxing. Installation remains unavailable when no approval hook is configured, and the
+Hosted composition never reaches this flow: its registry has `allow_plugins=False`, so the
+capability check returns before any catalog lookup and no approval is requested.
 
 ---
 

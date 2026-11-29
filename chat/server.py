@@ -47,7 +47,7 @@ from openshell.approvals import ApprovalStore
 from openshell.audit import AuditLog, SecretScrubber
 from openshell.egress_ledger import EgressLedger
 from skills.errors import SkillManifestError
-from skills.loader import SkillRegistry
+from skills.loader import DEFAULT_SKILL_ROOT, SkillRegistry
 
 from .api import (
     SESSION_SECRET_ENV,
@@ -293,9 +293,11 @@ class ServerConfig:
             raise ConfigError("invalid_config", str(exc)) from None
 
         skill_root_text = _text(source, SKILL_ROOT_ENV)
-        skill_root = (
-            Path(skill_root_text).expanduser().resolve() if skill_root_text else None
-        )
+        # Store the raw path. Only the Hosted boundary expands/resolves it, so a
+        # bad home directory or a synthetic resolution failure becomes the same
+        # fixed ConfigError instead of escaping ``from_env`` as a traceback.
+        # The Local profile never loads this value, so it stays inert there.
+        skill_root = Path(skill_root_text) if skill_root_text else None
         workspace_root = _path(source, WORKSPACE_ROOT_ENV, DEFAULT_WORKSPACE_ROOT)
         artifact_text = _text(source, ARTIFACT_DIR_ENV)
         artifact_dir = (
@@ -671,6 +673,60 @@ def _validate_local_profile(config: ServerConfig) -> None:
         )
 
 
+def _hosted_skill_root_error() -> ConfigError:
+    return ConfigError(
+        "hosted_skill_root_refused",
+        "Hosted runs load skills only from the release-owned built-in root; "
+        f"{SKILL_ROOT_ENV} cannot override it.",
+    )
+
+
+def _resolve_hosted_skill_path(value: Path) -> Path:
+    """Resolve one boundary path or fail closed with the fixed refusal.
+
+    ``expanduser`` raises ``RuntimeError`` when the home directory is
+    unavailable, and ``resolve`` can raise ``OSError``/``RuntimeError``/
+    ``ValueError`` for synthetic or broken paths. None may be treated as a
+    successful resolution: both the configured path and the built-in root must
+    resolve before equality is meaningful.
+    """
+
+    try:
+        return Path(value).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise _hosted_skill_root_error() from None
+
+
+def _validate_hosted_skill_root(config: ServerConfig) -> None:
+    """Refuse a Hosted skill root other than the release-owned built-in tree.
+
+    This runs before ``ensure_directories`` and the database lock, so a rejected
+    override leaves the tree byte-identical and no plugin path is ever read. An
+    explicit path that resolves to ``DEFAULT_SKILL_ROOT`` stays compatible; the
+    value is never used to load skills. Resolution failure fails closed with the
+    same fixed refusal.
+    """
+
+    if config.skill_root is None:
+        return
+    configured = _resolve_hosted_skill_path(config.skill_root)
+    builtin = _resolve_hosted_skill_path(DEFAULT_SKILL_ROOT)
+    if configured != builtin:
+        raise _hosted_skill_root_error()
+
+
+def _hosted_skill_registry() -> SkillRegistry:
+    """Load the shipped first-party skills with no plugin capability.
+
+    The path is the constant from the installed package, never a caller-supplied
+    directory. ``allow_plugins=False`` skips plugin discovery entirely and
+    survives ``reload``, so the model can neither trigger an install nor make
+    the process read a writable plugin root.
+    """
+
+    return SkillRegistry.load(DEFAULT_SKILL_ROOT, allow_plugins=False)
+
+
 def build_app(
     config: ServerConfig,
     *,
@@ -698,6 +754,10 @@ def build_app(
         source = environ
     else:
         source = os.environ if environ is None else environ
+        # Hosted is first-party only. Refuse a writable skill root before any
+        # directory, lock, or plugin lookup so a rejected override has no
+        # side effects.
+        _validate_hosted_skill_root(config)
     try:
         retention_policy = RetentionPolicy.from_env(source)
     except ValueError as exc:
@@ -716,12 +776,11 @@ def build_app(
     try:
         # The Local profile has no skills at all. Skipping discovery is the
         # contract: no manifest read, no plugin root, no tool specs. The
-        # existing ChatService seam already accepts ``registry=None``.
-        registry = (
-            None
-            if local_only
-            else SkillRegistry.load(config.skill_root, environ=source)
-        )
+        # existing ChatService seam already accepts ``registry=None``. Hosted
+        # loads only the release-owned built-ins and no plugin surface; the
+        # plugin environment variables remain meaningful only to explicit
+        # standalone tools, never to this composition.
+        registry = None if local_only else _hosted_skill_registry()
         # P4-1: one resolver for the process. A tenant file resolves this
         # tenant's provider key; otherwise the explicit boot mapping does,
         # preserving the single-tenant path. Values never leave this scope
@@ -1159,9 +1218,13 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
 
     if args.check:
         try:
-            # Read-only: no directory is created, no file is touched.
+            # Read-only: no directory is created, no file is touched. The same
+            # Hosted composition is validated here, including the first-party
+            # skill boundary, so --check cannot green-light a boot that would
+            # fail or discover a writable plugin root.
+            _validate_hosted_skill_root(config)
             config.check_layout()
-            SkillRegistry.load(config.skill_root)
+            _hosted_skill_registry()
         except ServerError as error:
             _emit_error(error)
             return error.exit_code

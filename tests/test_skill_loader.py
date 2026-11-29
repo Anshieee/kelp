@@ -13,6 +13,7 @@ from typing import Any, Mapping
 
 import pytest
 
+import skills.loader as loader_module
 from skills import SkillContext, SkillManifestError, SkillRegistry
 from tests.fixtures import handlers
 
@@ -613,3 +614,48 @@ def test_builtin_stub_still_validates_arguments() -> None:
     result = invoke(registry, "web.search", {"query": ""})
     assert result["error"]["code"] == "invalid_arguments"
     assert result["error"]["field"] == "/query"
+
+
+def test_first_party_load_skips_discovery_and_reload_keeps_it_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``allow_plugins=False`` is a capability switch, not a path override.
+
+    No plugin-root default, catalog path, lock file, or package probe may be
+    consulted on the initial load or on ``reload``. The registry records the
+    switch itself and exposes no plugin root.
+    """
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("plugin discovery must not run")
+
+    for name in (
+        "_load_plugins",
+        "default_plugin_root",
+        "default_plugin_store",
+        "read_plugin_lock",
+    ):
+        monkeypatch.setattr(loader_module, name, forbidden)
+    monkeypatch.setenv("KELP_PLUGIN_ROOT", str(tmp_path / "plugins"))
+    monkeypatch.setenv("KELP_PLUGIN_STORE", str(tmp_path / "skill-store"))
+    monkeypatch.setenv("KELP_PLUGINS_ALLOW_UNPINNED", "1")
+
+    registry = SkillRegistry.load(BUILTIN_ROOT, allow_plugins=False)
+
+    assert registry.allow_plugins is False
+    assert registry.plugin_root is None
+    assert registry.names() == (
+        "docs.answer",
+        "github.read",
+        "github.write",
+        "schedule.create",
+        "web.search",
+    )
+
+    reloaded = registry.reload()
+
+    assert reloaded.allow_plugins is False
+    assert reloaded.plugin_root is None
+    assert reloaded.names() == registry.names()
+    assert not (tmp_path / "plugins").exists()
+    assert not (tmp_path / "skill-store").exists()

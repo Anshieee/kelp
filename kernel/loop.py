@@ -265,11 +265,17 @@ class RegistryToolExecutor:
     async def _install_requested_skill(self, call: ToolCall) -> bool | None:
         """Install a locally pinned candidate only after explicit approval."""
 
+        # Capability first: a first-party registry has no plugin surface at all,
+        # so an unknown model tool must not even search the catalog. Checking
+        # before ``find_pinned_plugin`` also keeps a hosted boot from resolving
+        # the plugin store through its default path.
+        if not getattr(self._registry, "allow_plugins", True):
+            return None
+        plugin_root = getattr(self._registry, "plugin_root", None)
+        if plugin_root is None:
+            return None
         package = find_pinned_plugin(call.name)
         if package is None:
-            return None
-        plugin_root = self._registry.plugin_root
-        if plugin_root is None:
             return None
         while True:
             warnings = plugin_review_warnings(package)

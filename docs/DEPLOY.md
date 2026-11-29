@@ -159,9 +159,10 @@ baked into the image; the process refuses to start without all three, exit `2`.
 | `KELP_ARTIFACT_DIR` | no | `/data/workspace/var/artifacts` | no | Uploaded PDF/CSV content |
 | `KELP_AUDIT_DIR` | no | `/data/audit` | no | Append-only `audit.jsonl` |
 | `KELP_USAGE_DIR` | no | `/data/usage` | no | Append-only `usage.jsonl` |
-| `KELP_SKILL_ROOT` | no | unset → built-in skills | no | Custom skill directory |
-| `KELP_PLUGIN_ROOT` | no | unset → `<repo>/var/plugins` | no | Installed plugin packages and `plugins.lock.json`. In the container set `/data/plugins`: the image rootfs is read-only and only `/data` persists |
-| `KELP_PLUGINS_ALLOW_UNPINNED` | no | unset (`0`) | no | `1` loads packages that have no pin. Local experiments only; leave unset in production |
+| `KELP_SKILL_ROOT` | no | unset | no | Hosted accepts only unset or the release-owned built-in tree (`skills/builtin`). Any other path, or a path that cannot be expanded/resolved, is a startup/`--check` refusal with code `hosted_skill_root_refused`, before any directory, lock, or plugin read. The value never selects a different loading path |
+| `KELP_PLUGIN_ROOT` | no | unset | no | Standalone/in-process tooling only. Hosted `build_app`, `serve`, and `--check` ignore it and never discover plugins. There is no Hosted plugin volume |
+| `KELP_PLUGIN_STORE` | no | unset | no | Standalone catalog for explicit `python -m skills.cli` use only. Hosted ignores it and never searches it for an install |
+| `KELP_PLUGINS_ALLOW_UNPINNED` | no | unset (`0`) | no | Standalone experiments only. Hosted ignores it: every Hosted registry is first-party and loads no plugin packages |
 | `KELP_SPEND_CAP_DAY_USD` | no | unset → uncapped | no | Refuse new turns once today's persisted spend reaches this amount |
 | `KELP_SPEND_CAP_MONTH_USD` | no | unset → uncapped | no | Same, for the calendar month |
 | `KELP_SPEND_UNKNOWN_PRICE_MODE` | no | `block` | no | `block` or `count_as`: what an unpriced turn means for the cap |
@@ -294,52 +295,70 @@ disagree: `docker compose --env-file /path/.env …` for manual runs and
 `env_file:` directive is unrelated to this and must keep pointing at
 `deploy/kelp.env`, which is the container's environment.
 
-### 3.2 Installed plugin packages (KEL-25)
+### 3.2 Skills: Hosted first-party boundary and offline plugin tooling (KEL-25)
 
-Plugins are optional deploy-time packages, not chat tools. Each package is a
-directory or `.zip` with `manifest.json` and the module named by `entry.path`;
-`python -m skills.cli install` validates it, pins its name, version, and SHA-256
-digest in `<root>/plugins.lock.json`, and the server refuses to boot on a
-missing pin or a digest/version mismatch.
+Hosted (`chat.server.build_app`, `serve`, and `python -m chat.server --check`)
+loads exactly one skill tree: the first-party `skills/builtin` directory shipped
+in the image (`DEFAULT_SKILL_ROOT` in `skills/loader.py`). The loader records
+that registry as first-party (`allow_plugins=False`), and the capability survives
+`reload`. This is a composition boundary, not a sandbox or an OS confinement
+claim.
 
-The container root filesystem is read-only, so **set the plugin root under
-`/data`** in `deploy/kelp.env` before installing anything:
+- `KELP_SKILL_ROOT` may be unset or name that same built-in tree. Any other value
+  — including one that cannot be expanded or resolved — is a fixed
+  `hosted_skill_root_refused` exit `2`, raised before state directories or the
+  database lock are created. The supplied path is never used to load skills.
+- `KELP_PLUGIN_ROOT`, `KELP_PLUGIN_STORE`, and `KELP_PLUGINS_ALLOW_UNPINNED` are
+  ignored by Hosted. It performs no plugin discovery, reads no
+  `plugins.lock.json`, imports no package, and has no model-triggered install or
+  approval path. `RegistryToolExecutor` checks the registry capability before it
+  looks in any catalog.
+- A `plugins/` directory in the `kelp-data` volume is inert. Do not add a Hosted
+  plugin volume.
+
+`python -m skills.cli` remains an offline deploy-time operator tool for explicit
+standalone in-process consumers. It validates a directory or `.zip` package,
+pins its name, version, and SHA-256 digest in `<root>/plugins.lock.json`, and is
+never registered as a skill or reachable from chat or the model. Hosted does not
+consult the CLI or its output.
+
+Manage a standalone catalog explicitly, from the build host or another offline
+shell:
 
 ```bash
-# deploy/kelp.env (non-secret)
-KELP_PLUGIN_ROOT=/data/plugins
-# KELP_PLUGINS_ALLOW_UNPINNED is for local experiments only; never set it here.
+cd /opt/kelp
+python -m skills.cli install /src/path/to/plugin --root "$PWD/var/plugins"
+python -m skills.cli list --root "$PWD/var/plugins"
 ```
 
-Layout inside the `kelp-data` volume:
+Layout under that explicit root:
 
 ```
-/data/plugins/
+var/plugins/
   plugins.lock.json       # {name: {name, version, digest}}
   plugins.echo/           # installed package (or plugins.echo.zip)
     manifest.json
     handler.py
 ```
 
-Install from the build host with the volume mounted, or run the CLI inside a
-one-off container that mounts the same volume, for example:
-
-```bash
-cd /opt/kelp
-export KELP_IMAGE="$(sed -n 's/^KELP_IMAGE=//p' /opt/kelp/.env)"
-docker run --rm -u 10001:10001 \
-  -v kelp-data:/data \
-  -v "$PWD:/src:ro" \
-  --entrypoint python "$KELP_IMAGE" \
-  -m skills.cli install /src/path/to/plugin --root /data/plugins
-```
+A standalone program opts in by calling `SkillRegistry.load(...,
+plugin_root=<that root>)` directly, or by wiring `RegistryToolExecutor` with an
+approval hook. That is trusted in-process code for an explicit tool, with the
+same pinning and handler review limits as before; it is not a Hosted feature and
+is not enabled by any Hosted environment variable.
 
 `--force` stages the copy beside the destination and swaps it only after the
 staged digest matches the validated one, so a failed replacement leaves the
 previous package and pin in place. `list --json` reports `pinned` and
 `pin_matches` (digest **and** version); `uninstall <name>` removes both the
-package and its pin. Restart the service after any change: packages are read at
-boot, and a mismatch is a startup failure rather than a degraded mode.
+package and its pin. A standalone consumer reads packages when it builds its own
+registry; Hosted never does.
+
+**Migration.** Remove `KELP_PLUGIN_ROOT` and `KELP_PLUGINS_ALLOW_UNPINNED` from
+`deploy/kelp.env`. Leaving them set does not fail boot because Hosted ignores
+them, but removing them makes the inert state explicit. A tool that must run in
+Hosted has to be shipped as first-party code under `skills/builtin` in a new
+image; do not try to enable it through a writable volume or an install approval.
 
 ---
 
@@ -1212,7 +1231,7 @@ this gets expensive.
 | `403 csrf_failed` on a browser mutation | `Origin` and `Host` disagree behind the proxy | Forward the original `Host`; or set `KELP_CSRF_TOKEN` and send `X-CSRF-Token` |
 | Upload fails `413` | Proxy limit below the 20 MiB app cap | Raise `client_max_body_size` / Caddy `max_size` to ~24 MB |
 | Answers stall mid-stream | Proxy buffering or a read timeout under 300 s | `proxy_buffering off`, `proxy_read_timeout 300s` |
-| `touch: Read-only file system` inside the container | Something writes outside `/data` | Expected. Check `KELP_SKILL_ROOT` and any custom skill paths |
+| `touch: Read-only file system` inside the container | Something writes outside `/data` | Expected. Hosted refuses a non-built-in `KELP_SKILL_ROOT` with `hosted_skill_root_refused`; remove the variable. A plugin path is never read in Hosted |
 | Restore verification: `unable to open database file` | Read-only WAL database without a shm file | Add `immutable=1` to the SQLite URI — only for a stopped copy (§9) |
 
 ---
