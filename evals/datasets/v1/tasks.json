@@ -478,7 +478,8 @@
         "assistant_contains": ["Hello Ada"],
         "followup_contains": ["Ada"],
         "message_count": 4,
-        "provider_requests": 2
+        "provider_requests": 2,
+        "history_in_request": true
       }
     },
     {

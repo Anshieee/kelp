@@ -69,7 +69,11 @@ CREATE TABLE IF NOT EXISTS messages (
     updated_at TEXT NOT NULL,
     superseded_by TEXT,
     sources_json TEXT NOT NULL DEFAULT '[]',
-    sources_total INTEGER NOT NULL DEFAULT 0
+    sources_total INTEGER NOT NULL DEFAULT 0,
+    -- Durable per-thread insertion ordinal. ``id`` is random and nowhere
+    -- near chronological, and ``rowid`` can be rewritten by VACUUM, so only
+    -- this column can order two messages written in the same clock tick.
+    thread_seq INTEGER
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id, created_at, id);
 
@@ -109,6 +113,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS turns_client
     ON turns (thread_id, client_turn_id)
     WHERE client_turn_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS turns_thread ON turns (thread_id, created_at, id);
+-- History reads resolve "the turns of this user message" by this pair; it is
+-- also what a retry-chain lookup uses, so no read scans the thread's turns.
+CREATE INDEX IF NOT EXISTS turns_user ON turns (thread_id, user_message_id);
 
 -- P3-1: the operational run record. It holds counters and ids only; prompt
 -- text, message text, tool arguments/results, artifact bytes, and secret
@@ -293,6 +300,218 @@ def _load(value: str | None, default: Any) -> Any:
 
 LIVE_TURN_STATES = ("queued", "running", "stopping")
 
+#: Prompt history is a bounded suffix of the thread, not a reconstruction of
+#: it. At most this many prior completed pairs, and at most this many UTF-8
+#: bytes of their text, are handed back to the model layer.
+HISTORY_PAIR_LIMIT = 8
+HISTORY_BYTE_BUDGET = 24 * 1024
+#: A single stored block larger than this is never materialized. JSON escaping
+#: inflates escaped characters, so the ceiling is twice the byte budget: the
+#: policy bound is applied to the decoded text, this is only a read bound.
+HISTORY_BLOCK_BYTES = 2 * HISTORY_BYTE_BUDGET
+#: Hard ceilings for one read. The candidate window is the newest user
+#: messages before the anchor; eligibility is checked only inside it, so a
+#: pathological thread cannot turn one history read into a scan of everything.
+HISTORY_CANDIDATE_LIMIT = 32
+HISTORY_PAIR_BLOCK_LIMIT = 96
+HISTORY_ROW_LIMIT = 512
+HISTORY_READ_CHARS = 4 * HISTORY_BYTE_BUDGET
+#: The two turn reasons that mean "the model answered to its own end". Every
+#: other reason (error, budget, cancelled, interrupted) is not a pair a later
+#: turn may quote as completed context.
+HISTORY_TURN_REASONS = ("stop", "length")
+_HISTORY_REASONS_SQL = ", ".join(f"'{reason}'" for reason in HISTORY_TURN_REASONS)
+
+#: One statement answers a history read: the anchor (or nothing), a bounded
+#: window of the newest user messages before it, the authoritative completed
+#: pair for each, and their exact text blocks. The anchor is verified by the
+#: same statement that selects the pairs, so a stale or forged anchor id
+#: cannot fall back to the thread's full history.
+#:
+#: Ordering is ``messages.thread_seq``: the original user message's durable
+#: insertion ordinal. A retry reuses that same user message, so a retried turn
+#: keeps the chronology of the question, not of the retry's own publication.
+#: Within one user message the authoritative turn is the one whose *assistant
+#: message* has the greatest ordinal and is not superseded; no ``created_at``,
+#: rowid, or UUID ordering is used anywhere.
+#:
+#: A text block over ``:block_bytes`` is returned as a rejected row (its
+#: payload is ``NULL``, its ``block_index`` is not), so the caller can treat the
+#: whole pair as a boundary instead of replaying readable siblings, and the
+#: oversized bytes never leave SQLite.
+#:
+#: The compound result has one anchor row (``turn_id`` NULL) so an empty answer
+#: and an unusable anchor stay distinguishable, one marker row per pair, and
+#: the pair's text blocks. Ordering is newest pair first so the caller can stop
+#: at its byte budget without reading the whole thread.
+_HISTORY_SQL = f"""
+WITH anchor AS (
+    SELECT m.id AS message_id, m.thread_seq AS thread_seq,
+           m.thread_id AS thread_id
+    FROM messages m
+    JOIN threads th ON th.id = m.thread_id
+    WHERE m.id = :anchor_id
+      AND m.thread_id = :thread_id
+      AND m.role = 'user'
+      -- SQLite columns are dynamically typed: an ordinal is usable only when
+      -- it is actually an INTEGER, not merely non-NULL.
+      AND typeof(m.thread_seq) = 'integer'
+      AND m.superseded_by IS NULL
+      AND th.tenant_id = :tenant_id
+      AND th.deleted_at IS NULL
+      -- The anchor must be the user message of a real turn of this thread
+      -- (its own original turn, which a retry keeps), and that turn's
+      -- assistant row must belong to it.
+      AND EXISTS (
+          SELECT 1 FROM turns origin
+          WHERE origin.id = m.turn_id
+            AND origin.thread_id = m.thread_id
+            AND origin.user_message_id = m.id
+      )
+      AND EXISTS (
+          SELECT 1 FROM turns a
+          JOIN messages am
+            ON am.id = a.assistant_message_id
+           AND am.thread_id = a.thread_id
+           AND am.turn_id = a.id
+          WHERE a.thread_id = m.thread_id AND a.user_message_id = m.id
+      )
+),
+candidates AS (
+    SELECT m.id AS user_message_id, m.thread_seq AS user_seq,
+           an.thread_seq AS anchor_seq
+    FROM messages m
+    JOIN anchor an ON an.thread_id = m.thread_id
+    WHERE m.role = 'user'
+      AND typeof(m.thread_seq) = 'integer'
+      AND m.thread_seq < an.thread_seq
+      AND m.id <> an.message_id
+    ORDER BY m.thread_seq DESC
+    LIMIT :candidate_limit
+),
+pairs AS (
+    SELECT t.id AS turn_id,
+           u.id AS user_message_id,
+           a.id AS assistant_message_id,
+           u.thread_seq AS user_seq
+    FROM candidates w
+    JOIN messages u ON u.id = w.user_message_id AND u.thread_id = :thread_id
+    JOIN turns t ON t.thread_id = u.thread_id AND t.user_message_id = u.id
+    JOIN messages a
+      ON a.id = t.assistant_message_id
+     AND a.thread_id = t.thread_id
+     AND a.turn_id = t.id
+    WHERE t.state = 'finished'
+      AND t.reason IN ({_HISTORY_REASONS_SQL})
+      AND u.role = 'user' AND u.status = 'complete'
+      AND typeof(u.thread_seq) = 'integer'
+      AND u.superseded_by IS NULL
+      AND a.role = 'assistant' AND a.status = 'complete'
+      AND a.superseded_by IS NULL
+      -- The answer's ordinal must be known, strictly after the question it
+      -- answers, and strictly before the current anchor: no unknown
+      -- chronology and no answer published after this question was asked.
+      AND typeof(a.thread_seq) = 'integer'
+      AND a.thread_seq > u.thread_seq
+      AND a.thread_seq < w.anchor_seq
+      -- The user row's own turn must be a real turn of this thread that
+      -- claims it. A retry keeps this link to the original turn, so this
+      -- passes for a legitimate retry and fails for a forged or dangling one.
+      AND EXISTS (
+          SELECT 1 FROM turns origin
+          WHERE origin.id = u.turn_id
+            AND origin.thread_id = u.thread_id
+            AND origin.user_message_id = u.id
+      )
+      -- Authoritative pair for this user message: the newest non-superseded
+      -- assistant ordinal, never an id or timestamp tie-break. ``CROSS JOIN``
+      -- fixes the join order: the retry chain is looked up by
+      -- ``(thread_id, user_message_id)`` and each candidate assistant by its
+      -- primary key, instead of scanning messages after this ordinal.
+      AND NOT EXISTS (
+          SELECT 1 FROM turns newer
+          CROSS JOIN messages na ON na.id = newer.assistant_message_id
+          WHERE newer.thread_id = t.thread_id
+            AND newer.user_message_id = t.user_message_id
+            AND na.superseded_by IS NULL
+            AND na.thread_seq > a.thread_seq
+      )
+    GROUP BY u.id
+    ORDER BY u.thread_seq DESC
+)
+SELECT NULL AS turn_id,
+       an.message_id AS user_message_id,
+       NULL AS assistant_message_id,
+       an.thread_seq AS user_seq,
+       0 AS is_assistant,
+       NULL AS block_index,
+       NULL AS payload_json,
+       0 AS rejected
+FROM anchor an
+UNION ALL
+SELECT p.turn_id, p.user_message_id, p.assistant_message_id, p.user_seq,
+       0, NULL, NULL, 0
+FROM pairs p
+UNION ALL
+SELECT p.turn_id, p.user_message_id, p.assistant_message_id, p.user_seq,
+       0, b.block_index,
+       CASE WHEN typeof(b.payload_json) = 'text'
+                 AND length(CAST(b.payload_json AS BLOB)) <= :block_bytes
+            THEN b.payload_json ELSE NULL END,
+       CASE WHEN typeof(b.payload_json) = 'text'
+                 AND length(CAST(b.payload_json AS BLOB)) <= :block_bytes
+            THEN 0 ELSE 1 END
+FROM pairs p
+JOIN blocks b ON b.message_id = p.user_message_id
+WHERE b.kind = 'text'
+UNION ALL
+SELECT p.turn_id, p.user_message_id, p.assistant_message_id, p.user_seq,
+       1, b.block_index,
+       CASE WHEN typeof(b.payload_json) = 'text'
+                 AND length(CAST(b.payload_json AS BLOB)) <= :block_bytes
+            THEN b.payload_json ELSE NULL END,
+       CASE WHEN typeof(b.payload_json) = 'text'
+                 AND length(CAST(b.payload_json AS BLOB)) <= :block_bytes
+            THEN 0 ELSE 1 END
+FROM pairs p
+JOIN blocks b ON b.message_id = p.assistant_message_id
+WHERE b.kind = 'text'
+-- ``user_message_id`` only breaks a tie between damaged rows that share an
+-- ordinal, so two pairs can never interleave; it is identity, not chronology.
+ORDER BY user_seq DESC, user_message_id, is_assistant, block_index
+LIMIT :row_limit_plus_one
+"""
+
+
+def _history_text_block(payload: Any) -> str | None:
+    """Decode one stored TEXT block payload strictly, or return ``None``.
+
+    Only an exact ``{"type": "text", "text": <str>}`` object held in an actual
+    TEXT value is usable; the SQL returns a row stored under any other storage
+    class (BLOB, INTEGER, NULL) as rejected, so it is never copied here.
+    A malformed payload, a payload nested deeply enough to exhaust the decoder,
+    a non-object, a non-text type, a non-string text, or text that cannot be
+    encoded as UTF-8 (an escaped lone surrogate) all resolve to ``None`` so the
+    caller can treat the pair as a boundary. The exceptions are scoped to the
+    decoder's own failure modes; anything else is a bug and propagates.
+    """
+
+    if not isinstance(payload, str):
+        return None
+    try:
+        block = json.loads(payload)
+        if not isinstance(block, dict) or block.get("type") != "text":
+            return None
+        text = block.get("text")
+        if not isinstance(text, str):
+            return None
+        text.encode("utf-8")
+    except (ValueError, TypeError, RecursionError):
+        # JSONDecodeError and Unicode errors are ValueErrors.
+        return None
+    return text
+
+
 #: P3-1: the frozen status vocabulary (contract §3). Non-terminal statuses are
 #: ``queued``, ``running``, ``awaiting_approval``, and ``stopping``; a run has
 #: exactly one terminal record.
@@ -438,6 +657,7 @@ class ChatStore:
         self._conn.executescript(_SCHEMA)
         self._migrate_tenant_columns()
         self._migrate_runs_table()
+        self._migrate_message_order()
         try:
             os.chmod(self.path, 0o600)
         except OSError:  # pragma: no cover - platform dependent
@@ -542,6 +762,110 @@ class ChatStore:
             "WHERE tenant_id IS NULL OR tenant_id = ''",
             (OWNER_TENANT_ID,),
         )
+
+    def _migrate_message_order(self) -> None:
+        """Add and backfill the durable per-thread message ordinal.
+
+        ``messages.id`` is a random key and ``rowid`` may be rewritten by
+        ``VACUUM``, so neither can order two messages written in one clock
+        tick. ``thread_seq`` is a per-thread counter assigned at insert; it is
+        ordinary column data, so it survives VACUUM, WAL checkpoints, and a
+        reopen, and it stays the original user turn's ordinal when a retry
+        reuses that user message.
+
+        A database written before this column existed is upgraded here, once:
+        the backfill prefers the ``message_created`` event for each message,
+        because that event was appended in the same transaction as the insert
+        and its per-thread ``seq`` *is* the insertion order this ordinal
+        preserves. A row without such an event (a fixture written around the
+        service, or an ancient database) falls back to ``created_at`` and then
+        rowid, the only evidence left for it. Rowid is read once, during this
+        migration, and never again.
+
+        This is a one-time pass whose cost is bounded by the database size, not
+        by a turn: ``ALTER``, backfill, and index commit in one transaction, so
+        a failure leaves the old schema untouched, and an already-migrated
+        database takes no write lock. Rows written later with a NULL ordinal — a
+        downgraded writer, or a raw insert — are not reconstructed by any read
+        (see :meth:`history_pairs`); nothing silently renumbers them.
+        """
+
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(messages)")
+        }
+        indexes = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA index_list(messages)")
+        }
+        if "thread_seq" not in columns or "messages_thread_seq" not in indexes:
+            with self.transaction():
+                # Re-read inside the write transaction: another process on the
+                # same file may have migrated between the check and this lock.
+                columns = {
+                    str(row["name"])
+                    for row in self._conn.execute("PRAGMA table_info(messages)")
+                }
+                if "thread_seq" not in columns:
+                    self._conn.execute(
+                        "ALTER TABLE messages ADD COLUMN thread_seq INTEGER"
+                    )
+                    self._backfill_message_order()
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS messages_thread_seq "
+                    "ON messages (thread_id, thread_seq)"
+                )
+
+    def _backfill_message_order(self) -> None:
+        """Number the existing messages of every thread, oldest first."""
+
+        thread_ids = [
+            str(row["thread_id"])
+            for row in self._conn.execute(
+                "SELECT DISTINCT thread_id FROM messages"
+            ).fetchall()
+        ]
+        for thread_id in thread_ids:
+            published: dict[str, int] = {}
+            for row in self._conn.execute(
+                "SELECT seq, payload_json FROM events "
+                "WHERE thread_id = ? AND type = 'message_created'",
+                (thread_id,),
+            ).fetchall():
+                payload = _load(row["payload_json"], {})
+                message = (
+                    payload.get("message") if isinstance(payload, dict) else None
+                )
+                message_id = (
+                    message.get("id") if isinstance(message, dict) else None
+                )
+                if isinstance(message_id, str):
+                    published.setdefault(message_id, int(row["seq"]))
+            ids = [
+                str(row["id"])
+                for row in self._conn.execute(
+                    "SELECT id FROM messages WHERE thread_id = ? "
+                    "ORDER BY created_at, rowid",
+                    (thread_id,),
+                ).fetchall()
+            ]
+            # Published rows by their event order; anything unpublished keeps
+            # the created_at/rowid order at the end of the thread.
+            ordered = sorted(
+                enumerate(ids),
+                key=lambda item: (
+                    item[1] not in published,
+                    published.get(item[1], 0),
+                    item[0],
+                ),
+            )
+            self._conn.executemany(
+                "UPDATE messages SET thread_seq = ? WHERE id = ?",
+                [
+                    (index, message_id)
+                    for index, (_position, message_id) in enumerate(ordered, 1)
+                ],
+            )
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -804,10 +1128,27 @@ class ChatStore:
         message_id = message_id or new_id("msg")
         now = self._now_iso()
         with self.transaction():
+            thread_seq = int(
+                self._conn.execute(
+                    "SELECT COALESCE(MAX(thread_seq), 0) + 1 AS next "
+                    "FROM messages WHERE thread_id = ?",
+                    (thread_id,),
+                ).fetchone()["next"]
+            )
             self._conn.execute(
                 "INSERT INTO messages (id, thread_id, turn_id, role, status, "
-                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (message_id, thread_id, turn_id, role, status, now, now),
+                "created_at, updated_at, thread_seq) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    message_id,
+                    thread_id,
+                    turn_id,
+                    role,
+                    status,
+                    now,
+                    now,
+                    thread_seq,
+                ),
             )
             self._write_blocks(message_id, blocks)
         return self.get_message(message_id)  # type: ignore[return-value]
@@ -919,6 +1260,204 @@ class ChatStore:
         rows = rows[:limit]
         messages = [self._message_record(row) for row in reversed(rows)]
         return messages, has_more
+
+    # -- prompt history ----------------------------------------------------
+
+    def history_pairs(
+        self,
+        thread_id: str,
+        *,
+        user_message_id: str,
+        tenant_id: str = OWNER_TENANT_ID,
+    ) -> list[dict[str, Any]] | None:
+        """The bounded, oldest-first suffix of completed prior pairs.
+
+        A pair is one ``user`` message and the ``assistant`` message of the
+        same finished turn, in the same live thread of the same tenant, ordered
+        by the *original* user message's ``thread_seq``. Selection is
+        newest-first so the byte budget keeps the most recent context; the
+        return value is oldest-first, ready to prepend to a new prompt.
+
+        Only exact ``text`` blocks are read: tool calls, approvals,
+        attachments, cards, sources, and every other block kind are never
+        materialized, and no public message snapshot is rebuilt here. A pair
+        that cannot be reconstructed exactly (a rejected or oversized text
+        block, a malformed or non-UTF-8 payload, an empty side) is a boundary:
+        it and everything older than it are dropped rather than submitting a
+        partial or unpaired message.
+
+        The search is bounded before eligibility: only the newest
+        ``HISTORY_CANDIDATE_LIMIT`` user messages before the anchor are
+        considered, so a thread full of failed turns does not make this read
+        scan the whole conversation. Older valid pairs beyond that window are
+        deliberately not recovered.
+
+        A row whose ``thread_seq`` is NULL — written by a build that predates
+        the column, or by a downgraded writer after it — is not reconstructable
+        and is excluded (as an anchor it makes the whole read ``None``). No
+        order is invented for it; a future backfill would have to assign one
+        explicitly.
+
+        ``None`` means the anchor itself is unusable — unknown message, not a
+        user message, no turn claims it, another tenant's thread, a deleted
+        thread, or an ordinal-less row. It is never a fallback to the thread's
+        full history; ``[]`` is the answer for a usable anchor with no prior
+        pairs. The read never writes: it copies a bounded raw window under the
+        lock, closes the statement, and decodes outside it so no JSON work
+        happens while writers wait.
+        """
+
+        row_limit = HISTORY_ROW_LIMIT
+        with self._lock:
+            cursor = self._conn.execute(
+                _HISTORY_SQL,
+                {
+                    "anchor_id": user_message_id,
+                    "thread_id": thread_id,
+                    "tenant_id": tenant_id,
+                    "candidate_limit": HISTORY_CANDIDATE_LIMIT,
+                    "block_bytes": HISTORY_BLOCK_BYTES,
+                    "row_limit_plus_one": row_limit + 1,
+                },
+            )
+            raw: list[tuple[Any, ...]] = []
+            read_chars = 0
+            char_cut = False
+            try:
+                for row in cursor:
+                    payload = row["payload_json"]
+                    if payload is not None:
+                        read_chars += len(payload)
+                        if read_chars > HISTORY_READ_CHARS:
+                            # The row that crossed the bound is not copied, and
+                            # the pair it belonged to may now be incomplete.
+                            char_cut = True
+                            break
+                    raw.append(
+                        (
+                            row["turn_id"],
+                            row["user_message_id"],
+                            row["assistant_message_id"],
+                            row["user_seq"],
+                            row["is_assistant"],
+                            row["block_index"],
+                            row["payload_json"],
+                            row["rejected"],
+                        )
+                    )
+            finally:
+                # A reader that stopped at a ceiling must release its statement
+                # before the shared connection is handed to a writer.
+                cursor.close()
+
+        # Fetching one extra row distinguishes "the statement ended exactly at
+        # the limit with a complete pair" from "the stream was cut mid-pair".
+        overflow = len(raw) > row_limit
+        extra = raw[row_limit] if overflow else None
+        window = raw[:row_limit]
+
+        anchor_seen = False
+        groups: list[dict[str, Any]] = []
+        first_at_seq: dict[Any, int] = {}
+        duplicate_cut: int | None = None
+        for (
+            turn_id,
+            pair_user_id,
+            pair_assistant_id,
+            user_seq,
+            is_assistant,
+            block_index,
+            payload,
+            rejected,
+        ) in window:
+            if turn_id is None:
+                anchor_seen = True
+                continue
+            if not groups or pair_user_id != groups[-1]["user_message_id"]:
+                if user_seq in first_at_seq:
+                    # Two user messages share one ordinal (only a damaged row
+                    # can): the chronology is unknown from the first of them
+                    # back, so nothing at or older than that ordinal is used.
+                    duplicate_cut = first_at_seq[user_seq]
+                    break
+                first_at_seq[user_seq] = len(groups)
+                groups.append(
+                    {
+                        "turn_id": turn_id,
+                        "user_message_id": pair_user_id,
+                        "assistant_message_id": pair_assistant_id,
+                        "user_parts": [],
+                        "assistant_parts": [],
+                        "blocks": 0,
+                        "readable": True,
+                    }
+                )
+            group = groups[-1]
+            if block_index is None:
+                continue
+            if rejected:
+                # An oversized, non-TEXT or corrupt stored block: the pair
+                # cannot be reconstructed, and its readable siblings must not
+                # be used.
+                group["readable"] = False
+                continue
+            text = _history_text_block(payload)
+            if text is None:
+                group["readable"] = False
+                continue
+            group["blocks"] += 1
+            if group["blocks"] > HISTORY_PAIR_BLOCK_LIMIT:
+                group["readable"] = False
+                continue
+            if is_assistant:
+                group["assistant_parts"].append(text)
+            else:
+                group["user_parts"].append(text)
+
+        if duplicate_cut is not None:
+            groups = groups[:duplicate_cut]
+        if char_cut and groups:
+            groups.pop()
+        if overflow and extra is not None and groups:
+            # Only the pair the extra row belongs to is provably incomplete.
+            if extra[1] == groups[-1]["user_message_id"]:
+                groups.pop()
+
+        selected: list[dict[str, Any]] = []
+        remaining = HISTORY_BYTE_BUDGET
+        for group in groups:
+            if not group["readable"]:
+                break
+            user_text = "\n\n".join(group["user_parts"])
+            assistant_text = "\n\n".join(group["assistant_parts"])
+            if not user_text.strip() or not assistant_text.strip():
+                break
+            size = len(user_text.encode("utf-8")) + len(
+                assistant_text.encode("utf-8")
+            )
+            if size > remaining:
+                break
+            selected.append(
+                {
+                    "turn_id": group["turn_id"],
+                    "user_message_id": group["user_message_id"],
+                    "assistant_message_id": group["assistant_message_id"],
+                    "user_text": user_text,
+                    "assistant_text": assistant_text,
+                    # The exact stored block texts with no projection separator,
+                    # so a known-value scan also sees a value split across two
+                    # blocks by an interleaved card.
+                    "seam_text": "".join(
+                        group["user_parts"] + group["assistant_parts"]
+                    ),
+                }
+            )
+            remaining -= size
+            if len(selected) >= HISTORY_PAIR_LIMIT:
+                break
+        if not anchor_seen:
+            return None
+        return list(reversed(selected))
 
     # -- turns -------------------------------------------------------------
 

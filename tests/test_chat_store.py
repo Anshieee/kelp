@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Sequence
 
 import pytest
 
-from chat.store import ChatStore
+from chat.store import ChatStore, new_id
 from openshell.audit import AuditLog
 
 
@@ -630,5 +632,1434 @@ def test_share_sweep_does_not_match_a_cross_tenant_parent(tmp_path: Path) -> Non
 
         assert report["shares"] == 1
         assert store.share_get_any(token_hash) is None
+    finally:
+        store.close()
+
+
+# -- prompt history --------------------------------------------------------
+
+
+def _add_pair(
+    store: ChatStore,
+    thread_id: str,
+    *,
+    user_text: str,
+    assistant_text: str,
+    user_blocks: Sequence[dict[str, Any]] | None = None,
+    assistant_blocks: Sequence[dict[str, Any]] | None = None,
+    reason: str = "stop",
+    user_status: str = "complete",
+    assistant_status: str = "complete",
+    superseded_by: str | None = None,
+    finished: bool = True,
+) -> dict[str, str]:
+    """Persist one turn the way the service does, and return its ids."""
+
+    turn_id = new_id("turn")
+    user = store.create_message(
+        thread_id=thread_id,
+        turn_id=turn_id,
+        role="user",
+        status=user_status,
+        blocks=(
+            list(user_blocks)
+            if user_blocks is not None
+            else [{"type": "text", "text": user_text}]
+        ),
+    )
+    assistant = store.create_message(
+        thread_id=thread_id,
+        turn_id=turn_id,
+        role="assistant",
+        status=assistant_status,
+        blocks=(
+            list(assistant_blocks)
+            if assistant_blocks is not None
+            else ([{"type": "text", "text": assistant_text}] if assistant_text else [])
+        ),
+    )
+    store.create_turn(
+        thread_id=thread_id,
+        user_message_id=user["id"],
+        assistant_message_id=assistant["id"],
+        client_turn_id=None,
+        budget={},
+        turn_id=turn_id,
+    )
+    if superseded_by is not None:
+        store.update_message(assistant["id"], superseded_by=superseded_by)
+    if finished:
+        store.update_turn(turn_id, state="finished", reason=reason)
+    return {
+        "turn_id": turn_id,
+        "user_id": user["id"],
+        "assistant_id": assistant["id"],
+    }
+
+
+def _add_pending_turn(
+    store: ChatStore, thread_id: str, text: str = "current question"
+) -> dict[str, str]:
+    """The turn whose user message anchors a history read."""
+
+    turn_id = new_id("turn")
+    user = store.create_message(
+        thread_id=thread_id,
+        turn_id=turn_id,
+        role="user",
+        status="pending",
+        blocks=[{"type": "text", "text": text}],
+    )
+    assistant = store.create_message(
+        thread_id=thread_id, turn_id=turn_id, role="assistant", status="streaming"
+    )
+    store.create_turn(
+        thread_id=thread_id,
+        user_message_id=user["id"],
+        assistant_message_id=assistant["id"],
+        client_turn_id=None,
+        budget={},
+        turn_id=turn_id,
+    )
+    return {"turn_id": turn_id, "user_id": user["id"]}
+
+
+def _utf8_text(byte_count: int) -> str:
+    """Exactly ``byte_count`` UTF-8 bytes, using a three-byte character."""
+
+    head = "世" * (byte_count // 3)
+    return head + "a" * (byte_count - len(head.encode("utf-8")))
+
+
+def test_history_pairs_returns_the_recent_completed_suffix_oldest_first(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        turns = [
+            _add_pair(
+                store,
+                thread["id"],
+                user_text=f"q{index}",
+                assistant_text=f"a{index}",
+            )
+            for index in range(3)
+        ]
+        anchor = _add_pending_turn(store, thread["id"])
+
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+
+        assert pairs is not None
+        assert [pair["user_text"] for pair in pairs] == ["q0", "q1", "q2"]
+        assert [pair["assistant_text"] for pair in pairs] == ["a0", "a1", "a2"]
+        assert [pair["user_message_id"] for pair in pairs] == [
+            turn["user_id"] for turn in turns
+        ]
+        assert [pair["assistant_message_id"] for pair in pairs] == [
+            turn["assistant_id"] for turn in turns
+        ]
+        assert [pair["turn_id"] for pair in pairs] == [
+            turn["turn_id"] for turn in turns
+        ]
+        assert anchor["user_id"] not in [
+            pair["user_message_id"] for pair in pairs
+        ]
+    finally:
+        store.close()
+
+
+def test_history_pairs_requires_a_verified_anchor_in_the_same_scope(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        other = store.create_thread()
+        first = _add_pair(store, thread["id"], user_text="q0", assistant_text="a0")
+        _add_pair(store, other["id"], user_text="other q", assistant_text="other a")
+        anchor = _add_pending_turn(store, thread["id"])
+
+        # The anchor must exist, be a user message, carry a turn, and belong to
+        # this tenant's live thread. Anything else resolves no history at all.
+        assert store.history_pairs(thread["id"], user_message_id="msg_missing") is None
+        assert (
+            store.history_pairs(thread["id"], user_message_id=first["assistant_id"])
+            is None
+        )
+        assert (
+            store.history_pairs(other["id"], user_message_id=anchor["user_id"])
+            is None
+        )
+        assert (
+            store.history_pairs(
+                thread["id"], user_message_id=anchor["user_id"], tenant_id="acme"
+            )
+            is None
+        )
+        loose = store.create_message(
+            thread_id=thread["id"],
+            turn_id="turn_loose",
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "no turn"}],
+        )
+        assert store.history_pairs(thread["id"], user_message_id=loose["id"]) is None
+
+        # The same anchor on the live, correct scope still reads the suffix, so
+        # the empty answers above are the anchor check, not an empty thread.
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None and len(pairs) == 1
+
+        store.soft_delete_thread(thread["id"])
+        assert (
+            store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+            is None
+        )
+    finally:
+        store.close()
+
+
+def test_history_pairs_excludes_failed_superseded_and_in_flight_turns(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        kept = _add_pair(store, thread["id"], user_text="q0", assistant_text="a0")
+        for reason in ("error", "cancelled", "interrupted", "budget", "bogus"):
+            _add_pair(
+                store,
+                thread["id"],
+                user_text=f"{reason} q",
+                assistant_text=f"{reason} a",
+                reason=reason,
+            )
+        _add_pair(
+            store,
+            thread["id"],
+            user_text="superseded q",
+            assistant_text="superseded a",
+            superseded_by="turn_replacement",
+        )
+        _add_pair(
+            store,
+            thread["id"],
+            user_text="streaming q",
+            assistant_text="streaming a",
+            assistant_status="streaming",
+        )
+        _add_pair(
+            store,
+            thread["id"],
+            user_text="pending q",
+            assistant_text="pending a",
+            user_status="pending",
+        )
+        _add_pair(
+            store,
+            thread["id"],
+            user_text="queued q",
+            assistant_text="queued a",
+            finished=False,
+        )
+        anchor = _add_pending_turn(store, thread["id"])
+
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+
+        assert pairs is not None
+        assert [pair["user_message_id"] for pair in pairs] == [kept["user_id"]]
+        assert [pair["assistant_text"] for pair in pairs] == ["a0"]
+    finally:
+        store.close()
+
+
+def test_history_pairs_orders_equal_timestamps_by_original_user_insertion(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        turns = [
+            _add_pair(
+                store,
+                thread["id"],
+                user_text=f"q{index}",
+                assistant_text=f"a{index}",
+            )
+            for index in range(3)
+        ]
+        anchor = _add_pending_turn(store, thread["id"])
+        # A frozen clock writes one timestamp for every row: only the durable
+        # per-thread ordinal can order them.
+        stamp = "2026-01-01T00:00:00Z"
+        store._conn.execute(  # noqa: SLF001 - forcing the tie the test is about
+            "UPDATE messages SET created_at = ?", (stamp,)
+        )
+        store._conn.execute(  # noqa: SLF001
+            "UPDATE turns SET created_at = ?", (stamp,)
+        )
+
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None
+        assert [pair["user_text"] for pair in pairs] == ["q0", "q1", "q2"]
+
+        # Anchoring at the middle question keeps only what came before it,
+        # even though every row carries the same timestamp.
+        middle = store.history_pairs(
+            thread["id"], user_message_id=turns[1]["user_id"]
+        )
+        assert middle is not None
+        assert [pair["user_text"] for pair in middle] == ["q0"]
+    finally:
+        store.close()
+
+
+def test_history_pairs_reads_only_exact_text_blocks(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        turn = _add_pair(
+            store,
+            thread["id"],
+            user_text="question",
+            assistant_text="unused",
+            user_blocks=[
+                {
+                    "type": "attachment",
+                    "handle": "artifact:abcdefgh",
+                    "name": "private.pdf",
+                },
+                {"type": "text", "text": "question"},
+            ],
+            assistant_blocks=[
+                {
+                    "type": "tool_call",
+                    "call_id": "call_1",
+                    "tool": "web.search",
+                    "detail": {"arguments": {"query": "TOOL-ARGUMENT"}},
+                },
+                {"type": "text", "text": "first"},
+                {"type": "approval", "id": "apr_1", "title": "APPROVAL-CARD"},
+                {"type": "text", "text": "second"},
+            ],
+        )
+        anchor = _add_pending_turn(store, thread["id"])
+
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+
+        assert pairs is not None and len(pairs) == 1
+        assert pairs[0]["assistant_message_id"] == turn["assistant_id"]
+        assert pairs[0]["user_text"] == "question"
+        assert pairs[0]["assistant_text"] == "first\n\nsecond"
+        assert set(pairs[0]) == {
+            "turn_id",
+            "user_message_id",
+            "assistant_message_id",
+            "user_text",
+            "assistant_text",
+            "seam_text",
+        }
+        assert pairs[0]["seam_text"] == "questionfirstsecond"
+        dumped = json.dumps(pairs)
+        assert "TOOL-ARGUMENT" not in dumped
+        assert "artifact:" not in dumped
+        assert "APPROVAL-CARD" not in dumped
+    finally:
+        store.close()
+
+
+def test_history_pairs_bounds_pairs_and_utf8_bytes(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        many = store.create_thread()
+        for index in range(12):
+            _add_pair(
+                store,
+                many["id"],
+                user_text=f"q{index}",
+                assistant_text=f"a{index}",
+            )
+        anchor = _add_pending_turn(store, many["id"])
+        pairs = store.history_pairs(many["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None
+        assert len(pairs) == 8  # the named pair limit
+        assert [pair["user_text"] for pair in pairs] == [
+            f"q{index}" for index in range(4, 12)
+        ]
+
+        wide = store.create_thread()
+        texts = []
+        for index in range(8):
+            user_text = _utf8_text(2048)
+            assistant_text = _utf8_text(2048)
+            texts.append((user_text, assistant_text))
+            _add_pair(
+                store,
+                wide["id"],
+                user_text=user_text,
+                assistant_text=assistant_text,
+            )
+        wide_anchor = _add_pending_turn(store, wide["id"])
+        bounded = store.history_pairs(
+            wide["id"], user_message_id=wide_anchor["user_id"]
+        )
+        assert bounded is not None
+        # 8 pairs x 4096 bytes exceed 24 KiB; the newest 6 fit exactly.
+        assert len(bounded) == 6
+        assert [pair["user_text"] for pair in bounded] == [
+            text[0] for text in texts[2:]
+        ]
+        assert sum(
+            len(pair["user_text"].encode("utf-8"))
+            + len(pair["assistant_text"].encode("utf-8"))
+            for pair in bounded
+        ) == 24 * 1024
+    finally:
+        store.close()
+
+
+def test_history_pairs_treats_unreadable_pairs_as_a_boundary(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        malformed = store.create_thread()
+        _add_pair(store, malformed["id"], user_text="older", assistant_text="older a")
+        broken = _add_pair(
+            store, malformed["id"], user_text="readable", assistant_text="ignored"
+        )
+        store._conn.execute(  # noqa: SLF001 - a damaged historical payload
+            "UPDATE blocks SET payload_json = '{not json' "
+            "WHERE message_id = ? AND kind = 'text'",
+            (broken["assistant_id"],),
+        )
+        broken_anchor = _add_pending_turn(store, malformed["id"])
+        assert (
+            store.history_pairs(
+                malformed["id"], user_message_id=broken_anchor["user_id"]
+            )
+            == []
+        )
+
+        oversized = store.create_thread()
+        _add_pair(store, oversized["id"], user_text="older", assistant_text="older a")
+        huge = _add_pair(
+            store, oversized["id"], user_text="readable", assistant_text="unused"
+        )
+        store._conn.execute(  # noqa: SLF001 - a payload no reader should materialize
+            "UPDATE blocks SET payload_json = ? "
+            "WHERE message_id = ? AND kind = 'text'",
+            ("t" * (2 * 24 * 1024 + 1), huge["assistant_id"]),
+        )
+        huge_anchor = _add_pending_turn(store, oversized["id"])
+        assert (
+            store.history_pairs(
+                oversized["id"], user_message_id=huge_anchor["user_id"]
+            )
+            == []
+        )
+    finally:
+        store.close()
+
+
+def test_history_pairs_never_submits_a_pair_over_the_budget(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        _add_pair(store, thread["id"], user_text="older", assistant_text="older a")
+        _add_pair(
+            store,
+            thread["id"],
+            user_text="too long",
+            assistant_text="unused",
+            assistant_blocks=[
+                # Under the per-block read ceiling, over the 24 KiB pair budget.
+                {"type": "text", "text": "y" * 6000} for _index in range(5)
+            ],
+        )
+        anchor = _add_pending_turn(store, thread["id"])
+
+        # The newest pair does not fit and is not truncated; the older pair is
+        # not submitted on its own because that would break contiguity.
+        assert (
+            store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+            == []
+        )
+    finally:
+        store.close()
+
+
+def test_history_pairs_is_thread_and_tenant_scoped(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        own = store.create_thread()
+        sibling = store.create_thread()
+        foreign = store.create_thread(tenant_id="acme")
+        mine = _add_pair(store, own["id"], user_text="mine q", assistant_text="mine a")
+        _add_pair(
+            store, sibling["id"], user_text="sibling q", assistant_text="sibling a"
+        )
+        _add_pair(
+            store, foreign["id"], user_text="foreign q", assistant_text="foreign a"
+        )
+        anchor = _add_pending_turn(store, own["id"])
+
+        pairs = store.history_pairs(own["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None
+        assert [pair["user_message_id"] for pair in pairs] == [mine["user_id"]]
+
+        assert store.history_pairs(
+            own["id"], user_message_id=anchor["user_id"], tenant_id="acme"
+        ) is None
+        foreign_anchor = _add_pending_turn(store, foreign["id"])
+        foreign_pairs = store.history_pairs(
+            foreign["id"],
+            user_message_id=foreign_anchor["user_id"],
+            tenant_id="acme",
+        )
+        assert foreign_pairs is not None
+        assert [pair["user_text"] for pair in foreign_pairs] == ["foreign q"]
+        assert store.history_pairs(
+            foreign["id"], user_message_id=foreign_anchor["user_id"]
+        ) is None
+    finally:
+        store.close()
+
+
+def test_history_pairs_reads_without_mutating_the_store(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        for index in range(3):
+            _add_pair(
+                store,
+                thread["id"],
+                user_text=f"q{index}",
+                assistant_text=f"a{index}",
+            )
+        anchor = _add_pending_turn(store, thread["id"])
+
+        before_messages = store.list_messages(thread["id"])[0]
+        before_turns = [
+            store.get_turn(turn["id"])
+            for turn in store._conn.execute(  # noqa: SLF001
+                "SELECT id FROM turns WHERE thread_id = ?", (thread["id"],)
+            ).fetchall()
+        ]
+        before_events = store.events_after(thread["id"])
+
+        assert store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+
+        assert store.list_messages(thread["id"])[0] == before_messages
+        assert [
+            store.get_turn(turn["id"])
+            for turn in store._conn.execute(  # noqa: SLF001
+                "SELECT id FROM turns WHERE thread_id = ?", (thread["id"],)
+            ).fetchall()
+        ] == before_turns
+        assert store.events_after(thread["id"]) == before_events
+    finally:
+        store.close()
+
+
+# -- message order migration ----------------------------------------------
+
+_LEGACY_MESSAGES_SCHEMA = """
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    title_source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    superseded_by TEXT,
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    sources_total INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE events (
+    thread_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    PRIMARY KEY (thread_id, seq)
+);
+"""
+
+
+def _legacy_messages_database(
+    path: Path, published: dict[str, int] | None = None
+) -> None:
+    """A pre-``thread_seq`` database.
+
+    ``published`` maps a message id to the ``seq`` of its ``message_created``
+    event, which is the insertion order the migration must prefer.
+    """
+
+    connection = sqlite3.connect(path)
+    connection.executescript(_LEGACY_MESSAGES_SCHEMA)
+    connection.execute(
+        "INSERT INTO threads VALUES "
+        "('ses_legacy', 'old chat', 'user', '2026-01-01T00:00:00Z', "
+        "'2026-01-01T00:00:00Z', NULL)"
+    )
+    for index in range(3):
+        connection.execute(
+            "INSERT INTO messages VALUES (?, 'ses_legacy', 'turn_legacy', 'user', "
+            "'complete', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL, "
+            "'[]', 0)",
+            (f"msg_legacy_{index}",),
+        )
+    for message_id, seq in (published or {}).items():
+        connection.execute(
+            "INSERT INTO events VALUES ('ses_legacy', ?, 'message_created', ?, "
+            "'2026-01-01T00:00:00Z')",
+            (seq, json.dumps({"message": {"id": message_id}})),
+        )
+    connection.commit()
+    connection.close()
+
+
+def test_message_order_migration_prefers_the_published_event_order(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "chat.db"
+    # Every row shares one timestamp, and the published order contradicts both
+    # the id order and the insertion order of this fixture.
+    _legacy_messages_database(
+        path,
+        published={"msg_legacy_0": 5, "msg_legacy_1": 2, "msg_legacy_2": 9},
+    )
+
+    store = ChatStore(path)
+    try:
+        rows = store._conn.execute(  # noqa: SLF001 - the migrated column under test
+            "SELECT id, thread_seq FROM messages ORDER BY thread_seq"
+        ).fetchall()
+        assert [row["id"] for row in rows] == [
+            "msg_legacy_1",
+            "msg_legacy_0",
+            "msg_legacy_2",
+        ]
+        assert [row["thread_seq"] for row in rows] == [1, 2, 3]
+
+        # A message written after the migration continues the same counter,
+        # so old and new rows share one durable order.
+        fresh = store.create_message(
+            thread_id="ses_legacy",
+            turn_id="turn_new",
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "new"}],
+        )
+        assert store._conn.execute(  # noqa: SLF001
+            "SELECT thread_seq FROM messages WHERE id = ?", (fresh["id"],)
+        ).fetchone()[0] == 4
+    finally:
+        store.close()
+
+    reopened = ChatStore(path)
+    try:
+        rows = reopened._conn.execute(  # noqa: SLF001
+            "SELECT thread_seq FROM messages ORDER BY thread_seq"
+        ).fetchall()
+        assert [row["thread_seq"] for row in rows] == [1, 2, 3, 4]
+    finally:
+        reopened.close()
+
+
+def test_message_order_migration_falls_back_when_no_event_was_published(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "chat.db"
+    _legacy_messages_database(path)
+
+    store = ChatStore(path)
+    try:
+        rows = store._conn.execute(  # noqa: SLF001
+            "SELECT id, thread_seq FROM messages ORDER BY thread_seq"
+        ).fetchall()
+        assert [row["id"] for row in rows] == [
+            "msg_legacy_0",
+            "msg_legacy_1",
+            "msg_legacy_2",
+        ]
+        assert [row["thread_seq"] for row in rows] == [1, 2, 3]
+    finally:
+        store.close()
+
+
+def test_message_order_migration_rolls_back_and_leaves_the_old_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "chat.db"
+    store = ChatStore(path)
+    try:
+        thread = store.create_thread()
+        store.create_message(
+            thread_id=thread["id"],
+            turn_id="turn_1",
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "kept"}],
+        )
+    finally:
+        store.close()
+
+    connection = sqlite3.connect(path)
+    connection.execute("DROP INDEX IF EXISTS messages_thread_seq")
+    connection.execute("ALTER TABLE messages DROP COLUMN thread_seq")
+    connection.commit()
+    connection.close()
+
+    original = ChatStore._backfill_message_order
+
+    def boom(self: ChatStore) -> None:
+        raise RuntimeError("backfill failed")
+
+    monkeypatch.setattr(ChatStore, "_backfill_message_order", boom)
+    with pytest.raises(RuntimeError):
+        ChatStore(path)
+    monkeypatch.setattr(ChatStore, "_backfill_message_order", original)
+
+    connection = sqlite3.connect(path)
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(messages)")
+    }
+    kept = connection.execute("SELECT id, status FROM messages").fetchall()
+    connection.close()
+    assert "thread_seq" not in columns
+    assert len(kept) == 1
+
+    reopened = ChatStore(path)
+    try:
+        rows = reopened._conn.execute(  # noqa: SLF001
+            "SELECT id, thread_seq FROM messages"
+        ).fetchall()
+        assert [row["thread_seq"] for row in rows] == [1]
+    finally:
+        reopened.close()
+
+
+# -- history read bounds and strictness -----------------------------------
+
+
+def test_history_pairs_rejects_the_pair_when_a_text_block_is_over_the_ceiling(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        _add_pair(store, thread["id"], user_text="older", assistant_text="older a")
+        _add_pair(
+            store,
+            thread["id"],
+            user_text="readable",
+            assistant_text="unused",
+            assistant_blocks=[
+                {"type": "text", "text": "sibling"},
+                {"type": "text", "text": "y" * (2 * 24 * 1024 + 1)},
+            ],
+        )
+        anchor = _add_pending_turn(store, thread["id"])
+
+        # The oversized block is rejected, but the pair must not be replayed
+        # from its readable sibling: that would be a partial message.
+        assert (
+            store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+            == []
+        )
+    finally:
+        store.close()
+
+
+def test_history_pairs_treats_undecodable_blocks_as_a_boundary(
+    tmp_path: Path,
+) -> None:
+    """A stored payload that cannot become wire text stops the read."""
+
+    store, _clock = make_store(tmp_path)
+    try:
+        cases = {
+            # Valid JSON whose text is a lone surrogate: not UTF-8 encodable.
+            "surrogate": '{"type":"text","text":"\\ud800"}',
+            # Valid JSON, but far deeper than any legitimate block.
+            "nested": "[" * 22000 + "]" * 22000,
+            # Not JSON at all.
+            "garbage": "{not json",
+            # A stored type that is not text.
+            "wrong-type": '{"type":"tool_call","call_id":"call_1"}',
+            # A stored type the decoder cannot treat as a block.
+            "not-an-object": '"text"',
+        }
+        for label, payload in cases.items():
+            thread = store.create_thread()
+            _add_pair(
+                store, thread["id"], user_text="older", assistant_text="older a"
+            )
+            broken = _add_pair(
+                store,
+                thread["id"],
+                user_text="readable",
+                assistant_text="unused",
+            )
+            store._conn.execute(  # noqa: SLF001 - a damaged historical payload
+                "UPDATE blocks SET payload_json = ? "
+                "WHERE message_id = ? AND kind = 'text'",
+                (payload, broken["assistant_id"]),
+            )
+            # A non-text payload under the text kind is a boundary, and the
+            # helper must not raise for any of these shapes.
+            anchor = _add_pending_turn(store, thread["id"])
+            assert (
+                store.history_pairs(
+                    thread["id"], user_message_id=anchor["user_id"]
+                )
+                == []
+            ), label
+
+        thread = store.create_thread()
+        _add_pair(store, thread["id"], user_text="older", assistant_text="older a")
+        blob = _add_pair(
+            store, thread["id"], user_text="readable", assistant_text="unused"
+        )
+        store._conn.execute(  # noqa: SLF001 - a stored BLOB, not JSON text
+            "UPDATE blocks SET payload_json = CAST(x'00ff' AS BLOB) "
+            "WHERE message_id = ? AND kind = 'text'",
+            (blob["assistant_id"],),
+        )
+        anchor = _add_pending_turn(store, thread["id"])
+        assert (
+            store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+            == []
+        )
+    finally:
+        store.close()
+
+
+def test_history_text_block_treats_a_recursion_fault_as_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chat.store as chat_store
+
+    def boom(_payload: Any) -> Any:
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(chat_store.json, "loads", boom)
+    assert chat_store._history_text_block('{"type":"text","text":"ok"}') is None
+
+
+def test_history_pairs_uses_the_newest_assistant_ordinal_for_a_shared_user_message(
+    tmp_path: Path,
+) -> None:
+    """Two turns may claim one user message; the newest assistant wins.
+
+    The ids and timestamps are chosen so any id/created_at tie-break would pick
+    the older answer. ``thread_seq`` is the only ordering read.
+    """
+
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        user = store.create_message(
+            thread_id=thread["id"],
+            turn_id="turn_zzz",
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "shared question"}],
+            message_id="msg_shared",
+        )
+        old_assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id="turn_zzz",
+            role="assistant",
+            status="complete",
+            blocks=[{"type": "text", "text": "old answer"}],
+            message_id="msg_zzz_assistant",
+        )
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=user["id"],
+            assistant_message_id=old_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_zzz",
+        )
+        store.update_turn("turn_zzz", state="finished", reason="stop")
+        new_assistant = store.create_message(
+            thread_id=thread["id"],
+            turn_id="turn_aaa",
+            role="assistant",
+            status="complete",
+            blocks=[{"type": "text", "text": "new answer"}],
+            message_id="msg_aaa_assistant",
+        )
+        store.create_turn(
+            thread_id=thread["id"],
+            user_message_id=user["id"],
+            assistant_message_id=new_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_aaa",
+        )
+        store.update_turn("turn_aaa", state="finished", reason="stop")
+        anchor = _add_pending_turn(store, thread["id"])
+        store._conn.execute(  # noqa: SLF001 - forcing the tie the test is about
+            "UPDATE turns SET created_at = '2026-01-01T00:00:00Z'"
+        )
+        store._conn.execute(  # noqa: SLF001
+            "UPDATE messages SET created_at = '2026-01-01T00:00:00Z'"
+        )
+
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None
+        assert len(pairs) == 1
+        assert pairs[0]["assistant_message_id"] == "msg_aaa_assistant"
+        assert pairs[0]["assistant_text"] == "new answer"
+
+        # ``thread_seq`` is column data: a VACUUM that may rewrite rowids must
+        # not change the answer.
+        assert store.vacuum() is True
+        after = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+        assert after is not None and len(after) == 1
+        assert after[0]["assistant_text"] == "new answer"
+    finally:
+        store.close()
+
+
+def test_history_pairs_requires_turn_identity_and_keeps_a_retry_user_link(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        # A retry copies the original user link onto a new turn: it stays valid.
+        retried = store.create_thread()
+        user = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_original",
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "failed question"}],
+        )
+        failed_assistant = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_original",
+            role="assistant",
+            status="error",
+            blocks=[{"type": "text", "text": "failed answer"}],
+        )
+        store.create_turn(
+            thread_id=retried["id"],
+            user_message_id=user["id"],
+            assistant_message_id=failed_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_original",
+        )
+        store.update_turn("turn_original", state="finished", reason="error")
+        retry_assistant = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_retry",
+            role="assistant",
+            status="complete",
+            blocks=[{"type": "text", "text": "recovered answer"}],
+        )
+        store.create_turn(
+            thread_id=retried["id"],
+            user_message_id=user["id"],
+            assistant_message_id=retry_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_retry",
+        )
+        store.update_turn("turn_retry", state="finished", reason="stop")
+        store.update_message(failed_assistant["id"], superseded_by="turn_retry")
+        anchor = _add_pending_turn(store, retried["id"])
+        pairs = store.history_pairs(
+            retried["id"], user_message_id=anchor["user_id"]
+        )
+        assert pairs is not None and len(pairs) == 1
+        assert pairs[0]["assistant_text"] == "recovered answer"
+        assert pairs[0]["user_message_id"] == user["id"]
+
+        # An assistant message that does not belong to the turn it is joined to
+        # is not a pair.
+        broken = store.create_thread()
+        turn = _add_pair(store, broken["id"], user_text="q", assistant_text="a")
+        store._conn.execute(  # noqa: SLF001 - forged turn identity on the reply
+            "UPDATE messages SET turn_id = 'turn_other' WHERE id = ?",
+            (turn["assistant_id"],),
+        )
+        broken_anchor = _add_pending_turn(store, broken["id"])
+        assert (
+            store.history_pairs(
+                broken["id"], user_message_id=broken_anchor["user_id"]
+            )
+            == []
+        )
+
+        # A user message whose own turn was never in this thread is not the
+        # source of a pair.
+        orphan = store.create_thread()
+        orphaned = _add_pair(store, orphan["id"], user_text="q", assistant_text="a")
+        store._conn.execute(  # noqa: SLF001 - the original turn link is gone
+            "UPDATE messages SET turn_id = 'turn_absent' WHERE id = ?",
+            (orphaned["user_id"],),
+        )
+        orphan_anchor = _add_pending_turn(store, orphan["id"])
+        assert (
+            store.history_pairs(
+                orphan["id"], user_message_id=orphan_anchor["user_id"]
+            )
+            == []
+        )
+    finally:
+        store.close()
+
+
+def test_history_pairs_caps_the_candidate_window_before_eligibility(
+    tmp_path: Path,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        for index in range(5):
+            _add_pair(
+                store,
+                thread["id"],
+                user_text=f"kept {index}",
+                assistant_text=f"kept a{index}",
+            )
+        for index in range(20):
+            _add_pair(
+                store,
+                thread["id"],
+                user_text=f"failed {index}",
+                assistant_text=f"failed a{index}",
+                reason="error",
+            )
+        anchor = _add_pending_turn(store, thread["id"])
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None
+        assert [pair["user_text"] for pair in pairs] == [
+            f"kept {index}" for index in range(5)
+        ]
+
+        # The search window is bounded: when more than the window's worth of
+        # newer user messages are ineligible, older valid pairs are omitted
+        # rather than forcing an unbounded scan.
+        far = store.create_thread()
+        for index in range(8):
+            _add_pair(
+                store,
+                far["id"],
+                user_text=f"kept {index}",
+                assistant_text=f"kept a{index}",
+            )
+        for index in range(40):
+            _add_pair(
+                store,
+                far["id"],
+                user_text=f"failed {index}",
+                assistant_text=f"failed a{index}",
+                reason="error",
+            )
+        far_anchor = _add_pending_turn(store, far["id"])
+        assert (
+            store.history_pairs(
+                far["id"], user_message_id=far_anchor["user_id"]
+            )
+            == []
+        )
+    finally:
+        store.close()
+
+
+def test_history_pairs_does_not_truncate_when_the_row_limit_fits_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chat.store as chat_store
+
+    monkeypatch.setattr(chat_store, "HISTORY_ROW_LIMIT", 4)
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        _add_pair(store, thread["id"], user_text="q", assistant_text="a")
+        anchor = _add_pending_turn(store, thread["id"])
+        # Anchor row + marker + user block + assistant block == the limit.
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None and len(pairs) == 1
+        assert pairs[0]["user_text"] == "q"
+    finally:
+        store.close()
+
+
+def test_history_query_never_returns_oversized_block_bytes(tmp_path: Path) -> None:
+    """The read ceiling is applied inside SQLite, not by discarding the row."""
+
+    import chat.store as chat_store
+
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        _add_pair(store, thread["id"], user_text="q", assistant_text="unused")
+        pair = _add_pair(
+            store,
+            thread["id"],
+            user_text="q2",
+            assistant_text="unused",
+            assistant_blocks=[
+                {"type": "text", "text": "small"},
+                {"type": "text", "text": "y" * (2 * 24 * 1024 + 1)},
+            ],
+        )
+        anchor = _add_pending_turn(store, thread["id"])
+        rows = store._conn.execute(  # noqa: SLF001 - the bounded read itself
+            chat_store._HISTORY_SQL,
+            {
+                "anchor_id": anchor["user_id"],
+                "thread_id": thread["id"],
+                "tenant_id": "owner",
+                "candidate_limit": chat_store.HISTORY_CANDIDATE_LIMIT,
+                "block_bytes": chat_store.HISTORY_BLOCK_BYTES,
+                "row_limit_plus_one": chat_store.HISTORY_ROW_LIMIT + 1,
+            },
+        ).fetchall()
+        blocks = [
+            row
+            for row in rows
+            if row["turn_id"] == pair["turn_id"]
+            and row["block_index"] is not None
+            and row["is_assistant"] == 1
+        ]
+        assert len(blocks) == 2
+        assert blocks[0]["payload_json"] is not None
+        assert blocks[0]["rejected"] == 0
+        # The oversized row is present as metadata with no payload at all.
+        assert blocks[1]["payload_json"] is None
+        assert blocks[1]["rejected"] == 1
+    finally:
+        store.close()
+
+
+def test_history_pairs_requires_the_anchors_original_turn(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        # A legitimate retry anchor: the user row still points at the original
+        # turn, so the retried turn is a usable anchor (no prior pairs).
+        retried = store.create_thread()
+        user = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_original",
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "failed question"}],
+        )
+        failed_assistant = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_original",
+            role="assistant",
+            status="error",
+        )
+        store.create_turn(
+            thread_id=retried["id"],
+            user_message_id=user["id"],
+            assistant_message_id=failed_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_original",
+        )
+        store.update_turn("turn_original", state="finished", reason="error")
+        retry_assistant = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_retry",
+            role="assistant",
+            status="streaming",
+        )
+        store.create_turn(
+            thread_id=retried["id"],
+            user_message_id=user["id"],
+            assistant_message_id=retry_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_retry",
+        )
+        store.update_turn("turn_retry", state="running")
+        assert (
+            store.history_pairs(retried["id"], user_message_id=user["id"]) == []
+        )
+
+        # A forged anchor whose own turn lives in another thread is unusable.
+        thread = store.create_thread()
+        other = store.create_thread()
+        pair = _add_pair(store, thread["id"], user_text="q", assistant_text="a")
+        store._conn.execute(  # noqa: SLF001 - dangling original turn link
+            "UPDATE messages SET turn_id = 'turn_absent' WHERE id = ?",
+            (pair["user_id"],),
+        )
+        assert (
+            store.history_pairs(thread["id"], user_message_id=pair["user_id"])
+            is None
+        )
+        assert (
+            store.history_pairs(other["id"], user_message_id=pair["user_id"])
+            is None
+        )
+    finally:
+        store.close()
+
+
+# -- history: ordinal integrity and typed storage -------------------------
+
+
+def test_history_pairs_rejects_a_null_assistant_ordinal(tmp_path: Path) -> None:
+    """A mixed-version downgrade can leave an assistant without an ordinal."""
+
+    import chat.store as chat_store
+
+    store, _clock = make_store(tmp_path)
+    try:
+        # Sole turn: the NULL-ordinal assistant must not be replayed at all.
+        alone = store.create_thread()
+        only = _add_pair(store, alone["id"], user_text="q", assistant_text="a")
+        store._conn.execute(  # noqa: SLF001 - a downgraded writer's row
+            "UPDATE messages SET thread_seq = NULL WHERE id = ?",
+            (only["assistant_id"],),
+        )
+        assert store.history_pairs(alone["id"], user_message_id=only["user_id"]) == []
+
+        # A good same-user retry exists: the retry is authoritative, and the
+        # NULL-ordinal answer is never a pair beside it.
+        retried = store.create_thread()
+        user = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_null",
+            role="user",
+            status="complete",
+            blocks=[{"type": "text", "text": "question"}],
+        )
+        null_assistant = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_null",
+            role="assistant",
+            status="complete",
+            blocks=[{"type": "text", "text": "unknown chronology"}],
+        )
+        store.create_turn(
+            thread_id=retried["id"],
+            user_message_id=user["id"],
+            assistant_message_id=null_assistant["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_null",
+        )
+        store.update_turn("turn_null", state="finished", reason="stop")
+        good = store.create_message(
+            thread_id=retried["id"],
+            turn_id="turn_good",
+            role="assistant",
+            status="complete",
+            blocks=[{"type": "text", "text": "latest answer"}],
+        )
+        store.create_turn(
+            thread_id=retried["id"],
+            user_message_id=user["id"],
+            assistant_message_id=good["id"],
+            client_turn_id=None,
+            budget={},
+            turn_id="turn_good",
+        )
+        store.update_turn("turn_good", state="finished", reason="stop")
+        store._conn.execute(  # noqa: SLF001 - a downgraded writer's row
+            "UPDATE messages SET thread_seq = NULL WHERE id = ?",
+            (null_assistant["id"],),
+        )
+        anchor = _add_pending_turn(store, retried["id"])
+
+        pairs = store.history_pairs(
+            retried["id"], user_message_id=anchor["user_id"]
+        )
+        assert pairs is not None
+        assert [pair["assistant_message_id"] for pair in pairs] == [good["id"]]
+        assert [pair["assistant_text"] for pair in pairs] == ["latest answer"]
+
+        rows = store._conn.execute(  # noqa: SLF001 - the bounded read itself
+            chat_store._HISTORY_SQL,
+            {
+                "anchor_id": anchor["user_id"],
+                "thread_id": retried["id"],
+                "tenant_id": "owner",
+                "candidate_limit": chat_store.HISTORY_CANDIDATE_LIMIT,
+                "block_bytes": chat_store.HISTORY_BLOCK_BYTES,
+                "row_limit_plus_one": chat_store.HISTORY_ROW_LIMIT + 1,
+            },
+        ).fetchall()
+        assert null_assistant["id"] not in {
+            row["assistant_message_id"] for row in rows
+        }
+    finally:
+        store.close()
+
+
+def test_history_pairs_rejects_assistant_ordinals_outside_their_turn(
+    tmp_path: Path,
+) -> None:
+    """An answer must be after its own question and before the anchor."""
+
+    store, _clock = make_store(tmp_path)
+    try:
+        # (a) not strictly after the user message of the same pair.
+        same = store.create_thread()
+        pair = _add_pair(store, same["id"], user_text="q", assistant_text="a")
+        user_seq = store._conn.execute(  # noqa: SLF001
+            "SELECT thread_seq FROM messages WHERE id = ?", (pair["user_id"],)
+        ).fetchone()[0]
+        store._conn.execute(  # noqa: SLF001 - assistant not after its user
+            "UPDATE messages SET thread_seq = ? WHERE id = ?",
+            (user_seq, pair["assistant_id"]),
+        )
+        assert (
+            store.history_pairs(same["id"], user_message_id=pair["user_id"]) == []
+        )
+
+        # (b) at the anchor's ordinal, and (c) beyond it: a future answer.
+        for bump in (0, 1):
+            thread = store.create_thread()
+            seeded = _add_pair(
+                store, thread["id"], user_text="q", assistant_text="a"
+            )
+            anchor = _add_pending_turn(store, thread["id"])
+            anchor_seq = store._conn.execute(  # noqa: SLF001
+                "SELECT thread_seq FROM messages WHERE id = ?",
+                (anchor["user_id"],),
+            ).fetchone()[0]
+            store._conn.execute(  # noqa: SLF001 - assistant at/after the anchor
+                "UPDATE messages SET thread_seq = ? WHERE id = ?",
+                (anchor_seq + bump, seeded["assistant_id"]),
+            )
+            assert (
+                store.history_pairs(
+                    thread["id"], user_message_id=anchor["user_id"]
+                )
+                == []
+            )
+    finally:
+        store.close()
+
+
+def test_history_pairs_fails_closed_on_duplicate_user_ordinals(
+    tmp_path: Path,
+) -> None:
+    """Damaged duplicate ordinals cannot merge two turns into one pair."""
+
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        first = _add_pair(store, thread["id"], user_text="q_a", assistant_text="a_a")
+        second = _add_pair(store, thread["id"], user_text="q_b", assistant_text="a_b")
+        third = _add_pair(store, thread["id"], user_text="q_c", assistant_text="a_c")
+        first_seq = store._conn.execute(  # noqa: SLF001
+            "SELECT thread_seq FROM messages WHERE id = ?", (first["user_id"],)
+        ).fetchone()[0]
+        # Push the *later* pair down onto the earlier pair's ordinal so both
+        # pairs stay internally consistent (assistant after its own user) and
+        # only the duplicate ordinal is damaged.
+        store._conn.execute(  # noqa: SLF001 - two user rows on one ordinal
+            "UPDATE messages SET thread_seq = ? WHERE id = ?",
+            (first_seq, second["user_id"]),
+        )
+        anchor = _add_pending_turn(store, thread["id"])
+
+        pairs = store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+        assert pairs is not None
+        # Only the newer pair with a unique ordinal survives; the duplicated
+        # ordinal and everything older are a boundary.
+        assert [(pair["user_text"], pair["assistant_text"]) for pair in pairs] == [
+            ("q_c", "a_c")
+        ]
+        assert [pair["user_message_id"] for pair in pairs] == [third["user_id"]]
+
+        # A duplicate at the newest ordinal leaves no history at all.
+        newest_dup = store.create_thread()
+        older = _add_pair(
+            store, newest_dup["id"], user_text="q_x", assistant_text="a_x"
+        )
+        newest = _add_pair(
+            store, newest_dup["id"], user_text="q_y", assistant_text="a_y"
+        )
+        older_seq = store._conn.execute(  # noqa: SLF001
+            "SELECT thread_seq FROM messages WHERE id = ?", (older["user_id"],)
+        ).fetchone()[0]
+        store._conn.execute(  # noqa: SLF001
+            "UPDATE messages SET thread_seq = ? WHERE id = ?",
+            (older_seq, newest["user_id"]),
+        )
+        dup_anchor = _add_pending_turn(store, newest_dup["id"])
+        assert (
+            store.history_pairs(
+                newest_dup["id"], user_message_id=dup_anchor["user_id"]
+            )
+            == []
+        )
+    finally:
+        store.close()
+
+
+def test_history_pairs_rejects_valid_json_stored_as_a_blob(tmp_path: Path) -> None:
+    """The text boundary is the stored type, not whether the bytes parse."""
+
+    import chat.store as chat_store
+
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        pair = _add_pair(store, thread["id"], user_text="q", assistant_text="unused")
+        store._conn.execute(  # noqa: SLF001 - valid JSON, wrong storage class
+            "UPDATE blocks SET payload_json = CAST(? AS BLOB) "
+            "WHERE message_id = ? AND kind = 'text'",
+            (b'{"type":"text","text":"blob text"}', pair["assistant_id"]),
+        )
+        stored = store._conn.execute(  # noqa: SLF001
+            "SELECT typeof(payload_json) AS kind FROM blocks "
+            "WHERE message_id = ? AND kind = 'text'",
+            (pair["assistant_id"],),
+        ).fetchone()["kind"]
+        assert stored == "blob"
+
+        anchor = _add_pending_turn(store, thread["id"])
+        assert (
+            store.history_pairs(thread["id"], user_message_id=anchor["user_id"])
+            == []
+        )
+
+        rows = store._conn.execute(  # noqa: SLF001 - the bounded read itself
+            chat_store._HISTORY_SQL,
+            {
+                "anchor_id": anchor["user_id"],
+                "thread_id": thread["id"],
+                "tenant_id": "owner",
+                "candidate_limit": chat_store.HISTORY_CANDIDATE_LIMIT,
+                "block_bytes": chat_store.HISTORY_BLOCK_BYTES,
+                "row_limit_plus_one": chat_store.HISTORY_ROW_LIMIT + 1,
+            },
+        ).fetchall()
+        blocks = [
+            row
+            for row in rows
+            if row["turn_id"] == pair["turn_id"]
+            and row["is_assistant"] == 1
+            and row["block_index"] is not None
+        ]
+        assert len(blocks) == 1
+        assert blocks[0]["payload_json"] is None
+        assert blocks[0]["rejected"] == 1
     finally:
         store.close()

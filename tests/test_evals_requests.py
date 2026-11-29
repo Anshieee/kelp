@@ -218,30 +218,19 @@ class TestOfflineRunsObserveRequests:
         assert result["passed"] is True
 
     def test_history_check_is_opt_in_through_the_expect_block(self, tmp_path: Path) -> None:
-        plain = _run(_TASKS["EV-023"], tmp_path / "a")
+        task = copy.deepcopy(_TASKS["EV-023"])
+        task["expect"].pop("history_in_request")
+        plain = _run(task, tmp_path / "a")
         assert "history_sent" not in _checks(plain)
 
-        task = copy.deepcopy(_TASKS["EV-023"])
-        task["expect"]["history_in_request"] = True
-        opted = _run(task, tmp_path / "b")
+        opted = _run(_TASKS["EV-023"], tmp_path / "b")
         assert "history_sent" in _checks(opted)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "ChatService._run_turn sends only the current user text to the model; "
-            "docs/CHAT_SPEC.md section 1 leaves prompt assembly to a later slice. "
-            "Remove this marker, and set expect.history_in_request in EV-023, when "
-            "the service starts sending history."
-        ),
-    )
     def test_the_real_service_sends_history_on_the_second_turn(self, tmp_path: Path) -> None:
-        task = copy.deepcopy(_TASKS["EV-023"])
-        task["expect"]["history_in_request"] = True
+        result = _run(_TASKS["EV-023"], tmp_path)
 
-        checks = _checks(_run(task, tmp_path))
-
-        assert checks["history_sent"]["ok"] is True
+        assert _checks(result)["history_sent"]["ok"] is True
+        assert result["passed"] is True
 
     def test_resume_retry_checks_the_retried_request_carries_the_prompt(self, tmp_path: Path) -> None:
         result = _run(_TASKS["EV-022"], tmp_path)
@@ -339,33 +328,36 @@ class TestDamagedRequestsFailTheGate:
     ) -> None:
         """With history opted in, a request that omits the first turn is caught."""
 
-        task = copy.deepcopy(_TASKS["EV-023"])
-        task["expect"]["history_in_request"] = True
+        def edit(request: ChatRequest) -> ChatRequest:
+            # The first request already contains exactly its current user prompt.
+            return dataclasses.replace(request, messages=request.messages[-1:])
 
-        check = _checks(_run(task, tmp_path))["history_sent"]
+        _patch_provider(monkeypatch, edit)
+        result = _run(_TASKS["EV-023"], tmp_path)
+        checks = _checks(result)
 
-        assert check["ok"] is False
-        assert "prompt" in check["detail"]
+        assert checks["history_sent"]["ok"] is False
+        assert "prompt" in checks["history_sent"]["detail"]
+        assert checks["followup_sent_last"]["ok"] is True
+        assert result["passed"] is False
 
     def test_history_check_passes_when_a_wrapper_supplies_history(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Proves the opt-in check can pass: a provider that prepends history."""
+        """Proves the check observes the first pair at the provider boundary."""
 
         def edit(request: ChatRequest) -> ChatRequest:
-            if len(request.messages) == 1 and "What is my name?" in str(request.messages[0]):
+            current = request.messages[-1]
+            if current.get("content") == _TASKS["EV-023"]["followup"]:
                 history = [
                     {"role": "user", "content": "My name is Ada."},
                     {"role": "assistant", "content": "Hello Ada."},
                 ]
-                return dataclasses.replace(request, messages=[*history, *request.messages])
+                return dataclasses.replace(request, messages=[*history, current])
             return request
 
         _patch_provider(monkeypatch, edit)
-        task = copy.deepcopy(_TASKS["EV-023"])
-        task["expect"]["history_in_request"] = True
-
-        checks = _checks(_run(task, tmp_path))
+        checks = _checks(_run(_TASKS["EV-023"], tmp_path))
 
         assert checks["history_sent"]["ok"] is True
         assert checks["followup_sent_last"]["ok"] is True

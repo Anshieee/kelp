@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
@@ -1398,12 +1399,16 @@ class ChatService:
                 now_fn=self._now,
             )
             token = self._cancel.get(turn_id)
+            # The model sees the bounded suffix of this thread's completed
+            # pairs, then exactly one copy of the current user text.
+            messages = self._history_messages(state)
+            messages.append({"role": "user", "content": text})
             # ``aclosing`` makes the ``break`` below close the generator here,
             # in this task and request context, so the loop's cancelled-usage
             # record is written now instead of by the asyncgen finalizer later.
             async with contextlib.aclosing(
                 loop.run_turn(
-                    [{"role": "user", "content": text}],
+                    messages,
                     tools=self._tools,
                     turn_id=turn_id,
                     session_id=state.thread_id,
@@ -1471,6 +1476,64 @@ class ChatService:
                 state.thread_id, tenant_id=state.tenant.tenant_id
             )
             self.bus.publish(state.thread_id)
+
+    def _history_messages(self, state: _TurnState) -> list[dict[str, Any]]:
+        """The bounded prior conversation, oldest first, before the current text.
+
+        The store returns a verified, tenant-scoped suffix of completed pairs
+        for this thread, ordered by the original user message, so a retry
+        replays the context of its question and never its own failed reply.
+        Only each pair's exact text blocks are serialized: tool arguments,
+        cards, attachments, and sources are never part of the prompt.
+
+        Scheduled firings stay current-only. A proactive run acts on the
+        ``scheduler`` surface (``ProactiveRunner._tenant_context``), reuses one
+        dedicated thread per schedule, and must not accumulate unattended
+        prompt history, so its turns get no prior pairs at all.
+
+        A pair whose text carries a configured known secret value is dropped
+        together with every older pair. The scan covers the wire projection and
+        the exact no-separator concatenation of the stored blocks, so a value
+        split across two text blocks around a tool card cannot slip through.
+        That bounded policy is the only guarantee offered: an arbitrary or
+        rotated credential this process was never configured with, or a value
+        obfuscated with whitespace the projection preserves, is not detectable.
+        A scoped storage or decode fault degrades to no history instead of
+        failing the turn.
+        """
+
+        if state.tenant.surface == "scheduler":
+            return []
+        try:
+            pairs = self.store.history_pairs(
+                state.thread_id,
+                user_message_id=state.user_id,
+                tenant_id=state.tenant.tenant_id,
+            )
+        except (sqlite3.Error, ValueError, TypeError, RecursionError):
+            log(
+                "history_unavailable",
+                thread_id=state.thread_id,
+                status="error",
+                count=0,
+            )
+            return []
+        if not pairs:
+            return []
+        newest_offending = -1
+        for index, pair in enumerate(pairs):
+            if any(
+                secret in pair["user_text"]
+                or secret in pair["assistant_text"]
+                or secret in pair["seam_text"]
+                for secret in self._secret_values
+            ):
+                newest_offending = index
+        messages: list[dict[str, Any]] = []
+        for pair in pairs[newest_offending + 1 :]:
+            messages.append({"role": "user", "content": pair["user_text"]})
+            messages.append({"role": "assistant", "content": pair["assistant_text"]})
+        return messages
 
     def _tenant_workspace(self, tenant_id: str) -> str | None:
         """Tool file scope for one tenant; the owner keeps the configured root.

@@ -712,8 +712,7 @@ async def run_multi_turn_two(ctx: ScenarioContext) -> Observation:
     )
     ok, detail = check_followup_last(_sent_requests(ctx), str(ctx.task.get("followup") or ""))
     obs.add("followup_sent_last", ok, detail)
-    # The conversation service does not assemble model context from stored
-    # history yet (docs/CHAT_SPEC.md section 1), so this stays opt-in per task.
+    # Inspect actual provider requests for tasks that require stored context.
     if expect.get("history_in_request") is True:
         ok, detail = check_history(_sent_requests(ctx), str(ctx.task["prompt"]), first_text)
         obs.add("history_sent", ok, detail)

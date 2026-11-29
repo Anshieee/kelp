@@ -56,22 +56,26 @@ through one of these rows.
 
 | Recipient id | Host | What is sent | When | Credential | Wired today? |
 |---|---|---|---|---|---|
-| `openrouter` | `openrouter.ai` | The full model request: system prompt, every message in the thread context (user text, assistant text, tool results), the tool schemas, model name, and sampling settings. Document text and quoted excerpts appear inside those messages once a document tool has read them | Every assistant turn | `KELP_PROVIDER_API_KEY` (bearer header) | **Yes**, when the base URL is `https://openrouter.ai/api/v1` — the only content-bearing egress |
+| `openrouter` | `openrouter.ai` | The model request: system prompt, current user text, eligible prior same-thread text on interactive turns, current-turn assistant and eligible tool output on continuation, tool schemas, model name, and sampling settings. Document text and quoted excerpts can appear after an authorized document read | Every assistant turn using this provider | `KELP_PROVIDER_API_KEY` (bearer header) | **Yes**, when the base URL is `https://openrouter.ai/api/v1` |
 | `tavily` | `api.tavily.com` | The search query string, plus the API key header | On a `web.search` call | `TAVILY_API_KEY` | **No** — handler raises `not_implemented` |
 | `github` | `api.github.com` | Repository `Anshieee/kelp`, branch/commit metadata, file content, and pull-request title/body; bounded to the manifest's repo/host scope | Only after owner approval of a `github.write` request | `GITHUB_TOKEN` (bearer header) | **Yes**, after approval; the egress ledger records each request without content |
 | `stripe` | `api.stripe.com` | Customer id, payment-method id, amount, currency, description, idempotency key. Card numbers are typed into Stripe's own form and never reach this process | On a saved-card charge | `STRIPE_SECRET_KEY` | **No** — `HttpStripeGateway` is never constructed by `build_app` |
 | `razorpay` | `api.razorpay.com` | Order amount, currency, receipt (the local order id), a description of at most 200 characters with card numbers and keys masked, and an idempotency key; card ids, customer ids, and payment ids in the URL path or body for saved-card charges and for settlement re-reads. The key id and secret travel only in the `Authorization` header. Card numbers are typed on Razorpay's hosted page and never reach this process | On a hosted Checkout order, a saved-card charge, a card list or attach, and a settlement re-read | Key id + key secret (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`) | **Yes**, when both keys are set — `build_app` mounts the routes and `HttpRazorpayTransport` is built on the first payment call. Each call writes one `egress` row (`purpose = "payments.razorpay.<operation>"`, byte counts, outcome, status; no ids, amounts, or credentials). With no keys the routes answer `503 wallet_not_configured` and nothing is sent |
-| `unlisted` | whatever else `KELP_PROVIDER_BASE_URL` points at | Exactly what `openrouter` would receive: the whole transcript | Every turn, when the base URL is another host | `KELP_PROVIDER_API_KEY` | Yes, for any endpoint that is not `openrouter.ai` |
+| `unlisted` | whatever else `KELP_PROVIDER_BASE_URL` points at | The same model request shape as `openrouter`, including any selected conversation text | Every turn, when the base URL is another host | `KELP_PROVIDER_API_KEY` | Yes, for accepted endpoints other than `openrouter.ai` |
 
 Two consequences worth stating plainly:
 
-1. **The model provider sees the conversation.** That is the product: nothing on
-   this machine can answer without it. Attachments are read locally, but the text
-   the tools quote back travels inside the next model request. If a document must
-   not leave the machine, it must not be attached.
+1. **The model provider sees conversation text.** An interactive request can
+   resend up to eight completed text pairs, at most 24 KiB, from the authenticated
+   tenant's live thread. It does not reconstruct prior tool blocks or attachments,
+   but document quotes in displayed assistant text can recur with that text.
+   A configured exact credential value disqualifies the affected prior pair;
+   arbitrary pasted or rotated secrets are not detected by this check, and
+   existing stored messages are not changed. If a document's text must not
+   leave the machine, do not attach it.
 2. **`unlisted` is a real recipient, not a detail.** Choosing a base URL other
    than `openrouter.ai` (a gateway, a proxy, or a regional mirror) makes that
-   endpoint a recipient of the full transcript. The ledger records it under
+   endpoint a recipient of the model request. The ledger records it under
    `unlisted` so the choice is visible in the audit trail instead of being
    attributed to a host this repository documents.
 

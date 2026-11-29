@@ -68,12 +68,10 @@ fails the task:
 | `retry_request_prompt` | `resume_retry` | the retried request carries the original user prompt |
 | `history_sent` | `multi_turn_two` with `expect.history_in_request: true` | the second request contains the first user prompt and the first assistant answer |
 
-`history_sent` is **off in the shipped dataset**. `ChatService` currently sends
-only the current user text to the model on every turn, and prompt assembly from
-stored history is explicitly a later slice (`docs/CHAT_SPEC.md` section 1), so
-the check would fail today. The check exists and is tested; turn it on in
-`EV-023` when the service starts sending history. Until then the gate does not
-claim that earlier turns reach the model.
+`EV-023` enables `history_sent`. Its second provider request must include the
+first user prompt and the first assistant answer, and still end with the current
+user message. The check observes the real service's request; the recorded
+provider's answer alone does not establish that history was sent.
 
 ## Metrics and gates
 

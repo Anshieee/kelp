@@ -45,8 +45,8 @@ Out of scope (unchanged from the plan):
 - Approval inbox *as a separate screen*. The chat surface renders the same approval
   objects inline; the inbox (screen 5 in the design brief) is a later view over the same
   endpoints, and its contract is already adequate here (§7.5).
-- Prompt assembly, retrieval, and conversation compaction: the chat layer stores and
-  replays message history, but how history becomes model context is a separate slice.
+- Retrieval beyond the current thread and conversation compaction. Bounded
+  same-thread model context is specified separately in §5.6.
 - Model-authored UI. Every card is derived server-side from a typed envelope (§6, §8, §9).
 
 ### 1.1 Honest dependencies
@@ -395,6 +395,24 @@ in the prototype.
   After 45 s, show elapsed seconds. The server does not fake progress.
 
 ---
+
+### 5.6 Same-thread model context
+
+An interactive turn can send up to eight prior completed user/assistant text
+pairs from the authenticated tenant's live thread, then the current user text
+once. The prior pairs are ordered by the original user message's insertion
+sequence and limited to 24 KiB of decoded UTF-8 text in total. A retry uses the
+original user message as its anchor, not the time of the retry. Failed,
+in-flight, and superseded replies do not become history. An invalid anchor
+does not expose thread history.
+
+This is a bounded recent window, not a promise to replay every stored message.
+Only text blocks from both sides of a complete pair may enter the request.
+Historical tool calls and results, approvals, attachments, and source
+metadata are not reconstructed as model context. The service omits a pair
+with an exact configured credential value; it does not detect arbitrary
+secrets or rewrite stored content. Scheduled firings do not add prior pairs
+to the scheduled prompt. No API or SSE shape changes.
 
 ## 6. Tool-call cards
 

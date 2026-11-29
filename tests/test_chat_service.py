@@ -15,6 +15,7 @@ import pytest
 import chat.service as chat_service
 from chat import ArtifactError, ArtifactRegistry, ChatService, ChatStore, cards
 from chat.errors import ChatError as ChatErrorType
+from chat.store import new_id
 from chat.tenancy import TenantContext
 from chat.tool_projection import ToolProjection
 from kernel import CallableToolExecutor, TurnBudget
@@ -2608,6 +2609,560 @@ def test_scrub_values_are_redacted_but_never_supplied_to_skills(tmp_path: Path) 
             assert "[redacted]" in persisted
             assert tenant_value not in persisted
             assert tenant_value not in json.dumps(store.events_after(thread["id"]))
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+# -- bounded same-thread prompt history -----------------------------------
+
+
+class _SnapshotProvider(StubProvider):
+    """Records each request's messages exactly as they were sent.
+
+    ``ChatRequest.messages`` is the loop's live transcript list, so a request
+    object inspected after the turn would also show the assistant reply. This
+    provider copies the list when the request arrives.
+    """
+
+    def __init__(self, scripts: Sequence[Sequence[Any]]):
+        super().__init__(scripts)
+        self.sent: list[list[dict[str, Any]]] = []
+
+    async def stream(self, request: Any) -> Any:
+        self.sent.append([dict(message) for message in request.messages])
+        async for event in super().stream(request):
+            yield event
+
+
+def snapshot_service(
+    tmp_path: Path, scripts: Sequence[Sequence[Any]], **kwargs: Any
+) -> tuple[ChatService, ChatStore, _SnapshotProvider]:
+    store = ChatStore(tmp_path / "chat.db")
+    provider = _SnapshotProvider(scripts)
+    service = ChatService(store=store, provider=provider, model=MODEL, **kwargs)
+    return service, store, provider
+
+
+def seed_completed_pair(
+    store: ChatStore,
+    thread_id: str,
+    *,
+    user_text: str,
+    assistant_text: str,
+    user_blocks: Sequence[dict[str, Any]] | None = None,
+    assistant_blocks: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    """Persist one finished turn the way a completed send leaves it."""
+
+    turn_id = new_id("turn")
+    user = store.create_message(
+        thread_id=thread_id,
+        turn_id=turn_id,
+        role="user",
+        status="complete",
+        blocks=(
+            list(user_blocks)
+            if user_blocks is not None
+            else [{"type": "text", "text": user_text}]
+        ),
+    )
+    assistant = store.create_message(
+        thread_id=thread_id,
+        turn_id=turn_id,
+        role="assistant",
+        status="complete",
+        blocks=(
+            list(assistant_blocks)
+            if assistant_blocks is not None
+            else [{"type": "text", "text": assistant_text}]
+        ),
+    )
+    store.create_turn(
+        thread_id=thread_id,
+        user_message_id=user["id"],
+        assistant_message_id=assistant["id"],
+        client_turn_id=None,
+        budget={},
+        turn_id=turn_id,
+    )
+    store.update_turn(turn_id, state="finished", reason="stop")
+    return {
+        "turn_id": turn_id,
+        "user_id": user["id"],
+        "assistant_id": assistant["id"],
+    }
+
+
+def _wide_text(byte_count: int) -> str:
+    head = "世" * (byte_count // 3)
+    return head + "a" * (byte_count - len(head.encode("utf-8")))
+
+
+def test_first_turn_sends_only_the_current_user_text(tmp_path: Path) -> None:
+    service, store, provider = snapshot_service(tmp_path, [text_script("Hi")])
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            await send_and_wait(
+                service, thread["id"], "hello", client_turn_id="ct-history-1"
+            )
+
+            assert provider.sent == [[{"role": "user", "content": "hello"}]]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_second_turn_sends_the_prior_pair_once_before_the_question(
+    tmp_path: Path,
+) -> None:
+    service, store, provider = snapshot_service(
+        tmp_path, [text_script("Hello Ada."), text_script("You are Ada.")]
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            await send_and_wait(
+                service, thread["id"], "My name is Ada.", client_turn_id="ct-h-1"
+            )
+            await send_and_wait(
+                service, thread["id"], "What is my name?", client_turn_id="ct-h-2"
+            )
+
+            assert provider.sent[0] == [
+                {"role": "user", "content": "My name is Ada."}
+            ]
+            assert provider.sent[1] == [
+                {"role": "user", "content": "My name is Ada."},
+                {"role": "assistant", "content": "Hello Ada."},
+                {"role": "user", "content": "What is my name?"},
+            ]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_history_is_never_read_across_threads(tmp_path: Path) -> None:
+    service, store, provider = snapshot_service(
+        tmp_path,
+        [text_script("first"), text_script("second")],
+    )
+    try:
+        other = service.create_thread()
+        thread = service.create_thread()
+        seed_completed_pair(
+            store, other["id"], user_text="other q", assistant_text="other a"
+        )
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "q1", client_turn_id="ct-t-1")
+            await send_and_wait(service, thread["id"], "q2", client_turn_id="ct-t-2")
+
+            assert provider.sent[0] == [{"role": "user", "content": "q1"}]
+            assert provider.sent[1] == [
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": "first"},
+                {"role": "user", "content": "q2"},
+            ]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_failed_turns_are_not_offered_as_history(tmp_path: Path) -> None:
+    failing = [
+        TextDelta("par"),
+        ProviderFailure("provider_timeout", "timed out", retryable=True),
+    ]
+    service, store, provider = snapshot_service(
+        tmp_path, [text_script("first"), failing, text_script("third")]
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "q1", client_turn_id="ct-f-1")
+            failed = await send_and_wait(
+                service, thread["id"], "q2", client_turn_id="ct-f-2"
+            )
+            assert store.get_turn(failed["turn_id"])["reason"] == "error"
+            await send_and_wait(service, thread["id"], "q3", client_turn_id="ct-f-3")
+
+            assert provider.sent[2] == [
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": "first"},
+                {"role": "user", "content": "q3"},
+            ]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_retry_replays_history_before_the_original_question_once(
+    tmp_path: Path,
+) -> None:
+    failing = [
+        TextDelta("par"),
+        ProviderFailure("provider_timeout", "timed out", retryable=True),
+    ]
+    service, store, provider = snapshot_service(
+        tmp_path,
+        [
+            text_script("Hello Ada."),
+            failing,
+            text_script("You are Ada."),
+            text_script("Still Ada."),
+        ],
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            await send_and_wait(
+                service, thread["id"], "My name is Ada.", client_turn_id="ct-r-1"
+            )
+            failed = await send_and_wait(
+                service, thread["id"], "What is my name?", client_turn_id="ct-r-2"
+            )
+            retried = await service.retry(failed["turn_id"])
+            await service.wait_for_turn(retried["turn_id"])
+
+            assert provider.sent[2] == [
+                {"role": "user", "content": "My name is Ada."},
+                {"role": "assistant", "content": "Hello Ada."},
+                {"role": "user", "content": "What is my name?"},
+            ]
+
+            await send_and_wait(
+                service, thread["id"], "And again?", client_turn_id="ct-r-3"
+            )
+            # The retried answer is the one a later turn sees; the superseded
+            # one is not, and the original question is not duplicated.
+            assert provider.sent[3] == [
+                {"role": "user", "content": "My name is Ada."},
+                {"role": "assistant", "content": "Hello Ada."},
+                {"role": "user", "content": "What is my name?"},
+                {"role": "assistant", "content": "You are Ada."},
+                {"role": "user", "content": "And again?"},
+            ]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_history_keeps_only_the_newest_pairs_that_fit_the_budget(
+    tmp_path: Path,
+) -> None:
+    service, store, provider = snapshot_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+        pairs = []
+        for _index in range(8):
+            user_text = _wide_text(2048)
+            assistant_text = _wide_text(2048)
+            pairs.append((user_text, assistant_text))
+            seed_completed_pair(
+                store,
+                thread["id"],
+                user_text=user_text,
+                assistant_text=assistant_text,
+            )
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "now", client_turn_id="ct-b-1")
+
+            sent = provider.sent[0]
+            # 8 pairs of 4096 UTF-8 bytes exceed 24 KiB: the newest 6 fit.
+            assert len(sent) == 13
+            assert sent[0] == {"role": "user", "content": pairs[2][0]}
+            assert sent[-1] == {"role": "user", "content": "now"}
+            total = sum(
+                len(message["content"].encode("utf-8"))
+                for message in sent[:-1]
+            )
+            assert total == 24 * 1024
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_history_stops_at_the_pair_limit(tmp_path: Path) -> None:
+    service, store, provider = snapshot_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+        for index in range(10):
+            seed_completed_pair(
+                store,
+                thread["id"],
+                user_text=f"q{index}",
+                assistant_text=f"a{index}",
+            )
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "now", client_turn_id="ct-p-1")
+
+            sent = provider.sent[0]
+            assert len(sent) == 17
+            assert [message["content"] for message in sent[:2]] == ["q2", "a2"]
+            assert sent[-1] == {"role": "user", "content": "now"}
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_history_never_carries_tool_or_attachment_bytes(tmp_path: Path) -> None:
+    service, store, provider = snapshot_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+        seed_completed_pair(
+            store,
+            thread["id"],
+            user_text="older question",
+            assistant_text="older answer",
+            user_blocks=[
+                {
+                    "type": "attachment",
+                    "handle": "artifact:abcdefgh",
+                    "name": "private.pdf",
+                },
+                {"type": "text", "text": "older question"},
+            ],
+            assistant_blocks=[
+                {
+                    "type": "tool_call",
+                    "call_id": "call_1",
+                    "tool": "web.search",
+                    "detail": {"arguments": {"query": "TOOL-ARGUMENT"}},
+                },
+                {"type": "text", "text": "older answer"},
+                {"type": "approval", "id": "apr_1", "title": "APPROVAL-CARD"},
+            ],
+        )
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "now", client_turn_id="ct-n-1")
+
+            sent = provider.sent[0]
+            assert sent == [
+                {"role": "user", "content": "older question"},
+                {"role": "assistant", "content": "older answer"},
+                {"role": "user", "content": "now"},
+            ]
+            dumped = json.dumps(sent)
+            for hidden in ("TOOL-ARGUMENT", "artifact:", "call_1", "APPROVAL-CARD"):
+                assert hidden not in dumped
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_known_credential_in_stored_history_is_never_replayed(
+    tmp_path: Path,
+) -> None:
+    canary = "sk-legacy-canary-0001"
+    service, store, provider = snapshot_service(
+        tmp_path, [text_script("ok")], secrets={"STUB_KEY": canary}
+    )
+    try:
+        thread = service.create_thread()
+        seed_completed_pair(
+            store,
+            thread["id"],
+            user_text="old question",
+            assistant_text=f"the key is {canary}",
+        )
+        seed_completed_pair(
+            store,
+            thread["id"],
+            user_text="clean question",
+            assistant_text="clean answer",
+        )
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "now", client_turn_id="ct-c-1")
+
+            dumped = json.dumps(provider.sent[0])
+            assert canary not in dumped
+            # The pair that carried it and everything older are dropped; the
+            # newer clean pair is still contiguous with the current question.
+            assert provider.sent[0] == [
+                {"role": "user", "content": "clean question"},
+                {"role": "assistant", "content": "clean answer"},
+                {"role": "user", "content": "now"},
+            ]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+# -- history: scheduler isolation, damaged payloads, block seams ----------
+
+
+def test_scheduled_firings_send_only_the_current_prompt(tmp_path: Path) -> None:
+    service, store, provider = snapshot_service(
+        tmp_path, [text_script("first fire"), text_script("second fire")]
+    )
+    scheduler = TenantContext(
+        tenant_id="owner",
+        actor_id="scheduler",
+        role="owner",
+        surface="scheduler",
+    )
+    try:
+        thread = service.create_thread()
+        seed_completed_pair(
+            store, thread["id"], user_text="old chat", assistant_text="old answer"
+        )
+
+        async def scenario() -> None:
+            first, _ = await service.send(
+                thread["id"],
+                text="nightly one",
+                client_turn_id="ct-sched-1",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await service.wait_for_turn(first["turn_id"])
+            assert provider.sent[0] == [{"role": "user", "content": "nightly one"}]
+            run = store.get_run_by_turn(first["turn_id"])
+            assert run is not None and run["surface"] == "scheduler"
+
+            second, _ = await service.send(
+                thread["id"],
+                text="nightly two",
+                client_turn_id="ct-sched-2",
+                tenant=scheduler,
+                surface="scheduler",
+                task_type="scheduled",
+            )
+            await service.wait_for_turn(second["turn_id"])
+            # The previous scheduled firing is not replayed either.
+            assert provider.sent[1] == [{"role": "user", "content": "nightly two"}]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_undecodable_stored_history_degrades_without_failing_the_turn(
+    tmp_path: Path,
+) -> None:
+    service, store, provider = snapshot_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+        seed_completed_pair(
+            store, thread["id"], user_text="older", assistant_text="older answer"
+        )
+        broken = seed_completed_pair(
+            store, thread["id"], user_text="readable", assistant_text="unused"
+        )
+        store._conn.execute(  # noqa: SLF001 - a poisoned historical payload
+            "UPDATE blocks SET payload_json = ? "
+            "WHERE message_id = ? AND kind = 'text'",
+            ('{"type":"text","text":"\\ud800"}', broken["assistant_id"]),
+        )
+
+        async def scenario() -> None:
+            payload = await send_and_wait(
+                service, thread["id"], "now", client_turn_id="ct-p-1"
+            )
+            assert store.get_turn(payload["turn_id"])["reason"] == "stop"
+            assert provider.sent[0] == [{"role": "user", "content": "now"}]
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_sqlite_decode_fault_in_history_degrades_without_failing_the_turn(
+    tmp_path: Path,
+) -> None:
+    service, store, provider = snapshot_service(tmp_path, [text_script("ok")])
+    try:
+        thread = service.create_thread()
+        broken = seed_completed_pair(
+            store, thread["id"], user_text="readable", assistant_text="unused"
+        )
+        store._conn.execute(  # noqa: SLF001 - invalid UTF-8 bytes in a text value
+            "UPDATE blocks SET payload_json = CAST(x'ff' AS TEXT) "
+            "WHERE message_id = ? AND kind = 'text'",
+            (broken["assistant_id"],),
+        )
+        # A newer, healthy pair keeps the thread's preview path away from the
+        # poisoned row; the history read still reaches it and must degrade.
+        seed_completed_pair(
+            store, thread["id"], user_text="newer", assistant_text="newer answer"
+        )
+
+        async def scenario() -> None:
+            payload = await send_and_wait(
+                service, thread["id"], "now", client_turn_id="ct-p-2"
+            )
+            # The read failed; the turn still ran and settled normally.
+            assert store.get_turn(payload["turn_id"])["reason"] == "stop"
+            assert provider.sent[0] == [{"role": "user", "content": "now"}]
+            assert store.get_message(payload["assistant_message_id"]) is not None
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_known_credential_split_across_text_blocks_is_not_replayed(
+    tmp_path: Path,
+) -> None:
+    canary = "sk-split-canary-0001"
+    service, store, provider = snapshot_service(
+        tmp_path, [text_script("ok")], secrets={"STUB_KEY": canary}
+    )
+    try:
+        thread = service.create_thread()
+        seed_completed_pair(
+            store,
+            thread["id"],
+            user_text="split question",
+            assistant_text="unused",
+            assistant_blocks=[
+                {"type": "text", "text": "sk-split-canary-"},
+                {
+                    "type": "tool_call",
+                    "call_id": "call_1",
+                    "tool": "web.search",
+                    "detail": {"arguments": {"query": "TOOL-ARGUMENT"}},
+                },
+                {"type": "text", "text": "0001"},
+            ],
+        )
+        seed_completed_pair(
+            store, thread["id"], user_text="clean q", assistant_text="clean a"
+        )
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "now", client_turn_id="ct-s-1")
+            sent = provider.sent[0]
+            assert sent == [
+                {"role": "user", "content": "clean q"},
+                {"role": "assistant", "content": "clean a"},
+                {"role": "user", "content": "now"},
+            ]
+            dumped = json.dumps(sent)
+            assert canary not in dumped
+            assert "sk-split-canary-" not in dumped
+            assert "TOOL-ARGUMENT" not in dumped
 
         asyncio.run(scenario())
     finally:
