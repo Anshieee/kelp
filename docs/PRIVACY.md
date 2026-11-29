@@ -71,7 +71,9 @@ Two consequences worth stating plainly:
    but document quotes in displayed assistant text can recur with that text.
    A configured exact credential value disqualifies the affected prior pair;
    arbitrary pasted or rotated secrets are not detected by this check, and
-   existing stored messages are not changed. If a document's text must not
+   existing stored messages are not changed. The same configured values are
+   withheld from new model output before it can be streamed, stored, replayed,
+   or shared (see §6); a match stops the turn. If a document's text must not
    leave the machine, do not attach it.
 2. **`unlisted` is a real recipient, not a detail.** Choosing a base URL other
    than `openrouter.ai` (a gateway, a proxy, or a regional mirror) makes that
@@ -351,6 +353,23 @@ consumes an approval).
   approval card, handler entry, or scheduler task write. The check is bounded by
   the existing field limits and returns the fixed `invalid_arguments` copy; it
   does not detect arbitrary or rotated secrets.
+- **Model output is screened only for configured values.** When `ChatService`
+  was constructed with configured secret or scrub values, its existing
+  `_secret_values` tuple is the only input to a per-turn
+  `kernel.text_filter.ConfiguredTextFilter`; no new config, environment key,
+  vault read, or copy is involved. The filter runs on every model text delta
+  before the assistant continuation, a stored text block, a `token_delta`
+  event, a share snapshot, or a later request can contain it. A complete
+  configured value is never emitted: only the safe prefix is streamed and
+  carried, the provider step is closed without waiting for a `UsageReport`,
+  already-metered usage is preserved, a step without usage keeps the loop's
+  conservative upper bound, and the turn settles with the fixed non-retryable
+  `provider_error`. A trusted set outside the filter's count/size caps refuses
+  the turn before any provider request. There is no inline replacement and no
+  match source or offset in an error. This does not detect unconfigured,
+  rotated, differently-encoded, or cross-turn values, and an unresolved prefix
+  withheld at a normal stop/cancel/error is dropped rather than shown. Without
+  configured values the loop keeps its raw direct-caller behavior.
 
 ---
 
@@ -391,7 +410,10 @@ consumes an approval).
   match.
 
 The retention behaviour itself is covered by `tests/test_retention.py`; this
-review references that table rather than restating it.
+review references that table rather than restating it. The configured-value
+model-output filter is covered by `tests/test_kernel_loop.py` and
+`tests/test_chat_service.py`; those checks are separate from the egress-ledger
+assertions above.
 
 ---
 

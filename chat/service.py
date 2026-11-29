@@ -28,6 +28,7 @@ from kernel import (
     TurnBudget,
 )
 from kernel import events as kernel_events
+from kernel.text_filter import ConfiguredTextFilter
 from kernel.usage import SpendGuard, SpendState, UsageStore, state_payload
 from openshell.approvals import ApprovalStore
 from openshell.audit import AuditLog
@@ -1518,11 +1519,23 @@ class ChatService:
                 thread_id=state.thread_id,
                 tenant=state.tenant,
             )
+            # Model text is filtered with the same configured exact values the
+            # service already uses for ingress and tool projection. There is no
+            # new source, environment key, or copy: no values means no factory,
+            # so the loop keeps its raw direct-caller behavior. The loop calls
+            # the factory once per turn, before its first provider request, and
+            # refuses the turn if the trusted set is unsupported.
+            text_filter_factory = (
+                (lambda: ConfiguredTextFilter(self._secret_values))
+                if self._secret_values
+                else None
+            )
             loop = AgentLoop(
                 provider=self._provider,
                 config=self._config,
                 tool_executor=executor,
                 tool_projector=self._tool_projection,
+                text_filter_factory=text_filter_factory,
                 budget=self._budget,
                 usage_store=self._usage_store,
                 model=self._model,

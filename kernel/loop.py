@@ -17,6 +17,15 @@ Contract highlights (KEL-6 / P0-1):
   trusted standalone contract; ``ChatService`` always injects one. This covers
   tool observations only: model text is not tool metadata and is not claimed to
   be scrubbed here.
+- When a per-turn ``TextFilter`` factory is injected, every model text delta is
+  filtered before it can reach ``content_parts`` (the assistant continuation),
+  persistence, or a ``TokenDelta`` event. A complete configured value latches
+  the filter: only the safe prefix leaves this loop, the provider step is
+  closed without draining for a ``UsageReport``, and the turn settles with the
+  fixed non-retryable ``provider_error``. An unsupported trusted value set is
+  refused before any provider request. Without a factory the loop keeps its raw
+  direct-caller behavior. One filter instance is created per turn and carried
+  across step and tool boundaries; an unresolved prefix is never flushed.
 - Every turn writes one usage record (tokens in/out, estimated cost, outcome).
 """
 
@@ -64,6 +73,7 @@ __all__ = [
     "CallableToolExecutor",
     "CancelToken",
     "RegistryToolExecutor",
+    "TextFilter",
     "ToolExecutor",
     "ToolObservationProjector",
     "TurnBudget",
@@ -75,10 +85,22 @@ __all__ = [
 #: owner-side result cap is the projector's own, smaller ``MAX_RESULT_BYTES``.
 MAX_TOOL_CONTENT_CHARS = 24 * 1024
 
-# Longest the loop waits on a provider stream before it re-checks the wall
-# budget and the cancel token. A provider that only sends keepalives, or
-# trickles tokens, would otherwise hold a step open indefinitely.
+#: Longest the loop waits on a provider stream before it re-checks the wall
+#: budget and the cancel token. A provider that only sends keepalives, or
+#: trickles tokens, would otherwise hold a step open indefinitely.
 _STREAM_POLL_SECONDS = 1.0
+
+#: Fixed settlement for a matched configured value. Neither the value nor a
+#: match source or offset is named; the copy is the same for every turn.
+_TEXT_FILTER_MATCH_MESSAGE = (
+    "The model response was stopped because it contained a configured protected value."
+)
+
+#: Fixed refusal when the trusted configured value set cannot be guarded by the
+#: filter's bounded contract. The message never echoes configuration content.
+_TEXT_FILTER_CONFIGURATION_MESSAGE = (
+    "The configured protected values cannot be filtered safely in this build."
+)
 
 # Codes of failures a provider raises before it makes any request: missing
 # configuration, and the defensive tenant check in kernel.providers.base.
@@ -178,6 +200,31 @@ class ToolObservationProjector(Protocol):
     def event_error(
         self, name: str, error: Mapping[str, Any] | None
     ) -> Mapping[str, Any] | None: ...
+
+
+class TextFilter(Protocol):
+    """Streaming guard over values the caller already trusts as configuration.
+
+    ``feed`` receives each model text delta and returns the safe prefix of that
+    turn's text; ``matched`` latches once a complete configured value has been
+    seen. The loop applies the filter before appending to ``content_parts`` and
+    before yielding a ``TokenDelta``, so a matched turn can settle without the
+    offending text reaching the assistant continuation, persistence, a share,
+    or a later request. ``close`` is terminal for every exit path and drops any
+    unresolved carry instead of flushing it.
+
+    The factory is trusted in-process code, typically a closure over the
+    service's existing configured values. It is called once per turn before any
+    provider request; a raising factory is a fixed non-retryable refusal, never
+    a reason to stream unfiltered text.
+    """
+
+    @property
+    def matched(self) -> bool: ...
+
+    def feed(self, text: str) -> str: ...
+
+    def close(self) -> None: ...
 
 
 class CallableToolExecutor:
@@ -365,6 +412,7 @@ class AgentLoop:
         config: KernelConfig | None = None,
         tool_executor: ToolExecutor | None = None,
         tool_projector: ToolObservationProjector | None = None,
+        text_filter_factory: Callable[[], TextFilter] | None = None,
         budget: TurnBudget | None = None,
         usage_store: UsageStore | None = None,
         model: str | None = None,
@@ -375,6 +423,7 @@ class AgentLoop:
         self._config = config or KernelConfig.from_env()
         self._tool_executor = tool_executor
         self._tool_projector = tool_projector
+        self._text_filter_factory = text_filter_factory
         self._budget = budget or TurnBudget()
         self._usage_store = usage_store
         self._model = model or self._config.primary_model
@@ -430,6 +479,10 @@ class AgentLoop:
 
         recorded = False
         abort_outcome = "cancelled"
+        # One filter per turn: it is carried across steps and tool calls so a
+        # configured value split between two provider steps is still guarded.
+        text_filter: TextFilter | None = None
+        text_filter_unavailable = False
         try:
             yield events.TurnStarted(
                 turn_id=turn_id,
@@ -441,7 +494,38 @@ class AgentLoop:
                 max_wall_seconds=budget.max_wall_seconds,
             )
 
+            if self._text_filter_factory is not None:
+                try:
+                    candidate = self._text_filter_factory()
+                    # A factory that returns no usable filter is a fail-closed
+                    # configuration error, not permission to stream raw text.
+                    if (
+                        candidate is None
+                        or not callable(getattr(candidate, "feed", None))
+                        or not callable(getattr(candidate, "close", None))
+                    ):
+                        raise TypeError("unusable text filter")
+                    text_filter = candidate
+                except Exception:  # noqa: BLE001 - never stream an unguarded turn
+                    # The configured set is trusted input, but a value outside
+                    # the filter's bounded contract must not disable the guard.
+                    # Settle before any provider request with fixed copy that
+                    # names no value, source, or offset.
+                    text_filter_unavailable = True
+                    reason = "error"
+                    yield events.Error(
+                        code="provider_error",
+                        message=_TEXT_FILTER_CONFIGURATION_MESSAGE,
+                        retryable=False,
+                        step=0,
+                    )
+
             while True:
+                if text_filter_unavailable:
+                    # The fixed refusal was already yielded; settle through the
+                    # normal accounting path without constructing a request.
+                    break
+
                 if cancel is not None and cancel.cancelled:
                     reason = "cancelled"
                     break
@@ -495,6 +579,7 @@ class AgentLoop:
                 content_parts: list[str] = []
                 pending: dict[int, ToolCall] = {}
                 failure: ProviderFailure | None = None
+                filter_matched = False
                 finish_reason = "stop"
                 cancelled = False
 
@@ -536,8 +621,25 @@ class AgentLoop:
                                 cancelled = True
                                 break
                             if isinstance(event, TextDelta):
-                                content_parts.append(event.text)
-                                yield events.TokenDelta(text=event.text, step=steps)
+                                if text_filter is None:
+                                    # Direct callers that inject no filter keep
+                                    # the exact raw event stream, including an
+                                    # empty delta.
+                                    content_parts.append(event.text)
+                                    yield events.TokenDelta(
+                                        text=event.text, step=steps
+                                    )
+                                else:
+                                    # Filter before content_parts, the assistant
+                                    # continuation, and the TokenDelta surface.
+                                    # Only a non-empty safe prefix is emitted.
+                                    text = text_filter.feed(event.text)
+                                    if text:
+                                        content_parts.append(text)
+                                        yield events.TokenDelta(text=text, step=steps)
+                                    if text_filter.matched:
+                                        filter_matched = True
+                                        break
                             elif isinstance(event, ToolCallReady):
                                 pending[event.index] = ToolCall(
                                     call_id=event.call_id,
@@ -606,6 +708,19 @@ class AgentLoop:
                         retryable=failure.retryable,
                         step=steps,
                         details=details,
+                    )
+                    break
+
+                if filter_matched:
+                    # The step is already closed and its accounting bound is
+                    # taken above. Settle as a non-retryable provider error
+                    # before any pending tool execution or continuation.
+                    reason = "error"
+                    yield events.Error(
+                        code="provider_error",
+                        message=_TEXT_FILTER_MATCH_MESSAGE,
+                        retryable=False,
+                        step=steps,
                     )
                     break
 
@@ -722,6 +837,12 @@ class AgentLoop:
             abort_outcome = "error"
             raise
         finally:
+            if text_filter is not None:
+                # Terminal on every path, including normal end of turn, a
+                # budget stop, cancellation, a provider exception, and a
+                # consumer close. An unresolved prefix is dropped, never
+                # flushed as if it were complete text.
+                text_filter.close()
             if not recorded:
                 # The turn ended before the normal accounting path.
                 # Provider-billed steps must still be accounted, and nothing

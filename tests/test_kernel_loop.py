@@ -22,6 +22,7 @@ from kernel import (
     TurnBudget,
 )
 from kernel.loop import _request_input_bound
+from kernel.text_filter import ConfiguredTextFilter
 from kernel.provider import (
     ChatRequest,
     OpenAICompatibleClient,
@@ -2111,3 +2112,486 @@ def test_wall_budget_fires_while_the_provider_trickles_events() -> None:
     assert provider.sent < 10
     assert provider.closed is True
     assert len(store.records) == 1
+
+
+# -- configured-value text filter -------------------------------------------
+
+FILTER_VALUE = "SYNTHETIC-FILTER-VALUE-0001"
+
+
+def _text_filter(values: Sequence[str]):
+    """A per-turn factory over synthetic configured values."""
+
+    return lambda: ConfiguredTextFilter(tuple(values))
+
+
+def _recording_filter(values: Sequence[str], sink: list[Any]):
+    def factory():
+        stream = ConfiguredTextFilter(tuple(values))
+        sink.append(stream)
+        return stream
+
+    return factory
+
+
+def test_text_filter_withholds_a_whole_value_and_settles_a_fixed_error() -> None:
+    script = [
+        TextDelta(f"visible {FILTER_VALUE} trailing"),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    loop, provider = build([script], text_filter_factory=_text_filter((FILTER_VALUE,)))
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert kinds(result) == ["turn_started", "token_delta", "error", "turn_finished"]
+    assert [event.text for event in result if event.kind == "token_delta"] == ["visible "]
+    error = result[2]
+    assert error.code == "provider_error"
+    assert error.retryable is False
+    assert result[-1].reason == "error"
+    assert result[-1].message is None
+    assert FILTER_VALUE not in json.dumps([event.to_dict() for event in result])
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("split", range(1, len(FILTER_VALUE)))
+def test_text_filter_withholds_a_value_split_at_every_delta_boundary(split: int) -> None:
+    script = [
+        TextDelta(FILTER_VALUE[:split]),
+        TextDelta(FILTER_VALUE[split:] + " trailing"),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    loop, _provider = build([script], text_filter_factory=_text_filter((FILTER_VALUE,)))
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert kinds(result) == ["turn_started", "error", "turn_finished"]
+    assert result[-1].reason == "error"
+    assert FILTER_VALUE not in json.dumps([event.to_dict() for event in result])
+
+
+def test_text_filter_keeps_an_earlier_overlapping_candidate_suppressed() -> None:
+    script = [
+        TextDelta("xxab"),
+        TextDelta("cde"),
+        TextDelta("trailing"),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    loop, _provider = build(
+        [script], text_filter_factory=_text_filter(("abcdef", "cde"))
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert [event.text for event in result if event.kind == "token_delta"] == ["xx"]
+    assert kinds(result) == ["turn_started", "token_delta", "error", "turn_finished"]
+    assert result[-1].reason == "error"
+
+
+def test_text_filter_streams_safe_deltas_before_a_later_match() -> None:
+    script = [
+        TextDelta("one "),
+        TextDelta("two "),
+        TextDelta(FILTER_VALUE),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    loop, _provider = build([script], text_filter_factory=_text_filter((FILTER_VALUE,)))
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert [event.text for event in result if event.kind == "token_delta"] == [
+        "one ",
+        "two ",
+    ]
+    assert result[-1].reason == "error"
+
+
+def test_text_filter_blocks_a_pending_tool_call_after_a_match() -> None:
+    calls: list[Any] = []
+
+    async def executor(call: Any) -> dict[str, Any]:
+        calls.append(call)
+        return {"ok": True}
+
+    script = [
+        ToolCallReady(
+            index=0, call_id="call_1", name="stub.tool", arguments={"n": 1}
+        ),
+        TextDelta(f"safe {FILTER_VALUE}"),
+        UsageReport(10, 5, 15),
+        StreamEnd("tool_calls"),
+    ]
+    loop, provider = build(
+        [script],
+        executor=CallableToolExecutor(executor),
+        text_filter_factory=_text_filter((FILTER_VALUE,)),
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert calls == []
+    assert kinds(result) == ["turn_started", "token_delta", "error", "turn_finished"]
+    assert FILTER_VALUE not in json.dumps([event.to_dict() for event in result])
+    assert len(provider.requests) == 1
+
+
+def test_text_filter_carries_an_unresolved_prefix_across_a_tool_step() -> None:
+    value = FILTER_VALUE
+    prefix = value[:6]
+    calls: list[Any] = []
+
+    async def executor(call: Any) -> dict[str, Any]:
+        calls.append(call)
+        return {"ok": True, "output": {"echo": "ok"}}
+
+    scripts = [
+        [
+            TextDelta(f"answer {prefix}"),
+            ToolCallReady(
+                index=0, call_id="call_1", name="stub.tool", arguments={"n": 1}
+            ),
+            UsageReport(10, 5, 15),
+            StreamEnd("tool_calls"),
+        ],
+        [TextDelta(value[len(prefix) :] + " trailing")],
+    ]
+    loop, provider = build(
+        scripts,
+        executor=CallableToolExecutor(executor),
+        text_filter_factory=_text_filter((value,)),
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert len(calls) == 1
+    assert [event.text for event in result if event.kind == "token_delta"] == [
+        "answer "
+    ]
+    assert result[-1].reason == "error"
+    assert len(provider.requests) == 2
+    continuation = json.dumps(provider.requests[1].messages)
+    assert value not in continuation
+    assert prefix not in continuation
+    assert "answer " in continuation
+
+
+def test_text_filter_does_not_flush_a_carry_at_the_step_budget() -> None:
+    value = "TOPSECRET"
+    calls: list[Any] = []
+
+    async def executor(call: Any) -> dict[str, Any]:
+        calls.append(call)
+        return {"ok": True}
+
+    scripts = [
+        [
+            TextDelta("visible TOPSEC"),
+            ToolCallReady(
+                index=0, call_id="call_1", name="stub.tool", arguments={"n": 1}
+            ),
+            UsageReport(10, 5, 15),
+            StreamEnd("tool_calls"),
+        ]
+    ]
+    loop, provider = build(
+        scripts,
+        budget=TurnBudget(max_steps=1, max_tool_calls=1),
+        executor=CallableToolExecutor(executor),
+        text_filter_factory=_text_filter((value,)),
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert len(calls) == 1
+    assert result[-1].reason == "budget"
+    assert "TOPSEC" not in json.dumps([event.to_dict() for event in result])
+    assert len(provider.requests) == 1
+
+
+def test_text_filter_drops_an_unresolved_prefix_at_normal_end_of_turn() -> None:
+    value = "TOPSECRET"
+    script = [
+        TextDelta("visible TOPSEC"),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    loop, _provider = build([script], text_filter_factory=_text_filter((value,)))
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert [event.text for event in result if event.kind == "token_delta"] == [
+        "visible "
+    ]
+    assert result[-1].reason == "stop"
+    assert result[-1].message == "visible "
+    assert "TOPSEC" not in json.dumps([event.to_dict() for event in result])
+
+
+def test_text_filter_drops_a_carry_when_the_turn_is_cancelled() -> None:
+    value = "TOPSECRET"
+    token = CancelToken()
+    sinks: list[Any] = []
+
+    class CancellingProvider:
+        def __init__(self) -> None:
+            self.requests: list[ChatRequest] = []
+
+        async def stream(self, request: ChatRequest) -> Any:
+            self.requests.append(request)
+            yield TextDelta("visible TOPSEC")
+            token.cancel()
+            yield UsageReport(10, 5, 15)
+            yield StreamEnd("stop")
+
+    provider = CancellingProvider()
+    store = InMemoryUsageStore()
+    loop = AgentLoop(
+        provider=provider,
+        config=KernelConfig(api_key="test-key"),
+        usage_store=store,
+        model=MODEL,
+        text_filter_factory=_recording_filter((value,), sinks),
+    )
+
+    result = collect(
+        loop, [{"role": "user", "content": "hi"}], turn_id="t1", cancel=token
+    )
+
+    assert kinds(result) == ["turn_started", "token_delta", "turn_finished"]
+    assert result[-1].reason == "cancelled"
+    assert result[-1].message is None
+    assert "TOPSEC" not in json.dumps([event.to_dict() for event in result])
+    assert sinks[0].pending_chars == 0
+    assert store.records[0].outcome == "cancelled"
+
+
+def test_text_filter_drops_a_carry_when_the_provider_raises() -> None:
+    value = "TOPSECRET"
+    sinks: list[Any] = []
+    store = InMemoryUsageStore()
+
+    class ExplodingProvider:
+        async def stream(self, request: ChatRequest) -> Any:
+            yield TextDelta("visible TOPSEC")
+            raise RuntimeError("synthetic provider failure")
+
+    loop = AgentLoop(
+        provider=ExplodingProvider(),
+        config=KernelConfig(api_key="test-key"),
+        usage_store=store,
+        model=MODEL,
+        text_filter_factory=_recording_filter((value,), sinks),
+    )
+    seen: list[Any] = []
+
+    async def run() -> None:
+        with pytest.raises(RuntimeError, match="synthetic provider failure"):
+            async for event in loop.run_turn(
+                [{"role": "user", "content": "hi"}], turn_id="t1"
+            ):
+                seen.append(event)
+
+    asyncio.run(run())
+
+    assert kinds(seen) == ["turn_started", "token_delta"]
+    assert "TOPSEC" not in json.dumps([event.to_dict() for event in seen])
+    assert sinks[0].pending_chars == 0
+    assert store.records[0].outcome == "error"
+
+
+def test_text_filter_drops_a_carry_when_the_consumer_closes_the_generator() -> None:
+    value = "TOPSECRET"
+    sinks: list[Any] = []
+    store = InMemoryUsageStore()
+    script = [
+        TextDelta("visible TOPSEC"),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    provider = StubProvider([script])
+    loop = AgentLoop(
+        provider=provider,
+        config=KernelConfig(api_key="test-key"),
+        usage_store=store,
+        model=MODEL,
+        text_filter_factory=_recording_filter((value,), sinks),
+    )
+    seen: list[Any] = []
+
+    async def run() -> None:
+        gen = loop.run_turn([{"role": "user", "content": "hi"}], turn_id="t1")
+        seen.append(await gen.__anext__())
+        seen.append(await gen.__anext__())
+        await gen.aclose()
+
+    asyncio.run(run())
+
+    assert kinds(seen) == ["turn_started", "token_delta"]
+    assert "TOPSEC" not in json.dumps([event.to_dict() for event in seen])
+    assert sinks[0].pending_chars == 0
+    assert store.records[0].outcome == "cancelled"
+
+
+def test_unsupported_text_filter_configuration_refuses_before_a_provider_request() -> None:
+    store = InMemoryUsageStore()
+    loop, provider = build(
+        [text_script("never")],
+        store=store,
+        text_filter_factory=_text_filter(("x" * 5000,)),
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert provider.requests == []
+    assert kinds(result) == ["turn_started", "error", "turn_finished"]
+    assert result[1].code == "provider_error"
+    assert result[1].retryable is False
+    assert result[-1].reason == "error"
+    assert result[-1].steps == 0
+    assert store.records[0].outcome == "error"
+    assert store.records[0].steps == 0
+    assert store.records[0].usage_estimated is False
+
+
+def test_unusable_text_filter_factory_refuses_before_a_provider_request() -> None:
+    loop, provider = build(
+        [text_script("never")], text_filter_factory=lambda: None
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert provider.requests == []
+    assert kinds(result) == ["turn_started", "error", "turn_finished"]
+    assert result[1].code == "provider_error"
+    assert result[1].retryable is False
+    assert result[-1].reason == "error"
+
+
+def test_omitted_text_filter_keeps_raw_events() -> None:
+    text = f"ordinary {FILTER_VALUE} text"
+    loop, _provider = build([[TextDelta(text), UsageReport(10, 5, 15), StreamEnd("stop")]])
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert [event.text for event in result if event.kind == "token_delta"] == [text]
+    assert result[-1].reason == "stop"
+    assert result[-1].message == text
+
+
+def test_text_filter_match_after_usage_keeps_reported_counts() -> None:
+    store = InMemoryUsageStore()
+    script = [
+        UsageReport(10, 5, 15),
+        TextDelta(f"visible {FILTER_VALUE}"),
+        StreamEnd("stop"),
+    ]
+    loop, _provider = build(
+        [script],
+        store=store,
+        text_filter_factory=_text_filter((FILTER_VALUE,)),
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert result[-1].reason == "error"
+    assert result[-1].input_tokens == 10
+    assert result[-1].output_tokens == 5
+    record = store.records[0]
+    assert (record.input_tokens, record.output_tokens) == (10, 5)
+    assert record.usage_reported is True
+    assert record.usage_estimated is False
+    assert record.outcome == "error"
+
+
+def test_text_filter_match_before_usage_records_conservative_bounds() -> None:
+    store = InMemoryUsageStore()
+    messages = [{"role": "user", "content": "hi"}]
+    script = [
+        TextDelta(f"visible {FILTER_VALUE}"),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    loop, _provider = build(
+        [script],
+        store=store,
+        text_filter_factory=_text_filter((FILTER_VALUE,)),
+    )
+
+    result = collect(loop, messages, turn_id="t1")
+
+    assert result[-1].reason == "error"
+    # The turn event keeps provider-reported counts only; the usage record
+    # carries the conservative unmetered bound, exactly as for a cancelled step.
+    assert result[-1].input_tokens == 0
+    assert result[-1].output_tokens == 0
+    record = store.records[0]
+    assert record.input_tokens == input_bound(messages)
+    assert record.output_tokens == 1024
+    assert record.usage_reported is False
+    assert record.usage_estimated is True
+    assert record.outcome == "error"
+
+
+def test_text_filter_stops_consuming_the_step_without_waiting_for_usage() -> None:
+    value = FILTER_VALUE
+    store = InMemoryUsageStore()
+
+    class NoDrainProvider:
+        def __init__(self) -> None:
+            self.requests = 0
+            self.resumed = False
+            self.closed = False
+
+        async def stream(self, request: ChatRequest) -> Any:
+            self.requests += 1
+            try:
+                yield TextDelta(f"visible {value}")
+                self.resumed = True  # only if the loop asks for another event
+                await asyncio.Event().wait()
+                yield UsageReport(10, 5, 15)  # pragma: no cover - never reached
+                yield StreamEnd("stop")  # pragma: no cover - never reached
+            finally:
+                self.closed = True
+
+    provider = NoDrainProvider()
+    loop = AgentLoop(
+        provider=provider,
+        config=KernelConfig(api_key="test-key"),
+        usage_store=store,
+        model=MODEL,
+        text_filter_factory=_text_filter((value,)),
+    )
+
+    result = asyncio.run(
+        asyncio.wait_for(
+            _collect_async(loop, [{"role": "user", "content": "hi"}], turn_id="t1"),
+            timeout=2,
+        )
+    )
+
+    assert kinds(result) == ["turn_started", "token_delta", "error", "turn_finished"]
+    assert result[-1].reason == "error"
+    assert provider.requests == 1
+    assert provider.resumed is False
+    assert provider.closed is True
+    assert store.records[0].usage_estimated is True
+
+
+def test_text_filter_applies_after_a_stream_end_event() -> None:
+    script = [
+        StreamEnd("stop"),
+        TextDelta(f"late {FILTER_VALUE}"),
+        UsageReport(10, 5, 15),
+    ]
+    loop, _provider = build([script], text_filter_factory=_text_filter((FILTER_VALUE,)))
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert kinds(result) == ["turn_started", "token_delta", "error", "turn_finished"]
+    assert [event.text for event in result if event.kind == "token_delta"] == ["late "]
+    assert FILTER_VALUE not in json.dumps([event.to_dict() for event in result])
+    assert result[-1].reason == "error"

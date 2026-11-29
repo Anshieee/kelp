@@ -4030,3 +4030,153 @@ def test_custom_tool_executor_factory_is_not_wrapped(tmp_path: Path) -> None:
         assert service._make_executor(None) is sentinel  # noqa: SLF001
     finally:
         store.close()
+
+
+# -- configured-value model-output filter ----------------------------------
+
+
+def test_model_output_configured_value_is_withheld_from_storage_share_and_replay(
+    tmp_path: Path,
+) -> None:
+    secret = "SYNTHETIC-CHAT-FILTER-VALUE-0001"
+    scripts = [
+        [
+            TextDelta("visible "),
+            TextDelta(secret),
+            TextDelta(" trailing"),
+            UsageReport(10, 5, 15),
+            StreamEnd("stop"),
+        ],
+        text_script("follow up"),
+    ]
+    service, store, provider = make_service(
+        tmp_path, scripts, secrets={"SYNTHETIC_KEY": secret}
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+            first = await send_and_wait(
+                service, thread["id"], "hello", client_turn_id="ct-filter-1"
+            )
+            second = await send_and_wait(
+                service, thread["id"], "again", client_turn_id="ct-filter-2"
+            )
+            return first, second
+
+        first, second = asyncio.run(scenario())
+
+        events = store.events_after(thread["id"])
+        assert secret not in json.dumps(events)
+        error = next(event for event in events if event["type"] == "error")
+        assert error["code"] == "provider_error"
+        assert error["retryable"] is False
+        assert store.get_turn(first["turn_id"])["reason"] == "error"
+        assert store.get_turn(second["turn_id"])["reason"] == "stop"
+
+        assistant = store.get_message(first["assistant_message_id"])
+        assert assistant["blocks"] == [{"type": "text", "text": "visible "}]
+        assert assistant["status"] == "error"
+        assert secret not in json.dumps(assistant)
+
+        messages, _ = store.list_messages(thread["id"])
+        assert secret not in json.dumps(messages)
+        snapshot = cards.share_snapshot(
+            store.get_thread(thread["id"]), messages, 0
+        )
+        assert secret not in json.dumps(snapshot)
+
+        assert len(provider.requests) == 2
+        for request in provider.requests:
+            assert secret not in json.dumps(request.messages)
+        # The failed pair is never replayed into the next turn's request.
+        assert provider.requests[1].messages == [{"role": "user", "content": "again"}]
+    finally:
+        store.close()
+
+
+def test_configured_value_carry_survives_a_tool_step_without_being_stored(
+    tmp_path: Path,
+) -> None:
+    secret = "SYNTHETIC-CHAT-FILTER-VALUE-0001"
+    prefix = secret[:6]
+    calls: list[Any] = []
+
+    async def executor(call: Any) -> dict[str, Any]:
+        calls.append(call)
+        return {"ok": True, "output": {"echo": "ok"}}
+
+    scripts = [
+        [
+            TextDelta(f"answer {prefix}"),
+            ToolCallReady(
+                index=0, call_id="call_1", name="stub.tool", arguments={"n": 1}
+            ),
+            UsageReport(10, 5, 15),
+            StreamEnd("tool_calls"),
+        ],
+        [TextDelta(secret[len(prefix) :] + " trailing")],
+    ]
+    service, store, provider = make_service(
+        tmp_path,
+        scripts,
+        secrets={"SYNTHETIC_KEY": secret},
+        tool_executor_factory=executor_factory(executor),
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> dict[str, Any]:
+            return await send_and_wait(
+                service, thread["id"], "hello", client_turn_id="ct-filter-tool"
+            )
+
+        payload = asyncio.run(scenario())
+
+        assert len(calls) == 1
+        assert store.get_turn(payload["turn_id"])["reason"] == "error"
+        assistant = store.get_message(payload["assistant_message_id"])
+        assert [block["type"] for block in assistant["blocks"]] == [
+            "text",
+            "tool_call",
+        ]
+        assert assistant["blocks"][0]["text"] == "answer "
+        events = store.events_after(thread["id"])
+        assert secret not in json.dumps(events)
+        assert prefix not in json.dumps(events)
+        assert len(provider.requests) == 2
+        continuation = json.dumps(provider.requests[1].messages)
+        assert secret not in continuation
+        assert prefix not in continuation
+    finally:
+        store.close()
+
+
+def test_unsupported_configured_values_refuse_before_provider_or_text(
+    tmp_path: Path,
+) -> None:
+    oversized = "x" * 5000
+    service, store, provider = make_service(
+        tmp_path, [text_script("never")], secrets={"HUGE_KEY": oversized}
+    )
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> dict[str, Any]:
+            return await send_and_wait(
+                service, thread["id"], "hello", client_turn_id="ct-filter-config"
+            )
+
+        payload = asyncio.run(scenario())
+
+        assert provider.requests == []
+        events = store.events_after(thread["id"])
+        error = next(event for event in events if event["type"] == "error")
+        assert error["code"] == "provider_error"
+        assert error["retryable"] is False
+        assert store.get_turn(payload["turn_id"])["reason"] == "error"
+        assistant = store.get_message(payload["assistant_message_id"])
+        assert assistant["blocks"] == []
+        assert oversized not in json.dumps(events)
+    finally:
+        store.close()
