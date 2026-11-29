@@ -21,7 +21,7 @@ def _stream(
 ) -> "Response":
     from ..api import Response
 
-    if api.service.store.get_thread(thread_id) is None:
+    if not api.service.store.thread_exists(thread_id):
         raise ChatError("unknown_thread", status=404)
     owner = auth._limiter_identity(api, request)
     if not api._stream_slots.acquire(owner):
@@ -44,7 +44,7 @@ def _stream(
             after=after,
             idle=api.stream_idle,
             auth_check=lambda: auth._authorized_for(api, request),
-            thread_check=lambda: api.service.store.get_thread(thread_id) is not None,
+            thread_check=lambda: api.service.store.thread_exists(thread_id),
         )
     except BaseException:
         api._stream_slots.release(owner)

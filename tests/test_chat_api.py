@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
+
 from chat import ChatAPI, ChatService, ChatStore, Request
 from chat.store import ThreadBusyError
 from kernel.provider import StreamEnd, TextDelta
@@ -391,6 +393,44 @@ def test_sse_replay_starts_after_last_event_id(tmp_path: Path) -> None:
 
         unknown = call(api, "GET", "/api/threads/ses_00000000000000000000000000000000/stream")
         assert unknown.status == 404
+    finally:
+        api.close()
+        store.close()
+
+
+def test_sse_does_not_materialize_the_thread_per_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api, service, store = make_api(tmp_path)
+    try:
+        thread = create_thread(api)
+        send(api, service, thread["id"])
+
+        calls = {"n": 0}
+        original = ChatStore._thread_record
+
+        def counting(self: ChatStore, row: object) -> dict:
+            calls["n"] += 1
+            return original(self, row)
+
+        monkeypatch.setattr(ChatStore, "_thread_record", counting)
+
+        stream = call(
+            api,
+            "GET",
+            f"/api/threads/{thread['id']}/stream",
+            headers={"accept": "text/event-stream"},
+        )
+        assert stream.status == 200
+        frames = []
+        for frame in stream.stream:
+            frames.append(frame)
+            if len(frames) == 3:
+                break
+        stream.stream.close()
+
+        assert [frame[:3] for frame in frames] == ["id:", "id:", "id:"]
+        assert calls["n"] == 0
     finally:
         api.close()
         store.close()

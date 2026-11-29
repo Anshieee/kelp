@@ -7,6 +7,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from chat.store import ChatStore
 from chat.stream import EventBus, format_comment, format_event, sse_frames
 
@@ -150,5 +152,147 @@ def test_thread_check_stops_the_stream(tmp_path: Path) -> None:
             )
         )
         assert frames == []
+    finally:
+        store.close()
+
+
+def _seed_batch(store: ChatStore, thread_id: str, count: int = 3) -> None:
+    for index in range(count):
+        store.append_event(thread_id, "token_delta", {"text": str(index)})
+
+
+def test_auth_check_gates_each_event_in_a_replayed_batch(tmp_path: Path) -> None:
+    """A batch already read from the log is not authority to hand it all off."""
+
+    store, bus, thread_id = make_store(tmp_path)
+    _seed_batch(store, thread_id)
+    allowed = True
+
+    def auth() -> bool:
+        return allowed
+
+    try:
+        frames = sse_frames(
+            store, bus, thread_id, heartbeat=0.01, idle=0.2, auth_check=auth
+        )
+        first = next(frames)
+        assert _event(first)["seq"] == 1
+        allowed = False
+        assert list(frames) == []
+    finally:
+        store.close()
+
+
+def test_thread_check_gates_each_event_in_a_replayed_batch(tmp_path: Path) -> None:
+    store, bus, thread_id = make_store(tmp_path)
+    _seed_batch(store, thread_id)
+    try:
+        frames = sse_frames(
+            store,
+            bus,
+            thread_id,
+            heartbeat=0.01,
+            idle=0.2,
+            thread_check=lambda: store.get_thread(thread_id) is not None,
+        )
+        assert _event(next(frames))["seq"] == 1
+        assert store.soft_delete_thread(thread_id) is True
+        assert list(frames) == []
+    finally:
+        store.close()
+
+
+def test_bus_close_gates_each_event_in_a_replayed_batch(tmp_path: Path) -> None:
+    store, bus, thread_id = make_store(tmp_path)
+    _seed_batch(store, thread_id)
+    try:
+        frames = sse_frames(store, bus, thread_id, heartbeat=0.01, idle=0.2)
+        assert _event(next(frames))["seq"] == 1
+        bus.close(thread_id)
+        assert list(frames) == []
+    finally:
+        store.close()
+
+
+def test_a_batch_cut_short_keeps_the_client_cursor_contiguous(
+    tmp_path: Path,
+) -> None:
+    """The unemitted tail is replayed from the last delivered id, in order."""
+
+    store, bus, thread_id = make_store(tmp_path)
+    _seed_batch(store, thread_id)
+    allowed = True
+
+    def auth() -> bool:
+        return allowed
+
+    try:
+        frames = sse_frames(
+            store, bus, thread_id, heartbeat=0.01, idle=0.2, auth_check=auth
+        )
+        first = next(frames)
+        assert _event(first)["seq"] == 1
+        allowed = False
+        assert list(frames) == []
+        resumed = list(
+            sse_frames(
+                store,
+                bus,
+                thread_id,
+                after=_event(first)["seq"],
+                heartbeat=0.01,
+                idle=0.2,
+                max_events=2,
+            )
+        )
+        assert [_event(frame)["seq"] for frame in resumed] == [2, 3]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("which", ["auth", "thread"])
+def test_authority_callback_error_ends_the_stream_without_content(
+    tmp_path: Path, which: str
+) -> None:
+    """A broken authority check is a closed stream, not a leaked exception."""
+
+    store, bus, thread_id = make_store(tmp_path)
+    _seed_batch(store, thread_id)
+    state = {"calls": 0, "fail": False}
+
+    def authority() -> bool:
+        state["calls"] += 1
+        if state["fail"]:
+            raise RuntimeError("authority unavailable")
+        return True
+
+    checks = (
+        {"auth_check": authority} if which == "auth" else {"thread_check": authority}
+    )
+    try:
+        frames = sse_frames(
+            store, bus, thread_id, heartbeat=0.01, idle=0.2, **checks
+        )
+        assert _event(next(frames))["seq"] == 1
+        state["fail"] = True
+        assert list(frames) == []
+        assert state["calls"] >= 2
+    finally:
+        store.close()
+
+
+def test_authority_callback_base_exception_is_not_swallowed(tmp_path: Path) -> None:
+    store, bus, thread_id = make_store(tmp_path)
+    _seed_batch(store, thread_id, count=1)
+
+    def auth() -> bool:
+        raise KeyboardInterrupt
+
+    try:
+        frames = sse_frames(
+            store, bus, thread_id, heartbeat=0.01, idle=0.2, auth_check=auth
+        )
+        with pytest.raises(KeyboardInterrupt):
+            next(frames)
     finally:
         store.close()

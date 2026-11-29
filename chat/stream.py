@@ -105,22 +105,39 @@ def sse_frames(
     max_events: int | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[str]:
-    """Yield SSE frames until the client, auth, or the idle limit closes us."""
+    """Yield SSE frames until the client, auth, or the idle limit closes us.
+
+    A batch read from the log is data, not permission: every event is checked
+    immediately before its ``yield``. A frame already handed to the adapter
+    cannot be recalled (SSE has no retraction); only frames not yet yielded
+    are gated. ``last`` advances only for emitted events, so a reconnect
+    resumes without a gap or duplicate. An authority callback that raises is
+    treated as unauthorized; system-level ``BaseException`` cancellation
+    still propagates.
+    """
+
+    def still_authorized() -> bool:
+        try:
+            if auth_check is not None and not auth_check():
+                return False
+            if thread_check is not None and not thread_check():
+                return False
+        except Exception:  # noqa: BLE001 - authority faults fail closed
+            return False
+        return not bus.is_closed(thread_id)
 
     last = max(0, int(after or 0))
     started = clock()
     emitted = 0
     while True:
-        if auth_check is not None and not auth_check():
-            return
-        if thread_check is not None and not thread_check():
-            return
-        if bus.is_closed(thread_id):
+        if not still_authorized():
             return
 
         events = store.events_after(thread_id, last, limit=batch)
         if events:
             for event in events:
+                if not still_authorized():
+                    return
                 yield format_event(event)
                 last = int(event["seq"])
                 emitted += 1
@@ -136,8 +153,6 @@ def sse_frames(
             return
         signalled = bus.wait(thread_id, timeout)
         if not signalled:
-            if auth_check is not None and not auth_check():
-                return
-            if thread_check is not None and not thread_check():
+            if not still_authorized():
                 return
             yield format_comment()

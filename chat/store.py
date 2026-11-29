@@ -231,6 +231,16 @@ _ARTIFACT_HANDLE_RE = re.compile(r"artifact:[A-Za-z0-9_-]{8,128}")
 #: agree on this width, so the constant lives here.
 SHARE_ID_LENGTH = 16
 _SHARE_ID_RE = re.compile(rf"^[0-9a-f]{{{SHARE_ID_LENGTH}}}$")
+#: One predicate for "this link is live": public resolution and stream
+#: liveness share it so a new snapshot GET and an open stream cannot disagree.
+#: The parent join makes a soft-deleted thread stop resolving before the sweep.
+_SHARE_LIVE_SQL = (
+    "FROM shares s JOIN threads t "
+    "ON t.id = s.thread_id AND t.tenant_id = s.tenant_id "
+    "WHERE s.token_hash = ? AND s.tenant_id = ? "
+    "AND s.revoked_at IS NULL AND s.expires_at > ? "
+    "AND t.deleted_at IS NULL"
+)
 
 
 def scrub_artifact_handles(text: str) -> str:
@@ -641,7 +651,20 @@ class ChatStore:
     def thread_exists(
         self, thread_id: str, *, tenant_id: str = OWNER_TENANT_ID
     ) -> bool:
-        return self.get_thread(thread_id, tenant_id=tenant_id) is not None
+        """Whether the live row exists, without materializing the thread.
+
+        The filter is the same live filter as :meth:`get_thread`: tenant,
+        id and ``deleted_at IS NULL``. Streams call this per frame, so it is a
+        boolean ``SELECT 1`` and never reads the summary or its blocks.
+        """
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM threads WHERE id = ? AND tenant_id = ? "
+                "AND deleted_at IS NULL LIMIT 1",
+                (thread_id, tenant_id),
+            ).fetchone()
+        return row is not None
 
     def touch_thread(
         self,
@@ -1866,22 +1889,47 @@ class ChatStore:
         now: str | None = None,
         tenant_id: str = OWNER_TENANT_ID,
     ) -> dict[str, Any] | None:
-        """Resolve a live link by its hash. Unknown, expired and revoked are ``None``.
+        """Resolve a live link by its hash. Unknown, expired, revoked, purged
+        and soft-deleted-parent rows are all ``None``.
 
-        This is the whole read path: one keyed lookup, no join to ``threads``,
-        and no mutation, so every failure is indistinguishable by construction.
-        The tenant is part of the key so one deployment cannot resolve another
-        tenant's link; a public route passes the tenant the token belongs to.
+        The lookup joins the parent thread so a public read agrees with
+        :meth:`share_alive`. ``share_get_any`` and the owner listing
+        deliberately do not apply this predicate, so an owner can still see a
+        soft-deleted parent's row until the sweep deletes it. The tenant is
+        part of the key so one deployment cannot resolve another tenant's
+        link; a public route passes the tenant the token belongs to. Every
+        failure is indistinguishable by construction.
         """
 
         moment = now or self._now_iso()
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM shares WHERE token_hash = ? AND tenant_id = ? "
-                "AND revoked_at IS NULL AND expires_at > ?",
+                f"SELECT s.* {_SHARE_LIVE_SQL}",
                 (token_hash, tenant_id, moment),
             ).fetchone()
         return self._share_record(row) if row is not None else None
+
+    def share_alive(
+        self,
+        token_hash: str,
+        *,
+        now: str | None = None,
+        tenant_id: str = OWNER_TENANT_ID,
+    ) -> bool:
+        """Boolean liveness over the same predicate as :meth:`share_get`.
+
+        This is the stream's per-handoff check. It selects ``1`` only, so a
+        replay never reads or JSON-decodes ``snapshot_json``; the caller is
+        still responsible for converting any store failure to ``False``.
+        """
+
+        moment = now or self._now_iso()
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT 1 {_SHARE_LIVE_SQL} LIMIT 1",
+                (token_hash, tenant_id, moment),
+            ).fetchone()
+        return row is not None
 
     def share_get_any(
         self, token_hash: str, *, tenant_id: str = OWNER_TENANT_ID
@@ -2032,7 +2080,7 @@ class ChatStore:
                 "SELECT token_hash FROM shares WHERE expires_at <= ? "
                 "OR (revoked_at IS NOT NULL AND revoked_at <= ?) "
                 "OR NOT EXISTS (SELECT 1 FROM threads t WHERE t.id = shares.thread_id "
-                "AND t.deleted_at IS NULL)",
+                "AND t.tenant_id = shares.tenant_id AND t.deleted_at IS NULL)",
                 (now, revoked_before),
             ).fetchall()
             hashes = [str(row["token_hash"]) for row in rows]

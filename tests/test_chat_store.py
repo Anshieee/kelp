@@ -8,6 +8,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from chat.store import ChatStore
 from openshell.audit import AuditLog
 
@@ -494,5 +496,139 @@ def test_session_lifecycle_without_an_audit_sink_still_works(tmp_path: Path) -> 
         )
         assert store.session_revoke(id_hash, revoked_at=3.0) is True
         assert store.session_revoke_all(revoked_at=4.0) == 0
+    finally:
+        store.close()
+
+
+# -- share liveness --------------------------------------------------------
+
+
+def _create_share(
+    store: ChatStore,
+    thread_id: str,
+    token_hash: str,
+    *,
+    ttl_seconds: float = 60.0,
+    tenant_id: str = "owner",
+) -> dict:
+    return store.share_create(
+        token_hash=token_hash,
+        thread_id=thread_id,
+        snapshot={"messages": []},
+        ttl_seconds=ttl_seconds,
+        tenant_id=tenant_id,
+    )
+
+
+def test_share_alive_is_the_public_resolution_predicate(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        live_thread = store.create_thread()["id"]
+        live_hash = "l" * 64
+        _create_share(store, live_thread, live_hash)
+        assert store.share_alive(live_hash) is True
+        assert store.share_get(live_hash) is not None
+
+        revoked_thread = store.create_thread()["id"]
+        revoked_hash = "r" * 64
+        _create_share(store, revoked_thread, revoked_hash)
+        assert store.share_revoke(revoked_hash) is True
+        assert store.share_alive(revoked_hash) is False
+        assert store.share_get(revoked_hash) is None
+        assert store.share_get_any(revoked_hash) is not None
+
+        expired_thread = store.create_thread()["id"]
+        expired_hash = "e" * 64
+        _create_share(store, expired_thread, expired_hash, ttl_seconds=0.0)
+        assert store.share_alive(expired_hash) is False
+        assert store.share_get(expired_hash) is None
+        assert store.share_get_any(expired_hash) is not None
+
+        hidden_thread = store.create_thread()["id"]
+        hidden_hash = "h" * 64
+        _create_share(store, hidden_thread, hidden_hash)
+        assert store.soft_delete_thread(hidden_thread) is True
+        assert store.share_alive(hidden_hash) is False
+        assert store.share_get(hidden_hash) is None
+        assert store.share_get_any(hidden_hash) is not None
+
+        purged_thread = store.create_thread()["id"]
+        purged_hash = "p" * 64
+        _create_share(store, purged_thread, purged_hash)
+        assert store.purge_thread(purged_thread, vacuum=False)["shares"] == 1
+        assert store.share_alive(purged_hash) is False
+        assert store.share_get(purged_hash) is None
+        assert store.share_get_any(purged_hash) is None
+
+        assert store.share_alive("u" * 64) is False
+        assert store.share_get("u" * 64) is None
+    finally:
+        store.close()
+
+
+def test_share_alive_is_scoped_to_the_share_tenant(tmp_path: Path) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        store.create_thread(thread_id="ses_acme", tenant_id="acme")
+        token_hash = "a" * 64
+        _create_share(store, "ses_acme", token_hash, tenant_id="acme")
+
+        assert store.share_alive(token_hash) is False
+        assert store.share_get(token_hash) is None
+        assert store.share_alive(token_hash, tenant_id="acme") is True
+        assert store.share_get(token_hash, tenant_id="acme") is not None
+    finally:
+        store.close()
+
+
+# -- thread liveness -------------------------------------------------------
+
+
+def test_thread_exists_is_a_live_lookup_without_materialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _clock = make_store(tmp_path)
+    try:
+        thread = store.create_thread()
+        store.create_thread(thread_id="ses_acme", tenant_id="acme")
+
+        def no_record(self: ChatStore, row: object) -> dict:
+            raise AssertionError("thread_exists materialized a thread row")
+
+        monkeypatch.setattr(ChatStore, "_thread_record", no_record)
+
+        assert store.thread_exists(thread["id"]) is True
+        assert store.thread_exists("ses_missing") is False
+        assert store.thread_exists(thread["id"], tenant_id="acme") is False
+        assert store.thread_exists("ses_acme") is False
+        assert store.thread_exists("ses_acme", tenant_id="acme") is True
+
+        assert store.soft_delete_thread(thread["id"]) is True
+        assert store.thread_exists(thread["id"]) is False
+    finally:
+        store.close()
+
+
+def test_share_sweep_does_not_match_a_cross_tenant_parent(tmp_path: Path) -> None:
+    """A share row pointing at another tenant's thread is orphaned, not live."""
+
+    store, _clock = make_store(tmp_path)
+    try:
+        store.create_thread(thread_id="ses_acme", tenant_id="acme")
+        token_hash = "m" * 64
+        stamp = store.now_iso()
+        with store.transaction():
+            store._conn.execute(  # noqa: SLF001 - the row under test is the table
+                "INSERT INTO shares (token_hash, owner_id, tenant_id, thread_id, "
+                "snapshot_json, snapshot_bytes, created_at, expires_at, "
+                "revoked_at) VALUES (?, 'owner', 'owner', 'ses_acme', '{}', 2, "
+                "?, ?, NULL)",
+                (token_hash, stamp, "9999-12-31T23:59:59Z"),
+            )
+
+        report = store.share_sweep()
+
+        assert report["shares"] == 1
+        assert store.share_get_any(token_hash) is None
     finally:
         store.close()

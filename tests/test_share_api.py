@@ -737,6 +737,184 @@ def _exhaust(stream: Any, limit: int = 500) -> None:
     raise AssertionError("share stream did not close")
 
 
+def _frame_event(frame: str) -> dict[str, Any]:
+    data = next(
+        line[len("data: ") :]
+        for line in frame.splitlines()
+        if line.startswith("data: ")
+    )
+    return json.loads(data)
+
+
+def _share_id(api: ChatAPI, thread_id: str) -> str:
+    response = call(api, "GET", f"/api/threads/{thread_id}/shares")
+    return payload(response)["shares"][0]["id"]
+
+
+def _seed_third_message(store: ChatStore, thread_id: str) -> None:
+    store.create_message(
+        thread_id=thread_id,
+        turn_id="turn_seed_2",
+        role="user",
+        status="complete",
+        blocks=[{"type": "text", "text": "One more question."}],
+        message_id="msg_seed_third",
+    )
+
+
+def test_share_stream_header_is_gated_at_handoff(tmp_path: Path) -> None:
+    """A link revoked between open and first ``next`` yields no frame at all."""
+
+    api, _service, store, _clock = make_api(tmp_path)
+    thread_id = make_thread(api)
+    seed_messages(store, thread_id)
+    token = create_share(api, thread_id)["token"]
+
+    stream = call(api, "GET", f"/api/shared/{token}/stream", auth=False).stream
+    revoked = call(
+        api,
+        "DELETE",
+        f"/api/threads/{thread_id}/shares/{_share_id(api, thread_id)}",
+    )
+    assert revoked.status == 200
+    assert list(stream) == []
+
+
+@pytest.mark.parametrize("ending", ["revoked", "purged", "expired", "soft-deleted"])
+def test_share_stream_stops_at_the_first_handoff_after_the_link_dies(
+    tmp_path: Path, ending: str
+) -> None:
+    """A replay pause is a handoff boundary: revocation applies to the next frame."""
+
+    api, _service, store, clock = make_api(tmp_path)
+    api.stream_idle = 0.2
+    thread_id = make_thread(api)
+    seed_messages(store, thread_id)
+    token = create_share(api, thread_id)["token"]
+
+    stream = call(api, "GET", f"/api/shared/{token}/stream", auth=False).stream
+    first = next(stream)
+    assert "event: snapshot" in first
+
+    if ending == "revoked":
+        revoked = call(
+            api,
+            "DELETE",
+            f"/api/threads/{thread_id}/shares/{_share_id(api, thread_id)}",
+        )
+        assert revoked.status == 200
+    elif ending == "purged":
+        assert store.purge_thread(thread_id)["shares"] == 1
+    elif ending == "soft-deleted":
+        assert store.soft_delete_thread(thread_id) is True
+    else:
+        clock.advance(api.share_ttl + 1)
+
+    assert list(stream) == []
+
+
+def test_share_stream_cursor_resume_is_gated_per_message(tmp_path: Path) -> None:
+    """A resumed replay keeps its cursor and stops before the next dead frame."""
+
+    api, _service, store, _clock = make_api(tmp_path)
+    api.stream_idle = 0.2
+    thread_id = make_thread(api)
+    seed_messages(store, thread_id)
+    _seed_third_message(store, thread_id)
+    token = create_share(api, thread_id)["token"]
+
+    stream = call(
+        api,
+        "GET",
+        f"/api/shared/{token}/stream",
+        auth=False,
+        headers={"last-event-id": "1"},
+    ).stream
+    first = next(stream)
+    assert "event: message" in first
+    assert _frame_event(first)["seq"] == 2
+
+    revoked = call(
+        api,
+        "DELETE",
+        f"/api/threads/{thread_id}/shares/{_share_id(api, thread_id)}",
+    )
+    assert revoked.status == 200
+    assert list(stream) == []
+
+
+def test_share_stream_cursor_resume_stops_on_parent_soft_delete(
+    tmp_path: Path,
+) -> None:
+    api, _service, store, _clock = make_api(tmp_path)
+    api.stream_idle = 0.2
+    thread_id = make_thread(api)
+    seed_messages(store, thread_id)
+    _seed_third_message(store, thread_id)
+    token = create_share(api, thread_id)["token"]
+
+    stream = call(
+        api,
+        "GET",
+        f"/api/shared/{token}/stream",
+        auth=False,
+        headers={"last-event-id": "1"},
+    ).stream
+    assert _frame_event(next(stream))["seq"] == 2
+
+    assert store.soft_delete_thread(thread_id) is True
+    assert list(stream) == []
+
+
+def test_share_replay_does_not_decode_the_snapshot_per_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replay liveness is a boolean row check, not a snapshot read."""
+
+    api, _service, store, _clock = make_api(tmp_path)
+    thread_id = make_thread(api)
+    seed_messages(store, thread_id)
+    token = create_share(api, thread_id)["token"]
+
+    calls = {"n": 0}
+    original = ChatStore._share_record
+
+    def counting(self: ChatStore, row: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        return original(self, row)
+
+    monkeypatch.setattr(ChatStore, "_share_record", counting)
+    stream = call(api, "GET", f"/api/shared/{token}/stream", auth=False).stream
+    assert calls["n"] == 1  # the open resolves the live row once
+    calls["n"] = 0
+
+    frames = list(stream)
+
+    assert "event: snapshot" in frames[0]
+    assert sum("event: message" in frame for frame in frames) == 2
+    assert calls["n"] == 0
+
+
+def test_soft_deleted_thread_hides_its_share_from_public_reads(
+    tmp_path: Path,
+) -> None:
+    api, _service, store, _clock = make_api(tmp_path)
+    thread_id = make_thread(api)
+    seed_messages(store, thread_id)
+    token = create_share(api, thread_id)["token"]
+    assert store.soft_delete_thread(thread_id) is True
+
+    snapshot = call(api, "GET", f"/api/shared/{token}", auth=False)
+    stream = call(api, "GET", f"/api/shared/{token}/stream", auth=False)
+    assert snapshot.status == 404
+    assert stream.status == 404
+
+    # The owner's listing still sees the row; it is the public capability that
+    # a soft-deleted parent terminates.
+    assert store.share_get_any(hash_token(token)) is not None
+    assert store.share_list(thread_id)[0]["token_hash"] == hash_token(token)
+
+
 # -- rate limiting ---------------------------------------------------------
 
 

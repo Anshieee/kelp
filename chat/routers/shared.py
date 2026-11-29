@@ -11,6 +11,7 @@ from ..errors import ChatError
 from ..logging import log
 from ..store import SHARE_ID_LENGTH, ChatStore
 from ..stream import format_comment, format_event
+from ..tenancy import OWNER_TENANT_ID
 from ._util import (
     _RATE_LIMITED_FALLBACK_RETRY,
     _busy_response,
@@ -71,9 +72,13 @@ def _share_after(request: "Request") -> int:
         return 0
 
 
-def _share_alive(store: ChatStore, token_hash: str) -> bool:
+def _share_alive(
+    store: ChatStore,
+    token_hash: str,
+    tenant_id: str = OWNER_TENANT_ID,
+) -> bool:
     try:
-        return store.share_get(token_hash) is not None
+        return store.share_alive(token_hash, tenant_id=tenant_id)
     except Exception:  # noqa: BLE001 - a liveness check fails closed
         return False
 
@@ -252,16 +257,25 @@ def _share_frames(
     *,
     after: int = 0,
 ) -> Iterator[str]:
-    """Replay the frozen snapshot, then tail its link until it dies.
+    """Replay the frozen snapshot, then heartbeat while the link is live.
 
-    The snapshot is immutable by design, so "tail" means keeping the
-    connection open with heartbeats while the link is live; no thread event
-    written after creation can reach a viewer. Every tick re-checks the row,
-    so revocation, expiry and purge close the stream within one tick.
+    Each handoff checks liveness first: the snapshot header, every replayed
+    message (a cursor resume included) and every heartbeat tick. Liveness is
+    one boolean row lookup, not a snapshot read, and any failure ends the
+    iterator. SSE cannot recall a frame already yielded, so only frames not
+    yet handed off are gated.
     """
+
+    store = api.service.store
+    tenant_id = str(record["tenant_id"])
+
+    def alive() -> bool:
+        return _share_alive(store, token_hash, tenant_id)
 
     snapshot = record["snapshot"]
     if after <= 0:
+        if not alive():
+            return
         yield format_event(
             {
                 "seq": 0,
@@ -276,6 +290,8 @@ def _share_frames(
     for index, message in enumerate(snapshot.get("messages") or [], start=1):
         if index <= after:
             continue
+        if not alive():
+            return
         yield format_event(
             {
                 "seq": index,
@@ -287,13 +303,13 @@ def _share_frames(
     started = time.monotonic()
     last_beat = started
     while True:
-        if not _share_alive(api.service.store, token_hash):
+        if not alive():
             return
         remaining = api.stream_idle - (time.monotonic() - started)
         if remaining <= 0:
             return
         time.sleep(min(max(0.01, api.share_tick), remaining))
-        if not _share_alive(api.service.store, token_hash):
+        if not alive():
             return
         if time.monotonic() - last_beat >= 15.0:
             yield format_comment()
