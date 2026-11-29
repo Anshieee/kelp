@@ -28,6 +28,7 @@ from kernel.provider_endpoint import (
     ProviderEndpointError,
     parse_provider_endpoint,
 )
+from kernel.providers import openai_compatible as provider_module
 from kernel.providers.registry import ProviderPricing, ProviderSpec, build_provider
 
 API_KEY = "test-key-not-a-real-secret"
@@ -989,10 +990,18 @@ def test_invalid_tool_arguments_are_rejected() -> None:
             ),
         )
 
-    events = drain(client_with(handler))
+    ledger = _RecordingLedger()
+    client = client_with(handler)
+    client.ledger = ledger  # type: ignore[assignment]
+    events = drain(client)
     assert isinstance(events[0], ProviderFailure)
     assert events[0].code == "invalid_tool_arguments"
     assert events[0].retryable is False
+    # An invalid collection is refused wholesale: no partial tool call and no
+    # clean terminator may be presented to the loop.
+    assert not any(isinstance(event, ToolCallReady) for event in events)
+    assert not any(isinstance(event, StreamEnd) for event in events)
+    assert [row["outcome"] for row in ledger.rows] == ["invalid_tool_arguments"]
 
 
 def test_repr_never_contains_the_api_key() -> None:
@@ -1072,3 +1081,380 @@ def test_finish_reason_without_done_marker_still_ends_cleanly() -> None:
     assert events[-1] == StreamEnd("length")
     assert not any(isinstance(event, ProviderFailure) for event in events)
     assert [row["outcome"] for row in ledger.rows] == ["completed"]
+
+
+# -- bounded completion stream ---------------------------------------------
+#
+# The production parser consumes raw body chunks, not ``aiter_lines``: a line
+# and an event are both bounded before they are buffered, and the whole body
+# has an absolute budget. These tests drive synthetic async byte streams so a
+# chunk boundary can split a CRLF pair, a UTF-8 sequence, or a field prefix
+# without relying on a real provider.
+
+
+class _ChunkStream(httpx.AsyncByteStream):
+    """A deterministic async byte stream that records whether it was pulled."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.pulls = 0
+
+    async def __aiter__(self) -> Any:
+        self.pulls += 1
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _chunked_handler(
+    chunks: list[bytes],
+    *,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+) -> tuple[Any, _ChunkStream]:
+    stream = _ChunkStream(chunks)
+    response_headers = {"content-type": "text/event-stream"}
+    if headers:
+        response_headers.update(headers)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, stream=stream, headers=response_headers)
+
+    return handler, stream
+
+
+def _raw_chunks(body: bytes, size: int) -> list[bytes]:
+    return [body[offset : offset + size] for offset in range(0, len(body), size)]
+
+
+def _tool_delta(
+    index: Any,
+    *,
+    call_id: str = "call_1",
+    name: str = "web.search",
+    arguments: str = "{}",
+) -> dict[str, Any]:
+    return {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": index,
+                            "id": call_id,
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+
+def test_stream_requests_identity_and_refuses_compression_before_reading() -> None:
+    seen: dict[str, Any] = {}
+    inner, stream = _chunked_handler(
+        [b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\n'],
+        headers={"content-encoding": "gzip"},
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["accept-encoding"] = req.headers.get("accept-encoding")
+        return inner(req)
+
+    events = drain(client_with(handler))
+
+    assert seen["accept-encoding"] == "identity"
+    assert stream.pulls == 0, "a compressed response must be refused before decoding"
+    assert not any(isinstance(event, StreamEnd) for event in events)
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "provider_protocol_error"
+    assert failure.retryable is True
+    assert "gzip" not in failure.message
+
+
+def test_raw_response_byte_budget_bounds_the_whole_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit = 64
+    step = 16
+    monkeypatch.setattr(provider_module, "MAX_STREAM_RESPONSE_BYTES", limit)
+    body = b"data: " + b"x" * 100 + b"\n\n"
+    handler, _stream = _chunked_handler(_raw_chunks(body, step))
+
+    ledger = _RecordingLedger()
+    client = client_with(handler)
+    client.ledger = ledger  # type: ignore[assignment]
+    events = drain(client)
+
+    assert not any(isinstance(event, StreamEnd) for event in events)
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "provider_protocol_error"
+    assert failure.retryable is True
+    assert "x" * 20 not in failure.message
+    assert [row["outcome"] for row in ledger.rows] == ["provider_protocol_error"]
+    # The budget is cumulative across chunks: four chunks fit, the fifth is
+    # counted and refused before any event allocation. Bytes after it are never
+    # read.
+    assert ledger.rows[0]["response_bytes"] == (limit // step + 1) * step
+    assert ledger.rows[0]["response_bytes"] < len(body)
+
+
+def test_incomplete_line_is_bounded_before_buffering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provider_module, "MAX_STREAM_LINE_BYTES", 32)
+    body = b"data: " + b"x" * 64  # deliberately unterminated
+    handler, _stream = _chunked_handler(_raw_chunks(body, 7))
+
+    events = drain(client_with(handler))
+
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "provider_protocol_error"
+    assert failure.retryable is True
+    assert not any(isinstance(event, StreamEnd) for event in events)
+    assert not any(isinstance(event, TextDelta) for event in events)
+
+
+def test_aggregate_sse_event_is_bounded_before_join(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provider_module, "MAX_STREAM_EVENT_BYTES", 32)
+    body = b"".join(b"data: " + b"a" * 10 + b"\n" for _ in range(4)) + b"\n"
+    handler, _stream = _chunked_handler(_raw_chunks(body, 5))
+
+    events = drain(client_with(handler))
+
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "provider_protocol_error"
+    assert failure.retryable is True
+    assert "aaaaaaaaaa" not in failure.message
+    assert not any(isinstance(event, StreamEnd) for event in events)
+
+
+def test_raw_chunks_may_split_utf8_and_crlf_anywhere() -> None:
+    content = json.dumps(
+        {"choices": [{"delta": {"content": "héllo ✓"}}]}, ensure_ascii=False
+    )
+    finish = json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+    body = (
+        f"data: {content}\r\n\r\n"
+        f"data: {finish}\r\n\r\n"
+        "data: [DONE]\r\n\r\n"
+    ).encode("utf-8")
+    handler, stream = _chunked_handler(_raw_chunks(body, 1))
+
+    events = drain(client_with(handler))
+
+    assert [event.text for event in events if isinstance(event, TextDelta)] == [
+        "héllo ✓"
+    ]
+    assert events[-1] == StreamEnd("stop")
+    assert not any(isinstance(event, ProviderFailure) for event in events)
+    assert stream.pulls == 1
+
+
+def test_comments_and_multiline_data_are_parsed_within_the_bounds() -> None:
+    body = (
+        ": keepalive\n\n"
+        'data: {"choices":\n'
+        'data: [{"delta": {"content": "ok"}}]}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+    handler, _stream = _chunked_handler(_raw_chunks(body, 3))
+
+    events = drain(client_with(handler))
+
+    assert [event.text for event in events if isinstance(event, TextDelta)] == ["ok"]
+    assert events[-1] == StreamEnd("stop")
+    assert not any(isinstance(event, ProviderFailure) for event in events)
+
+
+def test_invalid_utf8_event_is_a_typed_protocol_error() -> None:
+    body = b"data: \xff\n\ndata: [DONE]\n\n"
+    handler, _stream = _chunked_handler([body])
+
+    events = drain(client_with(handler))
+
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "provider_protocol_error"
+    assert failure.retryable is True
+    assert not any(isinstance(event, StreamEnd) for event in events)
+
+
+def test_an_unterminated_final_event_is_dispatched_at_end_of_stream() -> None:
+    """The pre-existing EOF behaviour: a last line need not end with a newline."""
+
+    body = (
+        b"data: "
+        + json.dumps(
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+        ).encode("utf-8")
+    )
+    handler, _stream = _chunked_handler(_raw_chunks(body, 4))
+
+    events = drain(client_with(handler))
+
+    assert events[-1] == StreamEnd("stop")
+    assert not any(isinstance(event, ProviderFailure) for event in events)
+
+
+@pytest.mark.parametrize("index", [-1, 2, 65, "0", 1.0, True])
+def test_tool_call_index_must_be_a_bounded_integer(
+    monkeypatch: pytest.MonkeyPatch, index: Any
+) -> None:
+    monkeypatch.setattr(provider_module, "MAX_TOOL_CALLS", 2)
+    body = sse(
+        _tool_delta(index),
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ).encode("utf-8")
+    handler, _stream = _chunked_handler(_raw_chunks(body, 9))
+
+    events = drain(client_with(handler))
+
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "provider_protocol_error"
+    assert failure.retryable is True
+    assert not any(isinstance(event, ToolCallReady) for event in events)
+    assert not any(isinstance(event, StreamEnd) for event in events)
+
+
+def test_tool_call_count_is_bounded_before_the_collection_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provider_module, "MAX_TOOL_CALLS", 2)
+    body = sse(
+        _tool_delta(0, call_id="call_1"),
+        _tool_delta(1, call_id="call_2"),
+        _tool_delta(2, call_id="call_3"),
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ).encode("utf-8")
+    handler, _stream = _chunked_handler(_raw_chunks(body, 11))
+
+    events = drain(client_with(handler))
+
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "provider_protocol_error"
+    assert failure.retryable is True
+    assert not any(isinstance(event, ToolCallReady) for event in events)
+    assert not any(isinstance(event, StreamEnd) for event in events)
+
+
+def test_tool_argument_bytes_are_bounded_before_concatenation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provider_module, "MAX_TOOL_ARGUMENT_BYTES", 16)
+    body = (
+        sse(_tool_delta(0, arguments='{"query": "'), done=False)
+        + sse(_tool_delta(0, arguments='abcdefghij"}'), done=False)
+        + sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+    ).encode("utf-8")
+    handler, _stream = _chunked_handler(_raw_chunks(body, 13))
+
+    events = drain(client_with(handler))
+
+    failure = events[-1]
+    assert isinstance(failure, ProviderFailure)
+    assert failure.code == "invalid_tool_arguments"
+    assert failure.retryable is False
+    assert "abcdefghij" not in failure.message
+    assert not any(isinstance(event, ToolCallReady) for event in events)
+    assert not any(isinstance(event, StreamEnd) for event in events)
+
+
+def test_ledger_counts_raw_consumed_bytes_and_stops_at_done() -> None:
+    first = (
+        b": keepalive\n\n"
+        + (
+            "data: "
+            + json.dumps({"choices": [{"delta": {"content": "ok"}}]})
+            + "\n\n"
+        ).encode("utf-8")
+        + b"data: [DONE]\n\n"
+    )
+    trailing = b'data: {"choices": [{"delta": {"content": "late"}}]}\n\n'
+    handler, _stream = _chunked_handler([first, trailing])
+
+    ledger = _RecordingLedger()
+    client = client_with(handler)
+    client.ledger = ledger  # type: ignore[assignment]
+    events = drain(client)
+
+    assert [event.text for event in events if isinstance(event, TextDelta)] == ["ok"]
+    assert events[-1] == StreamEnd("stop")
+    assert [row["outcome"] for row in ledger.rows] == ["completed"]
+    # Comments and field prefixes are part of the raw count now; the prior
+    # event-payload count excluded them. Bytes after [DONE] were never read.
+    assert ledger.rows[0]["response_bytes"] == len(first)
+    assert len(first) > len(json.dumps({"choices": [{"delta": {"content": "ok"}}]}))
+
+
+@pytest.mark.parametrize("done", (False, True))
+def test_completed_event_precedes_a_later_line_in_the_same_raw_chunk(
+    monkeypatch: pytest.MonkeyPatch, done: bool
+) -> None:
+    monkeypatch.setattr(provider_module, "MAX_STREAM_LINE_BYTES", 128)
+    body = sse({"choices": [{"delta": {"content": "first"}}]}, done=done)
+    handler, _stream = _chunked_handler([body.encode() + b"x" * 129])
+    events = drain(client_with(handler))
+    assert isinstance(events[0], TextDelta)
+    assert events[0].text == "first"
+    if done:
+        assert events[1:] == [StreamEnd("stop")]
+    else:
+        assert len(events) == 2 and isinstance(events[-1], ProviderFailure)
+        assert events[-1].code == "provider_protocol_error"
+
+
+@pytest.mark.parametrize("reading", ("1e1000", "1" * 5000), ids=("overflow", "integer-digit-limit"))
+def test_unusable_usage_number_is_a_typed_failure(reading: str) -> None:
+    data = b'data: {"usage":{"prompt_tokens":' + reading.encode() + b"}}\n\n"
+    handler, _stream = _chunked_handler([data])
+    events = drain(client_with(handler))
+    assert len(events) == 1 and isinstance(events[0], ProviderFailure)
+    assert events[0].code == "provider_protocol_error"
+
+
+def test_text_before_an_invalid_tool_call_is_never_retracted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provider_module, "MAX_TOOL_CALLS", 2)
+    body = sse(
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "content": "partial answer",
+                        "tool_calls": [
+                            {
+                                "index": 9,
+                                "id": "call_1",
+                                "function": {"name": "web.search", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ).encode("utf-8")
+    handler, _stream = _chunked_handler(_raw_chunks(body, 6))
+
+    events = drain(client_with(handler))
+
+    assert [event.text for event in events if isinstance(event, TextDelta)] == [
+        "partial answer"
+    ]
+    assert isinstance(events[-1], ProviderFailure)
+    assert events[-1].code == "provider_protocol_error"
+    assert not any(isinstance(event, ToolCallReady) for event in events)
+    assert not any(isinstance(event, StreamEnd) for event in events)

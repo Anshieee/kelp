@@ -28,6 +28,14 @@ Design rules:
 - Tool names are rewritten onto the provider's function-name alphabet
   (``^[a-zA-Z0-9_-]{1,64}$``) and restored before events reach the loop, so a
   skill keeps its dotted name whatever the endpoint accepts.
+- The completion body is parsed from raw response chunks, never
+  ``aiter_lines()``. Every request has an absolute raw-byte budget, and a single
+  incomplete line or aggregate SSE event is bounded before it is appended to a
+  buffer or handed to ``json.loads``. A stream that breaks a bound is refused as
+  a typed failure without a clean ``StreamEnd`` or a partially emitted tool call.
+- ``Accept-Encoding: identity`` is requested and any response that still
+  declares a compressed body is refused before decoding. The client does not
+  own an unbounded decompression path.
 """
 
 from __future__ import annotations
@@ -36,8 +44,9 @@ import hashlib
 import json
 import re
 import urllib.parse
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Iterator, Mapping
 
 import httpx
 
@@ -84,22 +93,152 @@ def _status_failure(status: int) -> ProviderFailure:
     return ProviderFailure(code, message.format(status=status), retryable, status)
 
 
-async def _iter_sse_data(lines: AsyncIterator[str]) -> AsyncIterator[str]:
-    """Yield the payload of each SSE event, joining multi-line ``data:`` fields."""
+#: Absolute cap on raw response-body bytes consumed for one completion. The
+#: budget covers every byte the transport yields, including comments, blank
+#: separator lines, and SSE field prefixes; it is not a decoded-payload count.
+MAX_STREAM_RESPONSE_BYTES = 8 * 1024 * 1024
+#: Cap on one incomplete SSE line before it is appended to the line buffer. A
+#: line has to be buffered to find its terminator, so this is checked per byte
+#: rather than after the fact.
+MAX_STREAM_LINE_BYTES = 512 * 1024
+#: Cap on the aggregate ``data:`` payload of one SSE event. Checked before each
+#: line is retained and before the lines are joined or parsed as JSON.
+MAX_STREAM_EVENT_BYTES = 512 * 1024
+#: Cap on distinct tool calls accepted from one stream. The agent loop still
+#: applies its own stricter tool budget; this only bounds provider assembly.
+MAX_TOOL_CALLS = 64
+#: Cap on decoded argument bytes accumulated for one tool call, checked per
+#: delta before the string is extended.
+MAX_TOOL_ARGUMENT_BYTES = 512 * 1024
+#: Slice size for a response body a transport already buffered (for example an
+#: injected ``httpx.MockTransport`` in a test). The bytes are replayed through
+#: the same parser and budgets; this path never calls ``aread()`` or ``text``.
+_BUFFERED_SLICE_BYTES = 64 * 1024
 
-    buffer: list[str] = []
-    async for line in lines:
-        if line == "":
-            if buffer:
-                yield "\n".join(buffer)
-                buffer.clear()
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            buffer.append(line[5:].lstrip(" "))
-    if buffer:
-        yield "\n".join(buffer)
+
+class _StreamProtocolError(Exception):
+    """Internal typed failure raised by the bounded parser.
+
+    The stream loop converts this into a ``ProviderFailure`` value. The message
+    is fixed policy text and never contains response bytes or parser input.
+    """
+
+    def __init__(self, code: str, message: str, retryable: bool) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+
+
+class _SseDecoder:
+    """Incremental SSE parser with byte, line, and event bounds.
+
+    The parser accepts arbitrary raw chunk boundaries: CRLF may be split across
+    two chunks, a UTF-8 sequence may be split anywhere, and a field prefix may
+    arrive one byte at a time. Only complete lines are interpreted; data bytes
+    are joined per event and decoded strictly once the event is complete, which
+    is what makes split-byte input safe without per-chunk decoding.
+
+    Previous end-of-stream semantics are preserved: a final line without a
+    trailing newline is still processed, and an event that was never terminated
+    by a blank line is still dispatched at EOF. A ``[DONE]`` event is left to
+    the caller's existing completion logic.
+    """
+
+    def __init__(self) -> None:
+        self._line = bytearray()
+        self._data: list[bytes] = []
+        self._data_bytes = 0
+        self._skip_lf = False
+
+    def feed(self, chunk: bytes) -> Iterator[bytes]:
+        """Yield each complete event before inspecting the rest of the chunk."""
+        for byte in chunk:
+            if self._skip_lf:
+                self._skip_lf = False
+                if byte == 0x0A:  # LF completing a CRLF pair
+                    continue
+            if byte == 0x0D:  # CR terminates the line immediately
+                self._skip_lf = True
+                event = self._end_line()
+            elif byte == 0x0A:  # LF
+                event = self._end_line()
+            else:
+                if len(self._line) >= MAX_STREAM_LINE_BYTES:
+                    raise _StreamProtocolError(
+                        "provider_protocol_error",
+                        "The model provider sent a streaming line larger than "
+                        "the supported limit.",
+                        True,
+                    )
+                self._line.append(byte)
+                continue
+            if event is not None:
+                yield event
+
+    def close(self) -> Iterator[bytes]:
+        if self._line:
+            event = self._end_line()
+            if event is not None:
+                yield event
+        self._skip_lf = False
+        event = self._dispatch()
+        if event is not None:
+            yield event
+
+    def _end_line(self) -> bytes | None:
+        line = bytes(self._line)
+        self._line.clear()
+        if not line:
+            return self._dispatch()
+        # Comments are ignored, but they still count against the raw response
+        # and line budgets, so a keepalive flood cannot grow without limit.
+        if line.startswith(b":"):
+            return None
+        if not line.startswith(b"data:"):
+            return None
+        value = line[5:]
+        if value.startswith(b" "):
+            value = value[1:]
+        addition = len(value) + (1 if self._data else 0)
+        if self._data_bytes + addition > MAX_STREAM_EVENT_BYTES:
+            raise _StreamProtocolError(
+                "provider_protocol_error",
+                "The model provider sent a streaming event larger than the "
+                "supported limit.",
+                True,
+            )
+        self._data.append(value)
+        self._data_bytes += addition
+        return None
+
+    def _dispatch(self) -> bytes | None:
+        if not self._data:
+            return None
+        event = b"\n".join(self._data)
+        self._data.clear()
+        self._data_bytes = 0
+        return event
+
+
+async def _iter_raw_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
+    """Yield raw response-body chunks without content decoding.
+
+    ``aiter_raw`` is the only network read: it does not decompress, split lines,
+    or buffer the whole body. A response the transport already buffered before
+    the caller could stream it (an injected test double, for example) is
+    replayed in fixed slices. That compatibility path applies the same total
+    budget and never adds an unbounded ``aread()``/``text`` read.
+    """
+
+    if response.is_stream_consumed:
+        content = response.content
+        for offset in range(0, len(content), _BUFFERED_SLICE_BYTES):
+            yield content[offset : offset + _BUFFERED_SLICE_BYTES]
+        return
+    async for chunk in response.aiter_raw():
+        if chunk:
+            yield chunk
 
 
 _WIRE_NAME = re.compile(r"[^A-Za-z0-9_-]")
@@ -198,6 +337,15 @@ class _CallAccumulator:
     call_id: str = ""
     name: str = ""
     arguments: str = ""
+    #: Decoded bytes already accumulated. Tracked incrementally so the limit is
+    #: checked before ``arguments`` is extended, not after a large join.
+    argument_bytes: int = 0
+
+
+def _protocol_failure(message: str) -> ProviderFailure:
+    """Fixed-text protocol failure: never includes response bytes."""
+
+    return ProviderFailure("provider_protocol_error", message, retryable=True)
 
 
 @dataclass
@@ -237,7 +385,35 @@ class _StreamState:
             for entry in tool_calls:
                 if not isinstance(entry, Mapping):
                     continue
-                index = int(entry.get("index", len(self.calls)))
+                raw_index = entry.get("index")
+                if raw_index is None:
+                    index = len(self.calls)
+                elif isinstance(raw_index, int) and not isinstance(raw_index, bool):
+                    index = raw_index
+                else:
+                    events.append(
+                        _protocol_failure(
+                            "The model provider sent a tool call without a "
+                            "valid integer index."
+                        )
+                    )
+                    return events
+                if index < 0 or index >= MAX_TOOL_CALLS:
+                    events.append(
+                        _protocol_failure(
+                            "The model provider sent a tool call index outside "
+                            "the supported range."
+                        )
+                    )
+                    return events
+                if index not in self.calls and len(self.calls) >= MAX_TOOL_CALLS:
+                    events.append(
+                        _protocol_failure(
+                            "The model provider sent more tool calls than the "
+                            "supported limit."
+                        )
+                    )
+                    return events
                 accumulator = self.calls.setdefault(index, _CallAccumulator())
                 if entry.get("id"):
                     accumulator.call_id = str(entry["id"])
@@ -248,7 +424,33 @@ class _StreamState:
                         accumulator.name = name
                     arguments = function.get("arguments")
                     if isinstance(arguments, str):
+                        try:
+                            argument_bytes = len(arguments.encode("utf-8"))
+                        except UnicodeEncodeError:
+                            events.append(
+                                ProviderFailure(
+                                    "invalid_tool_arguments",
+                                    "The model produced tool arguments that "
+                                    "are not valid text.",
+                                    retryable=False,
+                                )
+                            )
+                            return events
+                        if (
+                            accumulator.argument_bytes + argument_bytes
+                            > MAX_TOOL_ARGUMENT_BYTES
+                        ):
+                            events.append(
+                                ProviderFailure(
+                                    "invalid_tool_arguments",
+                                    "The model produced tool arguments larger "
+                                    "than the supported limit.",
+                                    retryable=False,
+                                )
+                            )
+                            return events
                         accumulator.arguments += arguments
+                        accumulator.argument_bytes += argument_bytes
         return events
 
     def finish(self) -> list[ProviderEvent]:
@@ -260,7 +462,7 @@ class _StreamState:
             raw = accumulator.arguments.strip()
             try:
                 parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return [
                     ProviderFailure(
                         "invalid_tool_arguments",
@@ -392,6 +594,12 @@ class OpenAICompatibleClient:
         The recipient is resolved from the actual URL, so an operator-supplied
         ``KELP_PROVIDER_BASE_URL`` is recorded as ``unlisted`` rather than
         silently attributed to a host this repository documents.
+
+        ``response_bytes`` is the raw body count: every byte the transport
+        yielded to the bounded parser, including comments, blank separator
+        lines, and SSE field prefixes. The earlier implementation counted only
+        decoded ``data:`` payload bytes plus one per event, so its number was
+        smaller than the wire cost and could not enforce a body budget.
         """
 
         if self.ledger is None:
@@ -450,6 +658,11 @@ class OpenAICompatibleClient:
             "Authorization": f"Bearer {self._config.api_key}",
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
+            # Refuse a compressed body instead of owning a decompression path
+            # with no bounded output. HTTPX's default header would advertise
+            # gzip/deflate/br, which this client does not decode while
+            # streaming from ``aiter_raw``.
+            "Accept-Encoding": "identity",
         }
         names = _ToolNames()
         payload: dict[str, Any] = {
@@ -475,6 +688,8 @@ class OpenAICompatibleClient:
                 payload, ensure_ascii=False, separators=(",", ":"), default=str
             ).encode("utf-8")
         )
+        #: Raw body bytes consumed by the bounded parser. Counted per chunk
+        #: before parsing, so a refused stream still reports what it read.
         response_bytes = 0
         outcome = "failed"
         try:
@@ -499,39 +714,104 @@ class OpenAICompatibleClient:
                     yield _status_failure(response.status_code)
                     return
 
+                encoding = (
+                    response.headers.get("content-encoding", "").strip().lower()
+                )
+                if encoding and encoding != "identity":
+                    # ``aiter_raw`` would hand us compressed bytes. Refuse the
+                    # body before any decoder, line split, or JSON allocation.
+                    outcome = "provider_protocol_error"
+                    yield ProviderFailure(
+                        "provider_protocol_error",
+                        "The model provider sent a compressed streaming response "
+                        "that identity encoding did not request.",
+                        retryable=True,
+                    )
+                    return
+
                 state = _StreamState()
+                decoder = _SseDecoder()
                 saw_done = False
-                async for data in _iter_sse_data(response.aiter_lines()):
-                    response_bytes += len(data.encode("utf-8")) + 1
+
+                def consume(payload: bytes) -> tuple[bool, list[ProviderEvent]]:
+                    try:
+                        data = payload.decode("utf-8", "strict")
+                    except UnicodeDecodeError:
+                        raise _StreamProtocolError(
+                            "provider_protocol_error",
+                            "The model provider sent streaming data that is not "
+                            "valid UTF-8.",
+                            True,
+                        ) from None
                     if not data.strip():
-                        continue
+                        return False, []
                     if data.strip() == "[DONE]":
-                        saw_done = True
-                        break
+                        return True, []
                     try:
                         chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        outcome = "provider_protocol_error"
-                        yield ProviderFailure(
+                    except (ValueError, RecursionError):
+                        raise _StreamProtocolError(
                             "provider_protocol_error",
                             "The model provider sent a malformed streaming chunk.",
-                            retryable=True,
-                        )
-                        return
+                            True,
+                        ) from None
                     if not isinstance(chunk, Mapping):
-                        outcome = "provider_protocol_error"
-                        yield ProviderFailure(
+                        raise _StreamProtocolError(
                             "provider_protocol_error",
                             "The model provider sent a non-object streaming chunk.",
-                            retryable=True,
+                            True,
                         )
-                        return
-                    for event in state.handle(chunk):
-                        if isinstance(event, ProviderFailure):
-                            outcome = event.code
-                            yield event
-                            return
-                        yield event
+                    try:
+                        events = state.handle(chunk)
+                    except (TypeError, ValueError, OverflowError):
+                        # A JSON-valid chunk with an unusable field type (for
+                        # example non-numeric usage counters) is still a
+                        # protocol failure, never an exception into the loop.
+                        raise _StreamProtocolError(
+                            "provider_protocol_error",
+                            "The model provider sent a malformed streaming chunk.",
+                            True,
+                        ) from None
+                    return False, events
+
+                async def payloads() -> AsyncIterator[bytes]:
+                    nonlocal response_bytes
+                    async for raw in _iter_raw_chunks(response):
+                        if not raw:
+                            continue
+                        if response_bytes + len(raw) > MAX_STREAM_RESPONSE_BYTES:
+                            # The transport already produced these bytes, so
+                            # the ledger counts them before the refusal; the
+                            # parser never allocates an event from them.
+                            response_bytes += len(raw)
+                            raise _StreamProtocolError(
+                                "provider_protocol_error",
+                                "The model provider sent a streaming response "
+                                "larger than the supported limit.",
+                                True,
+                            )
+                        response_bytes += len(raw)
+                        for payload in decoder.feed(raw):
+                            yield payload
+                    for payload in decoder.close():
+                        yield payload
+
+                try:
+                    async with aclosing(payloads()) as incoming:
+                        async for payload in incoming:
+                            saw_done, events = consume(payload)
+                            for event in events:
+                                if isinstance(event, ProviderFailure):
+                                    outcome = event.code
+                                    yield event
+                                    return
+                                yield event
+                            if saw_done:
+                                break
+                except _StreamProtocolError as exc:
+                    outcome = exc.code
+                    yield ProviderFailure(exc.code, exc.message, exc.retryable)
+                    return
 
                 if not saw_done and state.finish_reason is None:
                     # Neither a [DONE] marker nor any finish_reason: the
@@ -548,6 +828,10 @@ class OpenAICompatibleClient:
                     return
 
                 for event in state.finish():
+                    if isinstance(event, ProviderFailure):
+                        outcome = event.code
+                        yield event
+                        return
                     # The endpoint sees (and echoes) wire names; the loop and
                     # every stored transcript keep the dotted skill name.
                     if isinstance(event, ToolCallReady):
