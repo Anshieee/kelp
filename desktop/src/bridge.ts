@@ -39,6 +39,53 @@ export function parseBackendMode(value: unknown): BackendMode | null {
   return value === "hosted" || value === "local" ? value : null;
 }
 
+/**
+ * The Hosted sign-out receipt. Rust invalidates its local session and drains
+ * every stream before it makes one best-effort `DELETE /api/auth/session`, so
+ * the reply separates three outcomes:
+ *
+ * - `"confirmed"` — the server returned the exact bounded acknowledgement for
+ *   the session Rust had just dropped.
+ * - `"not_needed"` — no committed session existed, so no remote call was made.
+ * - `"unconfirmed"` — a session was dropped locally but no acknowledgement was
+ *   obtained; the previous remote session may still be live.
+ *
+ * A rejected IPC call, a missing reply, and any malformed or incoherent object
+ * are none of these: the renderer then cannot claim even the local teardown.
+ */
+export type SignOutRevocation = "confirmed" | "unconfirmed" | "not_needed";
+
+export interface SignOutReceipt {
+  ok: true;
+  revoked: 0 | 1;
+  revocation: SignOutRevocation;
+}
+
+/**
+ * Accept only a coherent receipt. `revoked` may only count a revocation the
+ * server acknowledged, so `"unconfirmed"` and `"not_needed"` must carry zero;
+ * any other pairing is an unusable reply, never a quiet success. Unknown extra
+ * keys are ignored: they cannot change which outcome the three contract fields
+ * report.
+ */
+export function parseSignOutReceipt(value: unknown): SignOutReceipt | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const receipt = value as Record<string, unknown>;
+  if (receipt.ok !== true) return null;
+  const revocation = receipt.revocation;
+  if (
+    revocation !== "confirmed" &&
+    revocation !== "unconfirmed" &&
+    revocation !== "not_needed"
+  ) {
+    return null;
+  }
+  const revoked = receipt.revoked;
+  if (revoked !== 0 && revoked !== 1) return null;
+  if (revocation !== "confirmed" && revoked !== 0) return null;
+  return { ok: true, revoked, revocation };
+}
+
 export interface Thread {
   id: string;
   title: string;
@@ -136,7 +183,7 @@ export const bridge = {
   signIn: (bearer: string, deviceLabel: string) =>
     call<{ ok: boolean }>("bridge_sign_in", { bearer, deviceLabel }),
 
-  signOut: () => call<Record<string, unknown>>("bridge_sign_out"),
+  signOut: () => call<unknown>("bridge_sign_out"),
 
   api: <T>(method: string, path: string, body?: unknown) =>
     call<T>("bridge_api", { method, path, body }),

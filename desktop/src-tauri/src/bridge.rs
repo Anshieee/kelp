@@ -5,26 +5,37 @@
 //! so a `tauri://` origin fails twice over. Rust makes the calls instead, keeps
 //! the cookie jar, and forwards SSE frames as Tauri events.
 //!
+//! The Hosted address in `KELP_SERVER_URL` is parsed once into a strict
+//! canonical origin (see [`hosted`]); an invalid override fails closed and no
+//! request is attempted with it.
+//!
+//! Two locks are shared by every path: the Hosted committed-session lock
+//! (`HostedBridge::session`) and the stream registry
+//! (`StreamRegistry::current`). They are always taken in that order — session
+//! first, registry second — and neither is held across an `.await`. The auth
+//! epoch lives inside the guarded session, so claiming an attempt, publishing
+//! one, and signing out are all ordered by that one lock. Pairing the committed
+//! client snapshot with stream registration under the session lock is what
+//! makes a sign-in or sign-out transition total: a registration that started
+//! before the transition is drained by it, and a registration that starts
+//! afterwards observes the new committed identity and is not cancelled.
+//!
 //! The bearer is used once, in `bridge_sign_in`. Nothing else carries it.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+mod hosted;
 
-#[cfg(all(
-    any(test, feature = "local-dev", feature = "bundled-runtime"),
-    target_os = "linux"
-))]
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(all(
-    any(test, feature = "local-dev", feature = "bundled-runtime"),
-    target_os = "linux"
-))]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::header::HeaderValue;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{Emitter, State};
+use tokio::time::Instant;
 
 #[cfg(all(
     any(test, feature = "local-dev", feature = "bundled-runtime"),
@@ -33,6 +44,16 @@ use tauri::{Emitter, State};
 use crate::local_transport::{LocalTransport, LocalTransportError};
 
 const SERVER_ENV: &str = "KELP_SERVER_URL";
+/// The fixed non-URL label the Hosted backend reports when the configured
+/// origin is missing or invalid. The raw override is never surfaced.
+const HOSTED_UNAVAILABLE_LABEL: &str = "unavailable";
+/// Bound for one sign-in bearer. Every token this server issues is far
+/// shorter; a larger value is refused before a request is built.
+const MAX_BEARER_LEN: usize = 4096;
+/// Bound for one CSRF token read from the accepted cookie jar.
+const MAX_CSRF_LEN: usize = 512;
+/// Bound for one session cookie value read from the accepted cookie jar.
+const MAX_SESSION_COOKIE_LEN: usize = 4096;
 /// The fixed non-URL label the Local backend reports to the webview.
 #[cfg(all(
     any(test, feature = "local-dev", feature = "bundled-runtime"),
@@ -91,6 +112,113 @@ impl ApiError {
                 .get("retryable")
                 .and_then(Value::as_bool)
                 .unwrap_or(status >= 500 || status == 429),
+        }
+    }
+
+    /// A missing or invalid `KELP_SERVER_URL`. No request is attempted.
+    fn hosted_unconfigured() -> Self {
+        Self {
+            status: 0,
+            code: "hosted_unconfigured".into(),
+            message: "The desktop has no valid hosted server address.".into(),
+            retryable: false,
+        }
+    }
+
+    /// Fixed transport failure: no URL, error text, or body.
+    fn hosted_transport() -> Self {
+        Self::transport("The server did not answer.")
+    }
+
+    /// Fixed read deadline: the body did not finish in time.
+    fn hosted_timeout() -> Self {
+        Self::transport("The server took too long to answer.")
+    }
+
+    /// A redirect is not part of the Hosted contract and is never followed or
+    /// interpreted as success.
+    fn hosted_unexpected_redirect() -> Self {
+        Self {
+            status: 502,
+            code: "unexpected_redirect".into(),
+            message: "The server returned an unexpected redirect.".into(),
+            retryable: false,
+        }
+    }
+
+    fn hosted_response_too_large() -> Self {
+        Self {
+            status: 502,
+            code: "response_too_large".into(),
+            message: "The server response was too large.".into(),
+            retryable: false,
+        }
+    }
+
+    /// A 2xx sign-in that did not carry the documented `{ok:true}` envelope.
+    fn hosted_invalid_response() -> Self {
+        Self {
+            status: 502,
+            code: "invalid_response".into(),
+            message: "The server did not return a sign-in session.".into(),
+            retryable: false,
+        }
+    }
+
+    /// A sign-in proof that cannot be put on the wire as a header value. The
+    /// rejected value is never echoed, length-counted, or otherwise surfaced.
+    fn hosted_invalid_credential() -> Self {
+        Self {
+            status: 400,
+            code: "invalid_credential".into(),
+            message: "The sign-in credential is not usable.".into(),
+            retryable: false,
+        }
+    }
+
+    /// A sign-in that finished after a newer attempt or a sign-out superseded
+    /// it. The candidate jar is discarded; the current state is untouched.
+    fn hosted_sign_in_superseded() -> Self {
+        Self {
+            status: 409,
+            code: "sign_in_superseded".into(),
+            message: "The sign-in was replaced by a newer request.".into(),
+            retryable: false,
+        }
+    }
+
+    /// The native session cannot be read, advanced, or replaced: its lock is
+    /// poisoned, or the replacement client for a transition could not be
+    /// built. Nothing was swapped, drained, or sent: this is a refusal, never
+    /// a receipt. Fixed text; no lock, builder, or panic detail, and neither
+    /// cause can be recovered in this process, so it is not retryable.
+    fn hosted_session_unavailable() -> Self {
+        Self {
+            status: 500,
+            code: "session_unavailable".into(),
+            message: "The desktop could not reach its saved session.".into(),
+            retryable: false,
+        }
+    }
+
+    /// The stream registry cannot accept a registration because its lock is
+    /// poisoned. A fixed local refusal raised before a request is built or a
+    /// task is spawned — never a transport error, and not retryable: the
+    /// registry stays poisoned for the life of the process.
+    fn hosted_stream_registry_unavailable() -> Self {
+        Self {
+            status: 500,
+            code: "stream_registry_unavailable".into(),
+            message: "The desktop could not open a live stream.".into(),
+            retryable: false,
+        }
+    }
+
+    fn from_body_read(error: hosted::BodyError) -> Self {
+        match error {
+            hosted::BodyError::TooLarge => Self::hosted_response_too_large(),
+            hosted::BodyError::Timeout => Self::hosted_timeout(),
+            hosted::BodyError::Transport => Self::hosted_transport(),
         }
     }
 }
@@ -206,12 +334,152 @@ fn encode_path_segment(segment: &str) -> String {
     out
 }
 
+/// A credential value that may be placed in a header: non-empty, bounded, and
+/// visible ASCII only. Space and all control bytes are refused, so a value
+/// can never inject a second header or smuggle a folded line.
+fn is_credential_token(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+}
+
+/// Wrap one already-validated credential as a sensitive header value.
+fn credential_header(value: &str, max: usize) -> Option<HeaderValue> {
+    if !is_credential_token(value, max) {
+        return None;
+    }
+    let mut header = HeaderValue::from_str(value).ok()?;
+    header.set_sensitive(true);
+    Some(header)
+}
+
+/// The double-submit half of a Hosted mutation, present only when the committed
+/// session has a CSRF value. An unsigned bridge omits `X-CSRF-Token` entirely
+/// rather than sending an empty one; the value is re-validated here so a header
+/// the HTTP layer would refuse never reaches a request.
+fn csrf_header(csrf: Option<&str>) -> Option<HeaderValue> {
+    csrf.and_then(|value| credential_header(value, MAX_CSRF_LEN))
+}
+
+/// Build the `Authorization: Bearer …` value from an untrusted token. The
+/// token itself is validated first; the prefix adds the one permitted space.
+fn bearer_authorization(bearer: &str) -> Option<HeaderValue> {
+    if !is_credential_token(bearer, MAX_BEARER_LEN) {
+        return None;
+    }
+    let mut header = HeaderValue::from_str(&format!("Bearer {bearer}")).ok()?;
+    header.set_sensitive(true);
+    Some(header)
+}
+
+/// Read one cookie value out of a request `Cookie` header (the same shape the
+/// jar produces). Only the exact cookie name matches; an empty value is
+/// treated as absent.
+fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    header.split(';').find_map(|pair| {
+        let pair = pair.trim();
+        let (key, value) = pair.split_once('=')?;
+        (key == name && !value.is_empty()).then_some(value)
+    })
+}
+
+/// Read the session/CSRF pair the jar would send to one URL.
+///
+/// Querying the jar (instead of re-reading `Set-Cookie`) means a cookie the
+/// policy rejected — wrong path, expired, `Secure` on a cleartext origin — is
+/// treated as a failed sign-in. The values are returned only so tests can
+/// assert they survive; the bridge never stores or logs the session value.
+fn accepted_cookies_for_url(jar: &Jar, url: &reqwest::Url) -> Result<(String, String), ApiError> {
+    let header = jar
+        .cookies(url)
+        .and_then(|value| value.to_str().ok().map(str::to_string))
+        .ok_or_else(ApiError::hosted_invalid_response)?;
+    let session = cookie_value(&header, "session")
+        .filter(|value| is_credential_token(value, MAX_SESSION_COOKIE_LEN))
+        .ok_or_else(ApiError::hosted_invalid_response)?;
+    let csrf = cookie_value(&header, "csrf")
+        .filter(|value| is_credential_token(value, MAX_CSRF_LEN))
+        .ok_or_else(ApiError::hosted_invalid_response)?;
+    // Prove the value is usable as the header it will become; a value the
+    // header layer would reject must not be committed as a session.
+    credential_header(csrf, MAX_CSRF_LEN).ok_or_else(ApiError::hosted_invalid_response)?;
+    Ok((session.to_string(), csrf.to_string()))
+}
+
+/// Prove the candidate jar kept the two cookies the server contract requires
+/// on *both* the sign-in route and an ordinary app route, and return the
+/// readable CSRF half.
+///
+/// Checking the app route as well as the sign-in route means a jar that scoped
+/// the pair to `/api/auth` (or any other subtree that does not cover the app)
+/// is a failed sign-in: the bridge would otherwise publish a session that
+/// every subsequent `/api/threads` call cannot use.
+fn accepted_session_cookies(
+    jar: &Jar,
+    sign_in_url: &reqwest::Url,
+    app_url: &reqwest::Url,
+) -> Result<(String, String), ApiError> {
+    let sign_in = accepted_cookies_for_url(jar, sign_in_url)?;
+    let app = accepted_cookies_for_url(jar, app_url)?;
+    // Different values under the same cookie name would mean the two routes
+    // are authenticated by different sessions.
+    if sign_in != app {
+        return Err(ApiError::hosted_invalid_response());
+    }
+    Ok(sign_in)
+}
+
+/// The committed sign-in contract: 2xx, `{ok:true, session:{csrf_token}}`,
+/// and a body CSRF value identical to the cookie the jar accepted. The body
+/// value is never used in place of the cookie; the equality check only rejects
+/// a response that disagrees with itself.
+fn validate_sign_in_response(
+    status: u16,
+    value: &Value,
+    csrf_cookie: &str,
+) -> Result<(), ApiError> {
+    if !(200..300).contains(&status) || value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(ApiError::hosted_invalid_response());
+    }
+    let session = value
+        .get("session")
+        .and_then(Value::as_object)
+        .ok_or_else(ApiError::hosted_invalid_response)?;
+    let body_csrf = session
+        .get("csrf_token")
+        .and_then(Value::as_str)
+        .ok_or_else(ApiError::hosted_invalid_response)?;
+    if body_csrf != csrf_cookie {
+        return Err(ApiError::hosted_invalid_response());
+    }
+    Ok(())
+}
+
+/// The Hosted backend's committed session identity.
+///
+/// `client` always exists, so an unsigned bridge can still issue a request and
+/// receive the server's 401. `csrf` is `Some` only after a fully validated
+/// sign-in; it is the exact readable cookie value the jar accepted.
+///
+/// `epoch` is the monotonic auth epoch. It is part of this guarded value — not
+/// a sibling atomic — so every read and every advance is ordered by the same
+/// lock as the client/CSRF swap. A sign-in completion can only observe a stale
+/// epoch while it holds the lock that would perform its swap, and a sign-out
+/// advances the epoch and clears the identity in one critical section.
+struct HostedSession {
+    client: reqwest::Client,
+    csrf: Option<String>,
+    epoch: u64,
+}
+
 /// The hosted backend's mutable session state. Kept intact for the default
 /// path: cookie jar, server text, and CSRF half.
 struct HostedBridge {
-    client: reqwest::Client,
+    /// `None` when the configured override failed validation: every Hosted
+    /// request is refused before a URL is built.
+    origin: Option<hosted::HostedOrigin>,
     server: String,
-    csrf: Mutex<Option<String>>,
+    session: Mutex<HostedSession>,
 }
 
 /// The one backend a [`Bridge`] talks to. The variant is fixed at startup; no
@@ -229,35 +497,23 @@ enum Backend {
     },
 }
 
-/// One local stream registration. `generation` distinguishes the current
-/// owner of a thread id from an older task that has not wound down yet.
-#[cfg(all(
-    any(test, feature = "local-dev", feature = "bundled-runtime"),
-    target_os = "linux"
-))]
-struct LocalStreamRegistration {
+/// One stream registration. `generation` distinguishes the current owner of a
+/// thread id from an older task that has not wound down yet.
+struct StreamRegistration {
     generation: u64,
     cancel: tokio::sync::watch::Sender<bool>,
 }
 
-/// Local-only stream ownership. Every open gets a fresh generation; emissions
-/// and terminal cleanup check that generation under the same lock, so a
-/// replaced task can never write to the thread map or emit into the new
-/// stream's lifetime.
-#[cfg(all(
-    any(test, feature = "local-dev", feature = "bundled-runtime"),
-    target_os = "linux"
-))]
-struct LocalStreams {
+/// Generation-checked stream ownership shared by the Hosted and Local
+/// backends. Every open gets a fresh generation; emissions and terminal
+/// cleanup check that generation under the same lock, so a replaced task can
+/// never write to the thread map or emit into the new stream's lifetime.
+struct StreamRegistry {
     next_generation: AtomicU64,
-    current: Mutex<HashMap<String, LocalStreamRegistration>>,
+    current: Mutex<HashMap<String, StreamRegistration>>,
 }
 
-#[cfg(all(
-    any(test, feature = "local-dev", feature = "bundled-runtime"),
-    target_os = "linux"
-))]
-impl LocalStreams {
+impl StreamRegistry {
     fn new() -> Self {
         Self {
             next_generation: AtomicU64::new(0),
@@ -266,13 +522,18 @@ impl LocalStreams {
     }
 
     /// Replace any current registration and return this task's generation and
-    /// cancellation receiver. The closed check happens under the same lock as
-    /// insertion, so `RunEvent::Exit` (flag, then drain) cannot be raced by a
-    /// new stream.
+    /// cancellation receiver. Local passes its shutdown flag so the closed
+    /// check happens under the same lock as insertion: `RunEvent::Exit` (flag,
+    /// then drain) cannot be raced by a new stream. Hosted passes `None`; it
+    /// has no process-lifetime closed flag.
+    ///
+    /// Callers that also need the Hosted committed identity must use
+    /// [`HostedBridge::register_stream`], which holds the session lock across
+    /// this call (session lock, then registry lock).
     fn start(
         &self,
         thread_id: &str,
-        closed: &AtomicBool,
+        closed: Option<&AtomicBool>,
     ) -> Option<(u64, tokio::sync::watch::Receiver<bool>)> {
         let generation = self
             .next_generation
@@ -280,12 +541,12 @@ impl LocalStreams {
             .wrapping_add(1);
         let (cancel, receiver) = tokio::sync::watch::channel(false);
         let mut current = self.current.lock().ok()?;
-        if closed.load(Ordering::SeqCst) {
+        if closed.is_some_and(|closed| closed.load(Ordering::SeqCst)) {
             return None;
         }
         let replaced = current.insert(
             thread_id.to_owned(),
-            LocalStreamRegistration { generation, cancel },
+            StreamRegistration { generation, cancel },
         );
         drop(current);
         if let Some(replaced) = replaced {
@@ -346,12 +607,21 @@ impl LocalStreams {
 
     /// Shutdown path: drain everything and cancel. Drained receivers no longer
     /// own an entry, so their terminal paths emit nothing.
+    ///
+    /// A poisoned registry is still drained. Taking the poisoned guard is safe
+    /// here and nowhere else: after a poison the registry is never used for
+    /// accepting (`start` keeps returning `None`) or emitting
+    /// (`emit_if_current`/`finish_if_current` keep returning `false`), so the
+    /// only remaining effect is to signal cancellation and drop the senders.
+    /// Leaving the streams running would be worse than reading a map whose
+    /// worst case after a panic is a lost or stale entry — either way the
+    /// entries are removed and only their cancellation channel is touched.
     fn cancel_all(&self) {
-        let Ok(mut current) = self.current.lock() else {
-            return;
+        let mut current = match self.current.lock() {
+            Ok(current) => current,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        let drained: Vec<LocalStreamRegistration> =
-            current.drain().map(|(_, entry)| entry).collect();
+        let drained: Vec<StreamRegistration> = current.drain().map(|(_, entry)| entry).collect();
         drop(current);
         for entry in drained {
             let _ = entry.cancel.send(true);
@@ -361,58 +631,300 @@ impl LocalStreams {
 
 pub struct Bridge {
     backend: Backend,
-    /// Hosted per-thread cancellation senders. Hosted semantics are unchanged.
-    streams: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
-    /// Local-only generation-checked registrations.
-    #[cfg(all(
-        any(test, feature = "local-dev", feature = "bundled-runtime"),
-        target_os = "linux"
-    ))]
-    local_streams: Arc<LocalStreams>,
+    /// Generation-checked stream registrations for whichever backend this
+    /// bridge owns. One registry means Hosted and Local share the same
+    /// replace/signal/suppress mechanics.
+    streams: Arc<StreamRegistry>,
     reachable: Mutex<Option<bool>>,
 }
 
 impl HostedBridge {
     fn new() -> Self {
-        let server = std::env::var(SERVER_ENV)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_SERVER.to_string());
-        let server = server.trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder()
-            .cookie_store(true)
-            .build()
-            .expect("failed to build the bridge HTTP client");
-        Self {
-            client,
-            server,
-            csrf: Mutex::new(None),
+        let configured = match std::env::var(SERVER_ENV) {
+            Ok(value) => Some(value),
+            // A non-Unicode value is an invalid override, not an absent one:
+            // it must fail closed instead of falling back to the default.
+            Err(std::env::VarError::NotUnicode(_)) => return Self::invalid(),
+            Err(std::env::VarError::NotPresent) => None,
+        };
+        Self::from_configured(configured)
+    }
+
+    /// Build from an already-read override. `None` and an empty/whitespace
+    /// value select the build default; anything else must parse exactly.
+    fn from_configured(configured: Option<String>) -> Self {
+        let raw = configured.filter(|value| !value.trim().is_empty());
+        let origin = match raw {
+            None => hosted::HostedOrigin::parse(DEFAULT_SERVER).ok(),
+            Some(raw) => hosted::HostedOrigin::parse(&raw).ok(),
+        };
+        match origin {
+            Some(origin) => {
+                let server = origin.as_str().to_string();
+                Self::with_origin(origin, server)
+            }
+            None => Self::invalid(),
         }
     }
 
-    fn csrf_token(&self) -> String {
-        self.csrf
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
-            .unwrap_or_default()
+    fn with_origin(origin: hosted::HostedOrigin, server: String) -> Self {
+        Self {
+            origin: Some(origin),
+            server,
+            session: Mutex::new(HostedSession {
+                client: Self::client(),
+                csrf: None,
+                epoch: 0,
+            }),
+        }
     }
+
+    fn invalid() -> Self {
+        Self {
+            origin: None,
+            server: HOSTED_UNAVAILABLE_LABEL.to_string(),
+            session: Mutex::new(HostedSession {
+                client: Self::client(),
+                csrf: None,
+                epoch: 0,
+            }),
+        }
+    }
+
+    fn client() -> reqwest::Client {
+        Self::client_with_jar(Arc::new(Jar::default()))
+    }
+
+    /// Build one client over an explicit jar. A sign-in uses a fresh jar so
+    /// the shared/committed jar is never mutated by an unvalidated response;
+    /// the caller queries this jar directly to prove the cookies survived the
+    /// cookie policy (path, domain, expiry, secure) before publishing.
+    ///
+    /// Startup and candidate construction treat a builder failure as a broken
+    /// invariant (there is no session to refuse yet). Transition paths use
+    /// [`Self::try_client_with_jar`] instead, so a builder failure becomes a
+    /// fixed refusal rather than a panic — and never a panic under a lock.
+    fn client_with_jar(jar: Arc<Jar>) -> reqwest::Client {
+        Self::try_client_with_jar(jar).expect("failed to build the bridge HTTP client")
+    }
+
+    /// The fallible form of [`Self::client_with_jar`]. Every client shares the
+    /// same policy: no ambient proxy, no redirect following, one connect
+    /// timeout. A failure is reported as the fixed native session refusal, with
+    /// no builder or TLS detail.
+    fn try_client_with_jar(jar: Arc<Jar>) -> Result<reqwest::Client, ApiError> {
+        reqwest::Client::builder()
+            .cookie_provider(jar)
+            // System/ambient proxy configuration must not reroute Hosted
+            // traffic, and a redirect is a server behaviour change that this
+            // bridge does not follow.
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(hosted::CONNECT_TIMEOUT)
+            .build()
+            .map_err(|_| ApiError::hosted_session_unavailable())
+    }
+
+    fn origin(&self) -> Result<&hosted::HostedOrigin, ApiError> {
+        self.origin
+            .as_ref()
+            .ok_or_else(ApiError::hosted_unconfigured)
+    }
+
+    /// Snapshot the committed request identity. Cloning a `reqwest::Client`
+    /// shares its jar; holding the lock only for the clone keeps a slow
+    /// request from blocking a concurrent sign-in or sign-out.
+    ///
+    /// A poisoned session lock is a fixed local refusal: an ordinary REST call
+    /// must be refused before a URL or request exists, never downgraded to an
+    /// unsigned client that would silently hit the server without its session.
+    /// A healthy but unsigned bridge still returns `(client, None)`, which is
+    /// the unchanged "no CSRF header" behaviour.
+    fn snapshot(&self) -> Result<(reqwest::Client, Option<String>), ApiError> {
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| ApiError::hosted_session_unavailable())?;
+        Ok((session.client.clone(), session.csrf.clone()))
+    }
+
+    /// Snapshot the committed client and register this thread's stream in one
+    /// critical section.
+    ///
+    /// Lock order is Hosted session then stream registry — the same order used
+    /// by [`Self::commit_session`] and [`Self::take_session_for_sign_out`].
+    /// Holding the session lock across the registration is what closes the
+    /// snapshot/registration window: a session replacement or sign-out drain
+    /// cannot fall between the two, so the stream is either registered before
+    /// the transition (and drained by it) or registered after it (and bound to
+    /// the new committed identity). No lock is held across an `.await`; the
+    /// caller spawns the request after this returns.
+    ///
+    /// Both refusals are fixed and local, raised before the command spawns a
+    /// task or builds a URL: a poisoned session lock is `session_unavailable`,
+    /// and a poisoned registry (Hosted has no closed flag, so `start` can only
+    /// refuse for that reason) is `stream_registry_unavailable`. Neither is a
+    /// transport error and neither is retryable.
+    fn register_stream(
+        &self,
+        streams: &StreamRegistry,
+        thread_id: &str,
+    ) -> Result<
+        (
+            reqwest::Client,
+            Option<String>,
+            u64,
+            tokio::sync::watch::Receiver<bool>,
+        ),
+        ApiError,
+    > {
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| ApiError::hosted_session_unavailable())?;
+        let client = session.client.clone();
+        let csrf = session.csrf.clone();
+        let started = streams.start(thread_id, None);
+        drop(session);
+        let (generation, cancel) =
+            started.ok_or_else(ApiError::hosted_stream_registry_unavailable)?;
+        Ok((client, csrf, generation, cancel))
+    }
+
+    /// Start a sign-in attempt and return its epoch.
+    ///
+    /// The epoch is advanced inside the guarded session, so this claim is
+    /// ordered against every commit and sign-out transition through the same
+    /// lock. A poisoned session lock cannot produce a usable epoch: the
+    /// returned error is a fixed refusal, and the caller sends no request.
+    fn begin_attempt(&self) -> Result<u64, ApiError> {
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| ApiError::hosted_session_unavailable())?;
+        session.epoch = session.epoch.wrapping_add(1);
+        Ok(session.epoch)
+    }
+
+    /// Publish one fully validated sign-in. The epoch check and the swap happen
+    /// under the same lock, so no newer attempt and no sign-out can interleave
+    /// between them: both advance the same guarded epoch, which means a stale
+    /// completion either sees the newer value here or has already published
+    /// before the newer transition began.
+    ///
+    /// A stale epoch and an unusable lock are distinct outcomes: the caller
+    /// reports the first as `sign_in_superseded` and the second as a session
+    /// failure. Neither swaps the client, replaces the CSRF value, or drains a
+    /// stream.
+    ///
+    /// Every stream opened under the previous committed identity is drained in
+    /// the same critical section (session lock, then registry lock): a new
+    /// session neither inherits old-session subscriptions nor cancels one that
+    /// opens after the swap, which binds to the new client instead.
+    fn commit_session(
+        &self,
+        streams: &StreamRegistry,
+        attempt: u64,
+        client: reqwest::Client,
+        csrf: String,
+    ) -> Result<(), CommitError> {
+        let mut session = self.session.lock().map_err(|_| CommitError::Unavailable)?;
+        if session.epoch != attempt {
+            return Err(CommitError::Stale);
+        }
+        session.client = client;
+        session.csrf = Some(csrf);
+        streams.cancel_all();
+        Ok(())
+    }
+
+    /// Validate one sign-in completion against its candidate jar and publish
+    /// only when every check passes. The candidate client is moved into the
+    /// committed slot atomically with the CSRF half; on any failure the
+    /// previously committed identity (or the unsigned initial state) remains.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_sign_in(
+        &self,
+        streams: &StreamRegistry,
+        attempt: u64,
+        client: reqwest::Client,
+        jar: &Jar,
+        sign_in_url: &reqwest::Url,
+        app_url: &reqwest::Url,
+        status: u16,
+        value: &Value,
+    ) -> Result<(), ApiError> {
+        let (_session, csrf) = accepted_session_cookies(jar, sign_in_url, app_url)?;
+        validate_sign_in_response(status, value, &csrf)?;
+        self.commit_session(streams, attempt, client, csrf)
+            .map_err(|error| match error {
+                CommitError::Stale => ApiError::hosted_sign_in_superseded(),
+                CommitError::Unavailable => ApiError::hosted_session_unavailable(),
+            })
+    }
+
+    /// Invalidate the local identity and hand back the old snapshot for a
+    /// best-effort remote revocation.
+    ///
+    /// The epoch bump and the swap are one critical section: an in-flight
+    /// sign-in has either already published (and is captured here) or will
+    /// observe the advanced epoch and refuse, and an attempt that begins after
+    /// this transition claims its epoch from the fresh slot and publishes into
+    /// it without being clobbered. A newer sign-in is never touched by the old
+    /// snapshot's late remote call.
+    ///
+    /// Every stream registration is drained under the same session lock
+    /// (session lock, then registry lock), so no registration can slip between
+    /// the identity swap and the drain. A stream opened after this call takes
+    /// the fresh unsigned client and is not cancelled.
+    ///
+    /// A poisoned session lock means none of that happened: the error is
+    /// returned instead of a snapshot, and the caller must not build a receipt
+    /// or attempt a remote call.
+    fn take_session_for_sign_out(
+        &self,
+        streams: &StreamRegistry,
+    ) -> Result<Option<(reqwest::Client, String)>, ApiError> {
+        // Build the replacement client before the critical section: a builder
+        // failure is then a fixed refusal taken without holding the lock (and
+        // without a panic under it), and the lock is only held for the swap and
+        // drain.
+        let fresh = Self::try_client_with_jar(Arc::new(Jar::default()))?;
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| ApiError::hosted_session_unavailable())?;
+        // Advance before the transition so a completion that is still in
+        // flight can never publish into the slot this call is about to clear.
+        session.epoch = session.epoch.wrapping_add(1);
+        // Replace the jar even when the slot already looks unsigned: the
+        // sign-out contract is that no client from before this call survives,
+        // and the fresh client is what a later sign-in replaces atomically.
+        let csrf = session.csrf.take();
+        let client = std::mem::replace(&mut session.client, fresh);
+        // Drain while the identity is still locked: a concurrent registration
+        // either completed before this point (and is cancelled) or blocks until
+        // the fresh client is visible.
+        streams.cancel_all();
+        Ok(csrf.map(|csrf| (client, csrf)))
+    }
+}
+
+/// Why a sign-in completion could not be published. Kept distinct so a stale
+/// completion is never reported as a broken session store, and vice versa.
+#[derive(Debug, PartialEq, Eq)]
+enum CommitError {
+    /// A newer attempt or a sign-out advanced the guarded epoch first.
+    Stale,
+    /// The session lock is poisoned, so the epoch could not even be read.
+    Unavailable,
 }
 
 impl Bridge {
     /// The default hosted bridge. Behaviour is unchanged from the first
     /// bridge: `KELP_SERVER_URL`, a cookie jar, and per-session CSRF.
     pub fn new() -> Self {
-        Self {
-            backend: Backend::Hosted(HostedBridge::new()),
-            streams: Mutex::new(HashMap::new()),
-            #[cfg(all(
-                any(test, feature = "local-dev", feature = "bundled-runtime"),
-                target_os = "linux"
-            ))]
-            local_streams: Arc::new(LocalStreams::new()),
-            reachable: Mutex::new(None),
-        }
+        Self::from_backend(Backend::Hosted(HostedBridge::new()))
     }
 
     /// A bridge bound to one verified Local transport and its owned child's
@@ -422,15 +934,27 @@ impl Bridge {
         target_os = "linux"
     ))]
     pub(crate) fn local(transport: LocalTransport, closed: Arc<AtomicBool>) -> Self {
+        Self::from_backend(Backend::Local {
+            transport: Arc::new(transport),
+            closed,
+        })
+    }
+
+    fn from_backend(backend: Backend) -> Self {
         Self {
-            backend: Backend::Local {
-                transport: Arc::new(transport),
-                closed,
-            },
-            streams: Mutex::new(HashMap::new()),
-            local_streams: Arc::new(LocalStreams::new()),
+            backend,
+            streams: Arc::new(StreamRegistry::new()),
             reachable: Mutex::new(None),
         }
+    }
+
+    /// Test-only constructor that exercises the Hosted override path without
+    /// mutating process environment.
+    #[cfg(test)]
+    fn hosted_with_server(configured: Option<&str>) -> Self {
+        Self::from_backend(Backend::Hosted(HostedBridge::from_configured(
+            configured.map(str::to_string),
+        )))
     }
 
     fn hosted(&self) -> Option<&HostedBridge> {
@@ -475,27 +999,43 @@ impl Bridge {
     }
 
     fn cancel_stream(&self, thread_id: &str) {
-        if let Ok(mut streams) = self.streams.lock() {
-            if let Some(tx) = streams.remove(thread_id) {
-                let _ = tx.send(true);
-            }
-        }
+        // Signal the current owner without deleting its registration: the
+        // task's own terminal path emits `closed` and removes only its
+        // generation.
+        self.streams.cancel_current(thread_id);
     }
 
-    /// Cancel every live stream. Used on Local sign-out and on
-    /// `RunEvent::Exit`; clearing the map releases every sender.
+    /// Cancel every live stream. Used on sign-out and on `RunEvent::Exit`;
+    /// draining the map releases every sender, and the tasks' terminal paths
+    /// then see they are no longer current and emit nothing.
     #[cfg_attr(not(feature = "local-dev"), allow(dead_code))]
     pub(crate) fn cancel_all_streams(&self) {
-        if let Ok(mut streams) = self.streams.lock() {
-            for (_, tx) in streams.drain() {
-                let _ = tx.send(true);
+        self.streams.cancel_all();
+    }
+
+    /// The local half of a Hosted sign-out: clear the committed identity, drain
+    /// every stream, and hand back the previous snapshot for a best-effort
+    /// remote revocation.
+    ///
+    /// Any refusal from the transition (a poisoned session lock, or a
+    /// replacement client that could not be built) means no swap, no CSRF
+    /// clear, and no drain happened, and the only honest outcome is an error.
+    /// The stream registry is then drained anyway, outside the failed lock and
+    /// on this task, so the tasks that were bound to the un-clearable session
+    /// stop emitting even though the identity survives. Taking only the
+    /// registry lock cannot invert the session-then-registry order, because no
+    /// session guard exists on the failed path.
+    fn take_hosted_session_for_sign_out(
+        &self,
+        hosted: &HostedBridge,
+    ) -> Result<Option<(reqwest::Client, String)>, ApiError> {
+        match hosted.take_session_for_sign_out(&self.streams) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                self.cancel_all_streams();
+                Err(error)
             }
         }
-        #[cfg(all(
-            any(test, feature = "local-dev", feature = "bundled-runtime"),
-            target_os = "linux"
-        ))]
-        self.local_streams.cancel_all();
     }
 
     /// Tell every window whether the server can be reached, but only when the
@@ -560,7 +1100,152 @@ fn check_api_route(method: &reqwest::Method, path: &str) -> Result<(), ApiError>
     }
 }
 
+/// Map one Hosted response status and parsed body to the bridge error shape.
+///
+/// Redirects are never followed by the client, and a 3xx is never parsed as a
+/// success envelope; it is a fixed refusal with no location or body text.
+fn hosted_status(status: u16, body: &Value) -> Result<(), ApiError> {
+    if (300..400).contains(&status) {
+        return Err(ApiError::hosted_unexpected_redirect());
+    }
+    if status >= 400 {
+        return Err(ApiError::from_body(status, body));
+    }
+    Ok(())
+}
+
+/// What the bridge can honestly say about the remote half of a sign-out.
+///
+/// Local jar clearing is never evidence of a remote revocation: only an
+/// explicit server acknowledgement moves an outcome to `Confirmed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevocationOutcome {
+    /// The server acknowledged the exact bounded contract.
+    Confirmed(u64),
+    /// A committed session existed but no acknowledgement was obtained.
+    Unconfirmed,
+    /// No committed session existed, so no remote call was attempted.
+    NotNeeded,
+}
+
+impl RevocationOutcome {
+    /// The fixed IPC label. Renderer code branches on this string.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Confirmed(_) => "confirmed",
+            Self::Unconfirmed => "unconfirmed",
+            Self::NotNeeded => "not_needed",
+        }
+    }
+
+    /// The backward-compatible `revoked` count. Only a confirmed outcome may
+    /// report a non-zero value.
+    fn count(self) -> u64 {
+        match self {
+            Self::Confirmed(revoked) => revoked,
+            Self::Unconfirmed | Self::NotNeeded => 0,
+        }
+    }
+}
+
+/// Classify a sign-out completion from the pure facts: whether a committed
+/// session was captured, and the remote exchange result if one was attempted.
+///
+/// `Confirmed` requires a bounded, exact acknowledgement: a 2xx status and a
+/// JSON object carrying `ok: true` and `revoked` equal to the integer `0` or
+/// `1`. A transport fault (`None`), a redirect, a non-2xx envelope, a missing
+/// or malformed count, or any other shape stays `Unconfirmed`.
+fn revocation_outcome(had_session: bool, remote: Option<(u16, &Value)>) -> RevocationOutcome {
+    if !had_session {
+        return RevocationOutcome::NotNeeded;
+    }
+    let Some((status, value)) = remote else {
+        return RevocationOutcome::Unconfirmed;
+    };
+    if !(200..300).contains(&status) {
+        return RevocationOutcome::Unconfirmed;
+    }
+    let Some(object) = value.as_object() else {
+        return RevocationOutcome::Unconfirmed;
+    };
+    if object.get("ok").and_then(Value::as_bool) != Some(true) {
+        return RevocationOutcome::Unconfirmed;
+    }
+    match object.get("revoked").and_then(Value::as_u64) {
+        Some(revoked @ (0 | 1)) => RevocationOutcome::Confirmed(revoked),
+        _ => RevocationOutcome::Unconfirmed,
+    }
+}
+
+/// The one sign-out IPC payload. `ok`/`revoked` stay for existing callers; the
+/// fixed `revocation` label tells the renderer whether a remote revocation was
+/// actually acknowledged.
+fn sign_out_payload(outcome: RevocationOutcome) -> Value {
+    json!({
+        "ok": true,
+        "revoked": outcome.count(),
+        "revocation": outcome.label(),
+    })
+}
+
 impl Bridge {
+    /// Perform one Hosted exchange over an explicit request identity. The
+    /// deadline starts before the header phase and is passed unchanged to the
+    /// body read, so headers and body share one budget. `client` may be the
+    /// committed client or the snapshot a sign-out captured, which is what
+    /// keeps a late sign-out from touching a newer session.
+    async fn hosted_exchange(
+        &self,
+        app: &tauri::AppHandle,
+        origin: &hosted::HostedOrigin,
+        client: &reqwest::Client,
+        csrf: Option<&str>,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value), ApiError> {
+        let url = origin
+            .url_for(path)
+            .ok_or_else(ApiError::hosted_unconfigured)?;
+        let deadline = Instant::now() + hosted::REST_TIMEOUT;
+        let mut request = client.request(method.clone(), url);
+
+        if method != reqwest::Method::GET {
+            // Rust is not a browser: it supplies the same-origin proof itself.
+            // The double-submit half is sent only when a committed session has
+            // a CSRF value; an unsigned bridge omits the header rather than
+            // sending an empty one.
+            request = request.header(reqwest::header::ORIGIN, origin.as_str());
+            if let Some(csrf) = csrf_header(csrf) {
+                request = request.header("X-CSRF-Token", csrf);
+            }
+        }
+        if let Some(payload) = body {
+            request = request.json(&payload);
+        }
+
+        let mut response = match tokio::time::timeout_at(deadline, request.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                self.note_reachability(app, false);
+                return Err(ApiError::hosted_transport());
+            }
+            Err(_) => {
+                self.note_reachability(app, false);
+                return Err(ApiError::hosted_timeout());
+            }
+        };
+        // Any answer at all — including a 500 — proves the server is there.
+        self.note_reachability(app, true);
+
+        let status = response.status().as_u16();
+        let body = hosted::read_body_until(&mut response, hosted::REST_BODY_LIMIT, deadline)
+            .await
+            .map_err(ApiError::from_body_read)?;
+        let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        Ok((status, value))
+    }
+
     async fn hosted_request(
         &self,
         app: &tauri::AppHandle,
@@ -568,41 +1253,17 @@ impl Bridge {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, ApiError> {
-        let hosted = self
-            .hosted()
-            .ok_or_else(|| ApiError::transport("Unsupported bridge request"))?;
-        let mut request = hosted
-            .client
-            .request(method.clone(), format!("{}{}", hosted.server, path));
-
-        if method != reqwest::Method::GET {
-            // Rust is not a browser: it supplies the same-origin proof and the
-            // double-submit half itself.
-            request = request
-                .header("Origin", &hosted.server)
-                .header("X-CSRF-Token", hosted.csrf_token());
-        }
-        if let Some(payload) = body {
-            request = request.json(&payload);
-        }
-
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                self.note_reachability(app, false);
-                return Err(ApiError::transport(error.to_string()));
-            }
-        };
-        // Any answer at all — including a 500 — proves the server is there.
-        self.note_reachability(app, true);
-
-        let status = response.status().as_u16();
-        let text = response.text().await.unwrap_or_default();
-        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-
-        if status >= 400 {
-            return Err(ApiError::from_body(status, &value));
-        }
+        let hosted = self.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
+        let origin = hosted.origin()?;
+        // Refused here, before a URL or request exists: a poisoned session lock
+        // must never be downgraded to an unsigned ordinary request.
+        let (client, csrf) = hosted.snapshot()?;
+        let (status, value) = self
+            .hosted_exchange(app, origin, &client, csrf.as_deref(), method, path, body)
+            .await?;
+        // Redirects are not followed by the client and are never treated as a
+        // success envelope.
+        hosted_status(status, &value)?;
         Ok(value)
     }
 }
@@ -630,12 +1291,41 @@ fn local_error(status: u16, body: &[u8]) -> ApiError {
     ApiError::from_body(status, &value)
 }
 
-#[cfg(all(
-    any(test, feature = "local-dev", feature = "bundled-runtime"),
-    target_os = "linux"
-))]
-fn emit_local_state(
-    streams: &LocalStreams,
+/// The three ways the header phase of one SSE subscription can end.
+enum StreamHeaders<T> {
+    Ready(T),
+    Cancelled,
+    TimedOut,
+}
+
+/// Wait for one response under both the caller's cancellation signal and a
+/// finite header deadline. Cancellation is checked first, so a close that
+/// races a slow dial still tears the task down without waiting for the
+/// deadline. Dropping the send future cancels the underlying request.
+async fn race_stream_headers<T>(
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    deadline: Instant,
+    future: impl Future<Output = T>,
+) -> StreamHeaders<T> {
+    if *cancel.borrow() {
+        return StreamHeaders::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        // `changed()` also returns `Err` when every sender was dropped, which
+        // is a cancellation for this task.
+        _ = cancel.changed() => StreamHeaders::Cancelled,
+        result = tokio::time::timeout_at(deadline, future) => match result {
+            Ok(value) => StreamHeaders::Ready(value),
+            Err(_) => StreamHeaders::TimedOut,
+        },
+    }
+}
+
+/// Emit one stream state only while this task still owns the thread. A
+/// replaced task's emission is dropped under the registration lock.
+fn emit_stream_state(
+    streams: &StreamRegistry,
     handle: &tauri::AppHandle,
     thread_id: &str,
     generation: u64,
@@ -646,12 +1336,10 @@ fn emit_local_state(
     });
 }
 
-#[cfg(all(
-    any(test, feature = "local-dev", feature = "bundled-runtime"),
-    target_os = "linux"
-))]
-fn finish_local_stream(
-    streams: &LocalStreams,
+/// Emit the terminal `closed` state and remove only this generation. A stale
+/// task cannot remove the new owner's registration or emit its terminal state.
+fn finish_stream(
+    streams: &StreamRegistry,
     handle: &tauri::AppHandle,
     thread_id: &str,
     generation: u64,
@@ -706,7 +1394,7 @@ impl Bridge {
     fn close_local_stream(&self, thread_id: &str) {
         // Signal the current owner without deleting its registration: the
         // task's own terminal path emits `closed` and removes only its token.
-        self.local_streams.cancel_current(thread_id);
+        self.streams.cancel_current(thread_id);
     }
 
     /// Execute one Local REST call through the sealed transport method. The
@@ -752,11 +1440,11 @@ impl Bridge {
         let closed = self
             .local_closed_flag()
             .ok_or_else(ApiError::local_unavailable)?;
-        let streams = Arc::clone(&self.local_streams);
+        let streams = Arc::clone(&self.streams);
 
         // Atomic with the closed check inside `start`: Exit sets the flag and
         // then drains, so a new registration cannot slip past the shutdown.
-        let Some((generation, mut cancel_rx)) = streams.start(&thread_id, &closed) else {
+        let Some((generation, mut cancel_rx)) = streams.start(&thread_id, Some(&closed)) else {
             return Err(ApiError::local_unavailable());
         };
 
@@ -766,11 +1454,11 @@ impl Bridge {
             let response = match transport.open_stream(&id, after, &mut cancel_rx).await {
                 Ok(response) => response,
                 Err(LocalTransportError::Cancelled) => {
-                    finish_local_stream(&streams, &handle, &id, generation);
+                    finish_stream(&streams, &handle, &id, generation);
                     return;
                 }
                 Err(_) => {
-                    emit_local_state(
+                    emit_stream_state(
                         &streams,
                         &handle,
                         &id,
@@ -781,14 +1469,14 @@ impl Bridge {
                             "message": "The local sidecar did not answer the live stream.",
                         }),
                     );
-                    finish_local_stream(&streams, &handle, &id, generation);
+                    finish_stream(&streams, &handle, &id, generation);
                     return;
                 }
             };
 
             let status = response.status().as_u16();
             if status == 401 {
-                emit_local_state(
+                emit_stream_state(
                     &streams,
                     &handle,
                     &id,
@@ -800,11 +1488,11 @@ impl Bridge {
                         "message": "The local sidecar rejected the desktop owner credential.",
                     }),
                 );
-                finish_local_stream(&streams, &handle, &id, generation);
+                finish_stream(&streams, &handle, &id, generation);
                 return;
             }
             if !response.status().is_success() {
-                emit_local_state(
+                emit_stream_state(
                     &streams,
                     &handle,
                     &id,
@@ -816,11 +1504,11 @@ impl Bridge {
                         "message": "The local sidecar refused the live stream.",
                     }),
                 );
-                finish_local_stream(&streams, &handle, &id, generation);
+                finish_stream(&streams, &handle, &id, generation);
                 return;
             }
 
-            emit_local_state(
+            emit_stream_state(
                 &streams,
                 &handle,
                 &id,
@@ -850,7 +1538,7 @@ impl Bridge {
                                 }
                             }
                             if buffer.len() > LOCAL_STREAM_FRAME_LIMIT {
-                                emit_local_state(
+                                emit_stream_state(
                                     &streams,
                                     &handle,
                                     &id,
@@ -865,7 +1553,7 @@ impl Bridge {
                             }
                         }
                         Some(Err(_)) => {
-                            emit_local_state(
+                            emit_stream_state(
                                 &streams,
                                 &handle,
                                 &id,
@@ -883,7 +1571,7 @@ impl Bridge {
                 }
             }
 
-            finish_local_stream(&streams, &handle, &id, generation);
+            finish_stream(&streams, &handle, &id, generation);
         });
 
         Ok(())
@@ -918,48 +1606,80 @@ pub async fn bridge_sign_in(
         // command.
         return Err(ApiError::local_sign_in_refused());
     }
-    let hosted = bridge
-        .hosted()
-        .ok_or_else(|| ApiError::transport("Unsupported bridge request"))?;
-    let response = match hosted
-        .client
-        .post(format!("{}/api/auth/session", hosted.server))
-        .header("Authorization", format!("Bearer {bearer}"))
-        .json(&json!({ "device_label": device_label }))
-        .send()
-        .await
+    let hosted = bridge.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
+    let origin = hosted.origin()?;
+    // Refuse malformed proofs before building a URL or dialing. The error is
+    // fixed and never contains the token or its length.
+    let authorization =
+        bearer_authorization(&bearer).ok_or_else(ApiError::hosted_invalid_credential)?;
+    let url = origin
+        .url_for("/api/auth/session")
+        .ok_or_else(ApiError::hosted_unconfigured)?;
+    // Publication also proves the accepted cookies are visible to an ordinary
+    // app route, not just the sign-in route.
+    let app_url = origin
+        .url_for("/api/threads")
+        .ok_or_else(ApiError::hosted_unconfigured)?;
+
+    // The attempt epoch is claimed before the request, under the same lock that
+    // guards the committed identity. A later sign-in or a sign-out advances it,
+    // and `commit_session` then refuses this completion. If the epoch cannot be
+    // claimed at all, nothing is sent.
+    let attempt = hosted.begin_attempt()?;
+
+    // The candidate client owns its own jar. Nothing a failed, oversize, or
+    // malformed sign-in writes is visible to the committed client, and the
+    // committed jar is untouched until every check below passes.
+    let jar = Arc::new(Jar::default());
+    let client = HostedBridge::client_with_jar(Arc::clone(&jar));
+    let deadline = Instant::now() + hosted::REST_TIMEOUT;
+
+    let mut response = match tokio::time::timeout_at(
+        deadline,
+        client
+            .post(url.clone())
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .json(&json!({ "device_label": device_label }))
+            .send(),
+    )
+    .await
     {
-        Ok(response) => response,
-        Err(error) => {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => {
             bridge.note_reachability(&app, false);
-            return Err(ApiError::transport(error.to_string()));
+            return Err(ApiError::hosted_transport());
+        }
+        Err(_) => {
+            bridge.note_reachability(&app, false);
+            return Err(ApiError::hosted_timeout());
         }
     };
     bridge.note_reachability(&app, true);
 
-    // Capture the CSRF half before the body is consumed: it is the cookie the
-    // browser would have read with document.cookie.
-    for value in response
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-    {
-        if let Ok(cookie) = value.to_str() {
-            if let Some(rest) = cookie.strip_prefix("csrf=") {
-                let token = rest.split(';').next().unwrap_or("").to_string();
-                if let Ok(mut slot) = hosted.csrf.lock() {
-                    *slot = Some(token);
-                }
-            }
-        }
-    }
-
     let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
-    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    if status >= 400 {
-        return Err(ApiError::from_body(status, &value));
-    }
+    let body = hosted::read_body_until(&mut response, hosted::REST_BODY_LIMIT, deadline)
+        .await
+        .map_err(ApiError::from_body_read)?;
+    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+
+    // A 3xx or >=400 is the server's fixed error, still with the previous
+    // committed identity (initially unsigned). Nothing is published here.
+    hosted_status(status, &value)?;
+
+    // Only a valid 2xx envelope, valid jar-backed cookies on both the sign-in
+    // and app routes, and a matching body CSRF may replace the committed
+    // session.
+    hosted.publish_sign_in(
+        &bridge.streams,
+        attempt,
+        client,
+        &jar,
+        &url,
+        &app_url,
+        status,
+        &value,
+    )?;
+
     Ok(value)
 }
 
@@ -978,15 +1698,52 @@ pub async fn bridge_sign_out(
         bridge.cancel_all_streams();
         return Err(ApiError::local_sign_out_refused());
     }
-    let result = bridge
-        .hosted_request(&app, reqwest::Method::DELETE, "/api/auth/session", None)
-        .await;
-    if let Some(hosted) = bridge.hosted() {
-        if let Ok(mut slot) = hosted.csrf.lock() {
-            *slot = None;
-        }
-    }
-    result
+    let hosted = bridge.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
+
+    // Invalidate locally first: advance the epoch (so an in-flight sign-in
+    // cannot publish), swap in a fresh unsigned jar, and drain every stream —
+    // all in one critical section, so no registration can land between the
+    // identity swap and the drain holding the old client. The old snapshot is
+    // captured for a best-effort remote revocation; the completion below never
+    // writes to the live state, so a newer sign-in is not clobbered.
+    //
+    // If the native session cannot be cleared, this returns a fixed error and
+    // the command rejects: there is no receipt for a sign-out that did not
+    // happen, and no request is attempted. The renderer treats an IPC rejection
+    // as "could not confirm", never as a completed local logout.
+    let snapshot = bridge.take_hosted_session_for_sign_out(hosted)?;
+    let had_session = snapshot.is_some();
+
+    let remote = match snapshot {
+        Some((client, csrf)) => match hosted.origin() {
+            Ok(origin) => bridge
+                .hosted_exchange(
+                    &app,
+                    origin,
+                    &client,
+                    Some(&csrf),
+                    reqwest::Method::DELETE,
+                    "/api/auth/session",
+                    None,
+                )
+                .await
+                .ok(),
+            // A committed session existed but this bridge has no usable
+            // origin, so no remote call was attempted.
+            Err(_) => None,
+        },
+        // Nothing was signed in locally, so there is no remote session this
+        // bridge can honestly claim to have revoked.
+        None => None,
+    };
+
+    // Clearing the local jar is not evidence of a remote revocation: only an
+    // exact bounded server acknowledgement is reported as `confirmed`, and any
+    // transport fault, redirect, or malformed body as `unconfirmed`.
+    Ok(sign_out_payload(revocation_outcome(
+        had_session,
+        remote.as_ref().map(|(status, value)| (*status, value)),
+    )))
 }
 
 #[tauri::command]
@@ -1061,75 +1818,147 @@ pub async fn bridge_open_stream(
             return Err(ApiError::transport("Unsupported bridge request"));
         }
     }
-    bridge.cancel_stream(&thread_id);
+    let hosted = bridge.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
+    let origin = hosted.origin()?;
+    let url = origin
+        .url_for(&format!(
+            "/api/threads/{}/stream?after={}",
+            encode_path_segment(&thread_id),
+            after
+        ))
+        .ok_or_else(ApiError::hosted_unconfigured)?;
+    let streams = Arc::clone(&bridge.streams);
 
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-    if let Ok(mut streams) = bridge.streams.lock() {
-        streams.insert(thread_id.clone(), cancel_tx);
-    }
+    // Snapshot the committed client and register this stream in one critical
+    // section (session lock, then registry lock), so a sign-in or sign-out
+    // transition cannot fall between them. Registration is also atomic with
+    // the cancellation signal, so an older task either sees the new generation
+    // under the same lock (and emits nothing) or is already gone. There is no
+    // Hosted closed flag.
+    //
+    // A refused identity or registry is a fixed local error, propagated before
+    // the task below is spawned or any request is built — never `transport`.
+    let (client, _csrf, generation, mut cancel_rx) =
+        hosted.register_stream(&streams, &thread_id)?;
 
-    let hosted = bridge
-        .hosted()
-        .ok_or_else(|| ApiError::transport("Unsupported bridge request"))?;
-    let client = hosted.client.clone();
-    let url = format!(
-        "{}/api/threads/{}/stream?after={}",
-        hosted.server,
-        encode_path_segment(&thread_id),
-        after
-    );
     let handle = app.clone();
-    let id = thread_id.clone();
+    let id = thread_id;
 
     tauri::async_runtime::spawn(async move {
-        let response = client
-            .get(&url)
-            .header("Accept", "text/event-stream")
-            .send()
-            .await;
+        let deadline = Instant::now() + hosted::STREAM_HEADER_TIMEOUT;
+        let request = client.get(url).header("Accept", "text/event-stream").send();
 
-        let response = match response {
-            Ok(response) if response.status().is_success() => response,
-            Ok(response) => {
-                let _ = handle.emit(
-                    "chat-stream-state",
-                    json!({ "threadId": id, "state": "error", "status": response.status().as_u16() }),
-                );
+        // The header phase is cancellable and bounded. The body is long-lived
+        // only after a success response actually arrives.
+        let response = match race_stream_headers(&mut cancel_rx, deadline, request).await {
+            StreamHeaders::Cancelled => {
+                finish_stream(&streams, &handle, &id, generation);
                 return;
             }
-            Err(error) => {
-                let _ = handle.emit(
-                    "chat-stream-state",
-                    json!({ "threadId": id, "state": "error", "message": error.to_string() }),
+            StreamHeaders::TimedOut => {
+                emit_stream_state(
+                    &streams,
+                    &handle,
+                    &id,
+                    generation,
+                    json!({
+                        "threadId": &id,
+                        "state": "error",
+                        "message": "The server took too long to open the live stream.",
+                    }),
                 );
+                finish_stream(&streams, &handle, &id, generation);
                 return;
             }
+            StreamHeaders::Ready(Err(_)) => {
+                emit_stream_state(
+                    &streams,
+                    &handle,
+                    &id,
+                    generation,
+                    json!({
+                        "threadId": &id,
+                        "state": "error",
+                        "message": "The server did not answer the live stream.",
+                    }),
+                );
+                finish_stream(&streams, &handle, &id, generation);
+                return;
+            }
+            StreamHeaders::Ready(Ok(response)) => response,
         };
 
-        let _ = handle.emit(
-            "chat-stream-state",
-            json!({ "threadId": id, "state": "open" }),
+        if !response.status().is_success() {
+            emit_stream_state(
+                &streams,
+                &handle,
+                &id,
+                generation,
+                json!({
+                    "threadId": &id,
+                    "state": "error",
+                    "status": response.status().as_u16(),
+                }),
+            );
+            finish_stream(&streams, &handle, &id, generation);
+            return;
+        }
+
+        emit_stream_state(
+            &streams,
+            &handle,
+            &id,
+            generation,
+            json!({ "threadId": &id, "state": "open" }),
         );
 
         let mut body = response.bytes_stream();
-        let mut buffer = String::new();
+        // Bytes are framed before decoding: a chunk may split a delimiter or
+        // one multi-byte UTF-8 sequence. Only complete frames are decoded, and
+        // an incomplete frame is bounded before the buffer grows.
+        let mut frames = hosted::SseFrames::new(hosted::STREAM_FRAME_LIMIT);
 
         loop {
             tokio::select! {
+                biased;
                 _ = cancel_rx.changed() => break,
                 chunk = body.next() => match chunk {
-                    Some(Ok(bytes)) => {
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
-                        // Frames end with a blank line.
-                        while let Some(index) = buffer.find("\n\n") {
-                            let frame: String = buffer.drain(..index + 2).collect();
-                            forward_frame(&handle, &id, &frame);
+                    Some(Ok(bytes)) => match frames.push(&bytes) {
+                        Ok(complete) => {
+                            for frame in complete {
+                                if let Some(event) = frame_event(&id, &frame) {
+                                    streams.emit_if_current(&id, generation, || {
+                                        let _ = handle.emit("chat-event", event);
+                                    });
+                                }
+                            }
                         }
-                    }
-                    Some(Err(error)) => {
-                        let _ = handle.emit(
-                            "chat-stream-state",
-                            json!({ "threadId": id, "state": "error", "message": error.to_string() }),
+                        Err(_) => {
+                            emit_stream_state(
+                                &streams,
+                                &handle,
+                                &id,
+                                generation,
+                                json!({
+                                    "threadId": &id,
+                                    "state": "error",
+                                    "message": "The live stream sent a frame the desktop could not read.",
+                                }),
+                            );
+                            break;
+                        }
+                    },
+                    Some(Err(_)) => {
+                        emit_stream_state(
+                            &streams,
+                            &handle,
+                            &id,
+                            generation,
+                            json!({
+                                "threadId": &id,
+                                "state": "error",
+                                "message": "The live stream stopped.",
+                            }),
                         );
                         break;
                     }
@@ -1138,10 +1967,7 @@ pub async fn bridge_open_stream(
             }
         }
 
-        let _ = handle.emit(
-            "chat-stream-state",
-            json!({ "threadId": id, "state": "closed" }),
-        );
+        finish_stream(&streams, &handle, &id, generation);
     });
 
     Ok(())
@@ -1160,16 +1986,8 @@ pub fn bridge_close_stream(bridge: State<'_, Bridge>, thread_id: String) {
     bridge.cancel_stream(&thread_id);
 }
 
-/// Turn one SSE frame into a `chat-event`. Comments (heartbeats) carry no data
-/// and are dropped.
-fn forward_frame(app: &tauri::AppHandle, thread_id: &str, frame: &str) {
-    if let Some(event) = frame_event(thread_id, frame) {
-        let _ = app.emit("chat-event", event);
-    }
-}
-
-/// Parse one SSE frame into the shared `chat-event` payload. Local callers use
-/// this directly so the emission can be guarded by stream ownership.
+/// Parse one SSE frame into the shared `chat-event` payload. Callers emit the
+/// result through the stream registry so it is guarded by stream ownership.
 fn frame_event(thread_id: &str, frame: &str) -> Option<Value> {
     let mut id: Option<String> = None;
     let mut event: Option<String> = None;

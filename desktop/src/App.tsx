@@ -43,7 +43,7 @@ import ComputerPane from "./ComputerPane";
 import { computerCardAnchors } from "./chatEvents";
 import { buttonStatusLabel } from "./computerViewer";
 import { type Message, type Thread } from "./bridge";
-import { useChat } from "./useChat";
+import { useChat, type SignOutNoticeCode } from "./useChat";
 import { useViewer } from "./useViewer";
 
 const DRAWER_WIDTH = 280;
@@ -56,6 +56,17 @@ const SUGGESTIONS = [
 ];
 
 const DAY = 86_400_000;
+
+// Fixed copy for the two Hosted sign-out warnings. The bridge never supplies
+// this text, so no IPC error, server body, or credential detail can reach it.
+// The copy also stays distinct from a sign-in failure, which keeps the
+// existing error alert below the bearer field.
+const SIGN_OUT_NOTICE: Record<SignOutNoticeCode, string> = {
+  revocation_unconfirmed:
+    "Signed out on this device, but Kelp could not confirm the remote session was revoked. That session may still be active; signing in again does not revoke it.",
+  sign_out_unverified:
+    "Kelp could not confirm this sign-out completed. Treat the previous session as still active; signing in again does not revoke it.",
+};
 
 function groupByDay(threads: Thread[]) {
   const startOfToday = new Date();
@@ -171,6 +182,10 @@ export default function App() {
   };
 
   const canSend = Boolean(chat.activeId) && Boolean(draft.trim()) && !chat.busy;
+  // While a Hosted sign-out receipt is outstanding the dialog keeps the
+  // pasted bearer: a new sign-in is refused until the revocation settles, and
+  // refusing without clearing lets the owner retry the same paste.
+  const signInBlocked = chat.signOutPending || !bearer.trim();
 
   return (
     <Box sx={{ display: "flex", height: "100%" }}>
@@ -520,6 +535,11 @@ export default function App() {
               Paste the owner bearer once. It is exchanged for a session; the
               bridge holds the cookies, not the page.
             </DialogContentText>
+            {chat.signOutNotice && (
+              <Alert severity="warning" sx={{ mb: 2 }}>
+                {SIGN_OUT_NOTICE[chat.signOutNotice]}
+              </Alert>
+            )}
             <TextField
               autoFocus
               fullWidth
@@ -528,12 +548,15 @@ export default function App() {
               value={bearer}
               onChange={(event) => setBearer(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && bearer.trim()) {
+                if (event.key === "Enter" && !signInBlocked) {
                   setAskSignIn(false);
                   void chat.signIn(bearer.trim());
                   setBearer("");
                 }
               }}
+              helperText={
+                chat.signOutPending ? "Waiting for the previous sign-out to finish." : undefined
+              }
             />
             {chat.failure && chat.phase === "signed-out" && (
               <Alert severity="error" sx={{ mt: 2 }}>
@@ -544,8 +567,9 @@ export default function App() {
           <DialogActions>
             <Button
               variant="contained"
-              disabled={!bearer.trim()}
+              disabled={signInBlocked}
               onClick={() => {
+                if (signInBlocked) return;
                 setAskSignIn(false);
                 void chat.signIn(bearer.trim());
                 setBearer("");

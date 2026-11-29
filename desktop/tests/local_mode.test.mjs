@@ -67,6 +67,17 @@ if (typeof globalThis.window === "undefined") {
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+/** A promise plus its settle functions, for holding one IPC answer open. */
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 let React;
 let TestRenderer;
 let useChat;
@@ -299,8 +310,15 @@ describe("useChat mode gating", () => {
     assert.equal(await callHook(() => handle.hook.current.signOut()), false);
     assert.equal(calls.some((call) => call.command === "bridge_sign_in"), false);
     assert.equal(calls.some((call) => call.command === "bridge_sign_out"), false);
+    // A refused sign-out is a no-op, not a warning or a pending receipt: Local
+    // has no hosted session whose revocation could be unconfirmed.
+    assert.equal(handle.hook.current.signOutNotice, null);
+    assert.equal(handle.hook.current.signOutPending, false);
     // Refusing sign-in reports a safe failure, not a credential prompt.
     assert.equal(handle.hook.current.failure?.code, "auth_unavailable");
+    assert.equal(handle.hook.current.phase, "ready");
+    // Its reads still work: Local isolation is untouched by the Hosted gate.
+    assert.equal(await callHook(() => handle.hook.current.refreshThreads()), true);
     assert.equal(handle.hook.current.phase, "ready");
     // A direct signOut() call on Local bails before touching the active chat:
     // the thread stays open and no stream is torn down. Only a confirmed
@@ -372,6 +390,12 @@ describe("useChat mode gating", () => {
     assert.equal(await callHook(() => handle.hook.current.signIn("pasted")), false);
     assert.equal(handle.hook.current.failure?.code, "unknown_backend_mode");
     assert.equal(calls.some((call) => call.command === "bridge_sign_in"), false);
+    // Sign-out declines too: with no confirmed hosted backend there is no
+    // session to end and no receipt to interpret.
+    assert.equal(await callHook(() => handle.hook.current.signOut()), false);
+    assert.equal(handle.hook.current.signOutNotice, null);
+    assert.equal(handle.hook.current.signOutPending, false);
+    assert.equal(calls.some((call) => call.command === "bridge_sign_out"), false);
     await unmount(handle);
   });
 
@@ -423,6 +447,518 @@ describe("useChat mode gating", () => {
   });
 });
 
+describe("useChat hosted sign-out receipts", () => {
+  // Rust drops the Hosted local session and streams first, then attempts one
+  // best-effort DELETE /api/auth/session. Its reply is the only evidence the
+  // renderer ever gets, so only an exact, coherent receipt may be reported as
+  // a normal sign-out. Anything else keeps the UI signed out and raises one of
+  // two fixed warnings in the sign-in dialog.
+  function hostedInvoke(overrides = {}) {
+    return installInvoke({
+      bridge_backend: "hosted",
+      bridge_api: apiRoutes({ "GET /api/threads": { threads: [THREAD] } }),
+      bridge_sign_in: { ok: true },
+      ...overrides,
+    });
+  }
+
+  async function readyHook(overrides) {
+    const calls = hostedInvoke(overrides);
+    const handle = await mountHook();
+    await waitFor(() => handle.hook.current.phase === "ready", "hosted ready");
+    return { calls, handle };
+  }
+
+  it("hosted: an unconfirmed revocation stays signed out with a warning that refresh does not dismiss", async () => {
+    const { calls, handle } = await readyHook({
+      bridge_api: apiRoutes({
+        "GET /api/threads": { threads: [THREAD] },
+        "GET /api/threads/t1": {
+          ok: true,
+          thread: THREAD,
+          messages: [],
+          last_seq: 0,
+          has_more: false,
+        },
+      }),
+      bridge_open_stream: () => undefined,
+      bridge_close_stream: () => undefined,
+      bridge_sign_out: { ok: true, revoked: 0, revocation: "unconfirmed" },
+    });
+
+    await callHook(() => handle.hook.current.openThread("t1"));
+    await waitFor(() => handle.hook.current.activeId === "t1", "thread open");
+    assert.equal(await callHook(() => handle.hook.current.injectComputerCard()), true);
+    assert.equal(handle.hook.current.messages.length, 1);
+
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    // The local chat surface is gone even though the remote revocation is not
+    // confirmed: thread, transcript, and synthetic cards were all dropped.
+    assert.equal(handle.hook.current.activeId, null);
+    assert.equal(handle.hook.current.messages.length, 0);
+    assert.equal(handle.hook.current.threads.length, 0);
+    assert.equal(handle.hook.current.failure, null);
+    assert.equal(calls.filter((call) => call.command === "bridge_sign_out").length, 1);
+
+    // A later background refresh (Retry, a stream-driven list reload, or the
+    // 401 recovery path) is refused by the explicit-logout gate: it must not
+    // dismiss the warning or repopulate the signed-out renderer.
+    assert.equal(await callHook(() => handle.hook.current.refreshThreads()), false);
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    assert.equal(handle.hook.current.threads.length, 0);
+    await unmount(handle);
+  });
+
+  it("hosted: a rejected sign-out reports an unverified outcome without echoing the error", async () => {
+    const { handle } = await readyHook({
+      bridge_sign_out: () => {
+        // Rust's rejection may carry transport or server detail. The renderer
+        // cannot promise local invalidation either, and must not repeat it.
+        throw {
+          status: 0,
+          code: "hosted_sign_out_failed",
+          message: "bearer redacted-but-internal-detail",
+          retryable: true,
+        };
+      },
+    });
+
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "sign_out_unverified");
+    assert.equal(handle.hook.current.failure, null);
+    assert.equal(
+      JSON.stringify({
+        failure: handle.hook.current.failure,
+        notice: handle.hook.current.signOutNotice,
+        messages: handle.hook.current.messages,
+        threads: handle.hook.current.threads,
+      }).includes("internal-detail"),
+      false,
+      "no rejected reply content reaches the renderer state",
+    );
+    await unmount(handle);
+  });
+
+  it("hosted: a missing or incoherent receipt is never treated as confirmed", async () => {
+    const replies = [
+      () => undefined, // the command answered nothing at all
+      null,
+      {},
+      { ok: false, revoked: 0, revocation: "confirmed" },
+      { ok: true, revoked: 2, revocation: "confirmed" },
+      { ok: true, revoked: "1", revocation: "confirmed" },
+      { ok: true, revoked: 1, revocation: "not_needed" },
+      { ok: true, revoked: 1, revocation: "unconfirmed" },
+      { ok: true, revoked: 0, revocation: "Confirmed" },
+      { ok: true, revocation: "confirmed" },
+    ];
+    for (const reply of replies) {
+      const label = typeof reply === "function" ? "undefined" : JSON.stringify(reply);
+      const { handle } = await readyHook({ bridge_sign_out: reply });
+      assert.equal(await callHook(() => handle.hook.current.signOut()), true, label);
+      assert.equal(handle.hook.current.phase, "signed-out", label);
+      assert.equal(handle.hook.current.signOutNotice, "sign_out_unverified", label);
+      assert.equal(handle.hook.current.failure, null, label);
+      await unmount(handle);
+    }
+  });
+
+  it("hosted: confirmed and not_needed sign-outs stay quiet", async () => {
+    const replies = [
+      { ok: true, revoked: 1, revocation: "confirmed" },
+      { ok: true, revoked: 0, revocation: "confirmed" },
+      { ok: true, revoked: 0, revocation: "not_needed" },
+    ];
+    for (const reply of replies) {
+      const label = JSON.stringify(reply);
+      const { handle } = await readyHook({ bridge_sign_out: reply });
+      assert.equal(await callHook(() => handle.hook.current.signOut()), true, label);
+      assert.equal(handle.hook.current.phase, "signed-out", label);
+      assert.equal(handle.hook.current.signOutNotice, null, label);
+      assert.equal(handle.hook.current.failure, null, label);
+      await unmount(handle);
+    }
+  });
+
+  it("hosted: only an accepted sign-in retires the warning, and sign-in errors stay separate", async () => {
+    let signInFails = true;
+    const { handle } = await readyHook({
+      bridge_sign_out: { ok: true, revoked: 0, revocation: "unconfirmed" },
+      bridge_sign_in: () => {
+        if (signInFails) {
+          throw {
+            status: 500,
+            code: "server_error",
+            message: "Sign-in is unavailable.",
+            retryable: true,
+          };
+        }
+        return { ok: true };
+      },
+    });
+
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+
+    // A rejected sign-in leaves the prior sign-out warning in place: nothing
+    // proved the old remote session was ever replaced. Its own failure stays
+    // on the existing error channel.
+    assert.equal(await callHook(() => handle.hook.current.signIn("owner-bearer")), false);
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    assert.equal(handle.hook.current.failure?.code, "server_error");
+    assert.equal(handle.hook.current.failure?.message, "Sign-in is unavailable.");
+
+    signInFails = false;
+    assert.equal(await callHook(() => handle.hook.current.signIn("owner-bearer")), true);
+    assert.equal(handle.hook.current.phase, "ready");
+    assert.equal(handle.hook.current.signOutNotice, null);
+    assert.equal(handle.hook.current.failure, null);
+    await unmount(handle);
+  });
+
+  it("hosted: overlapping sign-outs share one call, and a later not_needed cannot erase unconfirmed", async () => {
+    const gate = deferred();
+    const replies = [gate.promise];
+    const { calls, handle } = await readyHook({
+      bridge_sign_out: () => replies.shift(),
+    });
+
+    let first;
+    let second;
+    await TestRenderer.act(async () => {
+      first = handle.hook.current.signOut();
+      second = handle.hook.current.signOut();
+    });
+    assert.equal(
+      calls.filter((call) => call.command === "bridge_sign_out").length,
+      1,
+      "a pending sign-out is deduplicated into one IPC call",
+    );
+
+    gate.resolve({ ok: true, revoked: 0, revocation: "unconfirmed" });
+    assert.deepEqual(await callHook(() => Promise.all([first, second])), [true, true]);
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    assert.equal(handle.hook.current.phase, "signed-out");
+
+    // The next sign-out finds no committed session and answers not_needed. That
+    // reports nothing about the earlier revocation, so the warning survives.
+    replies.push({ ok: true, revoked: 0, revocation: "not_needed" });
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    await unmount(handle);
+  });
+
+  it("hosted: a pending logout refuses sign-in and joins one call; a new session starts only after the receipt", async () => {
+    const gate = deferred();
+    const { calls, handle } = await readyHook({
+      bridge_api: apiRoutes({
+        "GET /api/threads": { threads: [THREAD] },
+        "GET /api/threads/t1": {
+          ok: true,
+          thread: THREAD,
+          messages: [],
+          last_seq: 0,
+          has_more: false,
+        },
+      }),
+      bridge_open_stream: () => undefined,
+      bridge_close_stream: () => undefined,
+      bridge_sign_out: () => gate.promise,
+    });
+
+    // A draft active session with no logout pending still reads and streams.
+    await callHook(() => handle.hook.current.openThread("t1"));
+    assert.equal(handle.hook.current.activeId, "t1");
+
+    let pending;
+    await TestRenderer.act(async () => {
+      pending = handle.hook.current.signOut();
+    });
+
+    // Intent is immediate: signed-out shell, no thread, no stream, and no
+    // warning until a receipt exists.
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutPending, true);
+    assert.equal(handle.hook.current.activeId, null);
+    assert.equal(handle.hook.current.messages.length, 0);
+    assert.equal(handle.hook.current.streamState, "closed");
+    assert.equal(handle.hook.current.signOutNotice, null);
+
+    // The dialog's sign-in action is inert while the receipt is open: no IPC,
+    // no warning change, and the pasted bearer is left for the owner.
+    assert.equal(await callHook(() => handle.hook.current.signIn("owner-bearer")), false);
+    assert.equal(calls.some((call) => call.command === "bridge_sign_in"), false);
+
+    // A second logout joins this attempt rather than reconciling another one.
+    let overlapping;
+    await TestRenderer.act(async () => {
+      overlapping = handle.hook.current.signOut();
+    });
+    assert.equal(
+      calls.filter((call) => call.command === "bridge_sign_out").length,
+      1,
+      "one revocation attempt per session",
+    );
+
+    // The explicit-logout gate refuses reads and actions while it is up.
+    assert.equal(await callHook(() => handle.hook.current.refreshThreads()), false);
+    await callHook(() => handle.hook.current.openThread("t1"));
+    assert.equal(handle.hook.current.activeId, null);
+    await callHook(() => handle.hook.current.decide("approval-1", "approve"));
+    assert.equal(
+      calls.some(
+        (call) =>
+          call.command === "bridge_api" && String(call.args?.path).startsWith("/api/approvals"),
+      ),
+      false,
+    );
+
+    gate.resolve({ ok: true, revoked: 0, revocation: "unconfirmed" });
+    assert.deepEqual(await callHook(() => Promise.all([pending, overlapping])), [true, true]);
+    assert.equal(handle.hook.current.signOutPending, false);
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+
+    // The gate stays closed until a new accepted sign-in, which opens a fresh
+    // session. Nothing here claims the old remote session is revoked.
+    assert.equal(await callHook(() => handle.hook.current.refreshThreads()), false);
+    assert.equal(await callHook(() => handle.hook.current.signIn("owner-bearer")), true);
+    assert.equal(handle.hook.current.phase, "ready");
+    assert.equal(handle.hook.current.signOutNotice, null);
+    assert.equal(await callHook(() => handle.hook.current.refreshThreads()), true);
+    assert.equal(handle.hook.current.threads.length, 1);
+    const streamsBefore = calls.filter((call) => call.command === "bridge_open_stream").length;
+    await callHook(() => handle.hook.current.openThread("t1"));
+    assert.equal(handle.hook.current.activeId, "t1");
+    assert.equal(
+      calls.filter((call) => call.command === "bridge_open_stream").length,
+      streamsBefore + 1,
+      "the new accepted session may open its own stream",
+    );
+
+    // A logout on this new session is its own revocation attempt, never a join
+    // of the previous session's settled promise.
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+    assert.equal(
+      calls.filter((call) => call.command === "bridge_sign_out").length,
+      2,
+      "the old revocation promise is not reused for the new session",
+    );
+    await unmount(handle);
+  });
+
+  it("hosted: a sign-in issued before a newer logout cannot clear the warning or reopen the UI", async () => {
+    const signInGate = deferred();
+    const { calls, handle } = await readyHook({
+      bridge_sign_in: () => signInGate.promise,
+      bridge_sign_out: { ok: true, revoked: 0, revocation: "unconfirmed" },
+    });
+
+    let issued;
+    await TestRenderer.act(async () => {
+      issued = handle.hook.current.signIn("owner-bearer");
+    });
+
+    // The logout is stamped later, so it is the newer explicit action and wins
+    // immediately: signed out, warning available from its receipt.
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    const signIns = calls.filter((call) => call.command === "bridge_sign_in").length;
+    const apiCalls = calls.filter((call) => call.command === "bridge_api").length;
+
+    // The older sign-in IPC resolves successfully afterwards and is discarded:
+    // it must not clear the warning, start a session, or replay anything.
+    signInGate.resolve({ ok: true });
+    assert.equal(await callHook(() => issued), false);
+    await flush();
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    assert.equal(handle.hook.current.failure, null);
+    assert.equal(calls.filter((call) => call.command === "bridge_sign_in").length, signIns);
+    assert.equal(calls.filter((call) => call.command === "bridge_api").length, apiCalls);
+    await unmount(handle);
+  });
+
+  it("hosted: a superseded sign-in failure cannot replace the logout's fixed warning", async () => {
+    const signInGate = deferred();
+    const { handle } = await readyHook({
+      bridge_sign_in: () => signInGate.promise,
+      bridge_sign_out: { ok: true, revoked: 0, revocation: "unconfirmed" },
+    });
+
+    let issued;
+    await TestRenderer.act(async () => {
+      issued = handle.hook.current.signIn("owner-bearer");
+    });
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+
+    signInGate.reject({
+      status: 500,
+      code: "server_error",
+      message: "Sign-in is unavailable.",
+      retryable: true,
+    });
+    assert.equal(await callHook(() => issued), false);
+    await flush();
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    assert.equal(handle.hook.current.failure, null, "a stale failure never reaches the dialog");
+    await unmount(handle);
+  });
+
+  it("hosted: a list read issued before logout cannot repopulate the signed-out renderer", async () => {
+    const readGate = deferred();
+    let served = 0;
+    const { handle } = await readyHook({
+      bridge_api: () => {
+        served += 1;
+        if (served === 1) return { threads: [THREAD] };
+        return readGate.promise;
+      },
+      bridge_sign_out: { ok: true, revoked: 0, revocation: "confirmed" },
+    });
+
+    let refresh;
+    await TestRenderer.act(async () => {
+      refresh = handle.hook.current.refreshThreads();
+    });
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+    assert.equal(handle.hook.current.threads.length, 0);
+
+    readGate.resolve({
+      threads: [THREAD, { id: "t2", title: "Two", updated_at: new Date().toISOString() }],
+    });
+    assert.equal(await callHook(() => refresh), false);
+    assert.equal(handle.hook.current.threads.length, 0);
+    assert.equal(handle.hook.current.phase, "signed-out");
+    await unmount(handle);
+  });
+
+  it("hosted: a snapshot issued before logout cannot show a message or open a stream", async () => {
+    const snapshotGate = deferred();
+    const { calls, handle } = await readyHook({
+      bridge_api: (args) => {
+        const key = `${args.method} ${String(args.path).split("?")[0]}`;
+        if (key === "GET /api/threads") return { threads: [THREAD] };
+        if (key === "GET /api/threads/t1") return snapshotGate.promise;
+        throw { status: 404, code: "not_found", message: `no stub for ${key}`, retryable: false };
+      },
+      bridge_open_stream: () => undefined,
+      bridge_close_stream: () => undefined,
+      bridge_sign_out: { ok: true, revoked: 0, revocation: "confirmed" },
+    });
+
+    let opening;
+    await TestRenderer.act(async () => {
+      opening = handle.hook.current.openThread("t1");
+    });
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+
+    snapshotGate.resolve({
+      ok: true,
+      thread: THREAD,
+      messages: [
+        { id: "m1", role: "assistant", blocks: [{ type: "text", text: "old session" }] },
+      ],
+      last_seq: 1,
+      has_more: false,
+    });
+    await callHook(() => opening);
+    assert.equal(calls.some((call) => call.command === "bridge_open_stream"), false);
+    assert.equal(handle.hook.current.messages.length, 0);
+    assert.equal(handle.hook.current.activeId, null);
+    assert.equal(handle.hook.current.streamState, "closed");
+    await unmount(handle);
+  });
+
+  it("hosted: a chat action that fails after logout cannot replace the fixed warning", async () => {
+    const sendGate = deferred();
+    const { handle } = await readyHook({
+      bridge_api: (args) => {
+        const key = `${args.method} ${String(args.path).split("?")[0]}`;
+        if (key === "GET /api/threads") return { threads: [THREAD] };
+        if (key === "GET /api/threads/t1") {
+          return { ok: true, thread: THREAD, messages: [], last_seq: 0, has_more: false };
+        }
+        if (key === "POST /api/threads/t1/turns") return sendGate.promise;
+        throw { status: 404, code: "not_found", message: `no stub for ${key}`, retryable: false };
+      },
+      bridge_open_stream: () => undefined,
+      bridge_close_stream: () => undefined,
+      bridge_sign_out: { ok: true, revoked: 0, revocation: "unconfirmed" },
+    });
+
+    await callHook(() => handle.hook.current.openThread("t1"));
+    let sending;
+    await TestRenderer.act(async () => {
+      sending = handle.hook.current.send("hello");
+    });
+    assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+
+    sendGate.reject({
+      status: 500,
+      code: "server_error",
+      message: "The turn did not start.",
+      retryable: true,
+    });
+    await callHook(() => sending);
+    await flush();
+    // A failure from the old session must not close the sign-in dialog or
+    // displace the receipt's fixed warning.
+    assert.equal(handle.hook.current.phase, "signed-out");
+    assert.equal(handle.hook.current.signOutNotice, "revocation_unconfirmed");
+    assert.equal(handle.hook.current.failure, null);
+    await unmount(handle);
+  });
+
+  it("hosted: delayed chat events cannot refresh or reopen the signed-out renderer", async () => {
+    const events = [];
+    globalThis.__KELP_LISTEN__ = (name, handler) => events.push({ name, handler });
+    try {
+      const calls = installInvoke({
+        bridge_backend: "hosted",
+        bridge_api: apiRoutes({ "GET /api/threads": { threads: [THREAD] } }),
+        bridge_sign_out: { ok: true, revoked: 0, revocation: "confirmed" },
+      });
+      const handle = await mountHook();
+      await waitFor(() => handle.hook.current.phase === "ready", "hosted ready");
+      await waitFor(
+        () => events.some((entry) => entry.name === "chat-event"),
+        "event subscription",
+      );
+
+      assert.equal(await callHook(() => handle.hook.current.signOut()), true);
+      const callsAfterLogout = calls.length;
+
+      // A frame queued by the old stream must not re-open the list or the
+      // stream state while the old Rust cookies may still be valid.
+      const chatEvent = events.find((entry) => entry.name === "chat-event");
+      const streamState = events.find((entry) => entry.name === "chat-stream-state");
+      await TestRenderer.act(async () => {
+        chatEvent.handler({
+          payload: { threadId: "t1", id: "7", event: "thread_updated", data: {} },
+        });
+        streamState.handler({ payload: { threadId: "t1", state: "open" } });
+      });
+      await flush();
+
+      assert.equal(calls.length, callsAfterLogout, "no IPC from delayed events");
+      assert.equal(handle.hook.current.threads.length, 0);
+      assert.equal(handle.hook.current.streamState, "closed");
+      assert.equal(handle.hook.current.phase, "signed-out");
+      assert.equal(handle.hook.current.messages.length, 0);
+      await unmount(handle);
+    } finally {
+      delete globalThis.__KELP_LISTEN__;
+    }
+  });
+});
+
 describe("App mounts the hosted-only surfaces behind the mode", () => {
   const root = new URL("..", import.meta.url);
   const read = (rel) => readFileSync(new URL(rel, root), "utf8");
@@ -438,6 +974,48 @@ describe("App mounts the hosted-only surfaces behind the mode", () => {
     assert.match(app, /\{hosted && \(\s*<Dialog/);
     assert.match(app, /\{hosted && \(\s*<Box sx=\{\{ p: 1\.5 \}\}>/);
     assert.match(app, /\{hosted && \(\s*<Button color="inherit" size="small" onClick=\{\(\) => setAskSignIn\(true\)\}/);
+  });
+
+  it("shows the fixed sign-out warning in the hosted sign-in dialog, apart from sign-in errors", () => {
+    const app = read("src/App.tsx");
+    const start = app.indexOf("{chat.signOutNotice && (");
+    assert.notEqual(start, -1, "the dialog renders the sign-out notice");
+    const block = app.slice(start, app.indexOf("</Alert>", start));
+    assert.match(block, /severity="warning"/);
+    // Fixed renderer copy keyed by the hook's notice code: no bridge message,
+    // error string, or response body is interpolated into the warning.
+    assert.match(block, /\{SIGN_OUT_NOTICE\[chat\.signOutNotice\]\}/);
+    assert.doesNotMatch(block, /failure/, "the warning never renders bridge errors");
+    assert.match(app, /const SIGN_OUT_NOTICE: Record<SignOutNoticeCode, string> = \{/);
+    assert.ok(app.includes("Kelp could not confirm the remote session was revoked."));
+    assert.ok(app.includes("Kelp could not confirm this sign-out completed."));
+    // A later sign-in starts a new session; it never claims to revoke the old
+    // remote one, and the copy says so.
+    assert.ok(app.includes("signing in again does not revoke it."));
+
+    // It lives inside the dialog content, and the sign-in failure keeps its
+    // own, separate error alert.
+    const dialog = app.slice(app.indexOf("<DialogContent>"), app.indexOf("</DialogContent>"));
+    assert.ok(dialog.includes("{chat.signOutNotice && ("), "warning is in the sign-in dialog");
+    assert.match(app, /<Alert severity="error" sx=\{\{ mt: 2 \}\}>/);
+  });
+
+  it("keeps the pasted bearer while a sign-out receipt is outstanding", () => {
+    const app = read("src/App.tsx");
+    assert.match(app, /const signInBlocked = chat\.signOutPending \|\| !bearer\.trim\(\);/);
+    // Both submit paths survive (see bearer_persistence), and each refuses
+    // before clearing the field: a refused submit leaves the paste intact.
+    assert.equal((app.match(/setBearer\(""\);/g) ?? []).length, 2);
+    assert.match(
+      app,
+      /if \(event\.key === "Enter" && !signInBlocked\) \{\s*setAskSignIn\(false\);\s*void chat\.signIn\(bearer\.trim\(\)\);\s*setBearer\(""\);/,
+    );
+    assert.match(
+      app,
+      /onClick=\{\(\) => \{\s*if \(signInBlocked\) return;\s*setAskSignIn\(false\);\s*void chat\.signIn\(bearer\.trim\(\)\);\s*setBearer\(""\);/,
+    );
+    assert.match(app, /disabled=\{signInBlocked\}/);
+    assert.match(app, /Waiting for the previous sign-out to finish\./);
   });
 
   it("mounts neither the Computer tab nor the viewport pane outside hosted", () => {
