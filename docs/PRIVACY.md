@@ -345,6 +345,12 @@ consumes an approval).
   with no account. That is the feature, not a leak: the content is still the owner's,
   the model provider already has it, and the only promise is that the link dies on
   revocation or expiry. The page cannot be un-rendered once it has been seen.
+- **`schedule.create` is screened only for configured values.** The production
+  registry executor refuses a request whose `title`, `prompt`, cron expression, or
+  timezone contains a configured exact value (`chat/tool_guard.py`) before an
+  approval card, handler entry, or scheduler task write. The check is bounded by
+  the existing field limits and returns the fixed `invalid_arguments` copy; it
+  does not detect arbitrary or rotated secrets.
 
 ---
 

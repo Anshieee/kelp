@@ -25,7 +25,6 @@ from kernel import (
     AgentLoop,
     CancelToken,
     KernelConfig,
-    RegistryToolExecutor,
     TurnBudget,
 )
 from kernel import events as kernel_events
@@ -76,6 +75,7 @@ from .tenancy import (
     current_tenant,
     tenant_for,
 )
+from .tool_guard import GuardedRegistryToolExecutor
 from .tool_projection import BUILTIN_TOOLS, ToolProjection
 
 __all__ = ["ChatService", "MESSAGE_STATUS_BY_REASON", "TurnBudget"]
@@ -1695,7 +1695,7 @@ class ChatService:
             return self._tool_executor_factory(approval_hook)
         if self._registry is not None:
             context = self._ctx(tenant)
-            return RegistryToolExecutor(
+            return GuardedRegistryToolExecutor(
                 self._registry,
                 approval=approval_hook,
                 secrets=self._secrets,
@@ -1713,6 +1713,10 @@ class ChatService:
                     thread_id=thread_id,
                     tenant=context,
                 ),
+                # ``schedule.create`` is screened against the configured exact
+                # values here, before the registry can request approval, run
+                # the handler, or build its separate unguarded store.
+                contains_known_value=self.contains_known_value,
             )
         return None
 

@@ -18,7 +18,7 @@ from chat.errors import ChatError as ChatErrorType
 from chat.store import new_id
 from chat.tenancy import TenantContext
 from chat.tool_projection import ToolProjection
-from kernel import CallableToolExecutor, TurnBudget
+from kernel import CallableToolExecutor, RegistryToolExecutor, ToolCall, TurnBudget
 from kernel.provider import ProviderFailure, StreamEnd, TextDelta, ToolCallReady, UsageReport
 from skills.builtin.docs_answer.handler import ARTIFACT_UNAVAILABLE_MESSAGE
 from skills.context import ApprovalRequest
@@ -3789,5 +3789,244 @@ def test_run_turn_refuses_non_bounded_text_before_history_or_provider(
         ]
         assert errors
         assert errors[-1]["code"] == "invalid_message"
+    finally:
+        store.close()
+
+
+# -- bounded schedule.create pre-approval guard ------------------------------
+
+
+_GUARD_SECRET = "zk-synthetic-schedule-value-4417"
+
+
+def _registry_schedule_service(
+    tmp_path: Path, arguments: Any
+) -> tuple[ChatService, ChatStore]:
+    scripts = [
+        tool_script("schedule.create", arguments, call_id="call_guard"),
+        text_script("done"),
+    ]
+    service, store, _provider = make_service(
+        tmp_path,
+        scripts,
+        registry=SkillRegistry.load(BUILTIN_ROOT),
+        workspace_root=str(tmp_path),
+        secrets={"DEMO_TOKEN": _GUARD_SECRET},
+    )
+    return service, store
+
+
+def _valid_schedule_arguments() -> dict[str, Any]:
+    return {
+        "title": "Weekday summary",
+        "prompt": "Summarize the day.",
+        "schedule": {"kind": "cron", "expr": "0 8 * * 1-5"},
+        "timezone": "Europe/Berlin",
+    }
+
+
+@pytest.mark.parametrize("field", ["title", "prompt", "expr", "timezone"])
+def test_schedule_create_refuses_a_configured_value_before_approval_or_handler(
+    tmp_path: Path, field: str
+) -> None:
+    value = {
+        "title": f"Weekly {_GUARD_SECRET}",
+        "prompt": f"Summarize {_GUARD_SECRET} promptly.",
+        "expr": f"0 8 * * {_GUARD_SECRET}",
+        "timezone": f"Europe/{_GUARD_SECRET}",
+    }[field]
+    arguments = _valid_schedule_arguments()
+    if field == "expr":
+        arguments["schedule"] = {"kind": "cron", "expr": value}
+    else:
+        arguments[field] = value
+    service, store = _registry_schedule_service(tmp_path, arguments)
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload = await send_and_wait(service, thread["id"], "schedule")
+            events = store.events_after(thread["id"])
+            assert not any(event["type"] == "approval_requested" for event in events)
+            assert store.list_approvals() == []
+
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool = next(
+                block for block in assistant["blocks"] if block["type"] == "tool_call"
+            )
+            assert tool["status"] == "failed"
+            assert tool["detail"]["error"]["code"] == "invalid_arguments"
+            assert tool["detail"]["error"]["message"] == cards.ERROR_COPY[
+                "invalid_arguments"
+            ]
+
+            finished = [
+                event
+                for event in events
+                if event["type"] == "tool_call_finished"
+            ]
+            assert finished[-1]["error"]["code"] == "invalid_arguments"
+            assert _GUARD_SECRET not in json.dumps(events)
+            assert _GUARD_SECRET not in json.dumps(assistant)
+            assert _GUARD_SECRET not in json.dumps(
+                [request.messages for request in service._provider.requests]  # noqa: SLF001
+            )
+            assert not list((tmp_path / "var" / "scheduler").glob("*.json"))
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_schedule_create_guard_never_enters_the_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from skills.builtin.schedule_create import handler as schedule_handler
+
+    entered: list[str] = []
+
+    async def fail(*_args: Any, **_kwargs: Any) -> Any:
+        entered.append("ran")
+        raise AssertionError("schedule.create handler must not run")
+
+    monkeypatch.setattr(schedule_handler, "run", fail)
+    arguments = _valid_schedule_arguments()
+    arguments["prompt"] = f"Summarize {_GUARD_SECRET} promptly."
+    service, store = _registry_schedule_service(tmp_path, arguments)
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            await send_and_wait(service, thread["id"], "schedule")
+            assert entered == []
+            assert store.list_approvals() == []
+            assert not list((tmp_path / "var" / "scheduler").glob("*.json"))
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_schedule_create_clean_arguments_still_reach_ordinary_approval(
+    tmp_path: Path,
+) -> None:
+    # A near miss (one character short of the configured value) must not match.
+    arguments = _valid_schedule_arguments()
+    arguments["title"] = f"Weekday {_GUARD_SECRET[:-1]}"
+    service, store = _registry_schedule_service(tmp_path, arguments)
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> None:
+            payload, _created = await service.send(
+                thread["id"], text="schedule", client_turn_id="ct-guard-clean"
+            )
+            pending = await wait_until(lambda: store.list_approvals(status="pending"))
+            assert pending[0]["tool"] == "schedule.create"
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool = next(
+                block for block in assistant["blocks"] if block["type"] == "tool_call"
+            )
+            assert tool["status"] == "waiting_approval"
+            assert tool["approval_id"] == pending[0]["id"]
+
+            service.decide(pending[0]["id"], "deny")
+            await service.wait_for_turn(payload["turn_id"], timeout=3)
+            assert not list((tmp_path / "var" / "scheduler").glob("*.json"))
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("title", "x" * 121),
+        ("prompt", "x" * 2001),
+        ("expr", "x" * 129),
+        ("timezone", "x" * 65),
+    ],
+)
+def test_schedule_create_oversize_fields_are_refused_without_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    arguments = _valid_schedule_arguments()
+    if field == "expr":
+        arguments["schedule"] = {"kind": "cron", "expr": value}
+    else:
+        arguments[field] = value
+    service, store = _registry_schedule_service(tmp_path, arguments)
+    try:
+        calls: list[str] = []
+
+        def spy(text: object) -> bool:
+            calls.append(str(text))
+            return False
+
+        monkeypatch.setattr(service, "contains_known_value", spy)
+        executor = service._make_executor(None)  # noqa: SLF001
+        assert isinstance(executor, RegistryToolExecutor)
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(
+                    call_id="call_guard",
+                    name="schedule.create",
+                    arguments=arguments,
+                )
+            )
+        )
+        assert result["error"]["code"] == "invalid_arguments"
+        assert calls == []
+        assert not list((tmp_path / "var" / "scheduler").glob("*.json"))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        None,
+        ["not", "an", "object"],
+        {"title": 7, "prompt": "y", "schedule": {"kind": "cron", "expr": "* * * * *"}, "timezone": "UTC"},
+        {"title": "x", "prompt": "y", "schedule": ["not-an-object"], "timezone": "UTC"},
+    ],
+    ids=["none", "list", "non-string-title", "non-object-schedule"],
+)
+def test_schedule_create_malformed_arguments_stay_bounded(
+    tmp_path: Path, arguments: Any
+) -> None:
+    service, store = _registry_schedule_service(tmp_path, _valid_schedule_arguments())
+    try:
+        executor = service._make_executor(None)  # noqa: SLF001
+        result = asyncio.run(
+            executor.execute(
+                ToolCall(
+                    call_id="call_guard",
+                    name="schedule.create",
+                    arguments=arguments,  # type: ignore[arg-type]
+                )
+            )
+        )
+        assert result["error"]["code"] == "invalid_arguments"
+        assert not list((tmp_path / "var" / "scheduler").glob("*.json"))
+    finally:
+        store.close()
+
+
+def test_custom_tool_executor_factory_is_not_wrapped(tmp_path: Path) -> None:
+    sentinel = CallableToolExecutor(lambda _call: None)  # type: ignore[arg-type]
+
+    def factory(_hook: object) -> CallableToolExecutor:
+        return sentinel
+
+    service, store, _provider = make_service(
+        tmp_path,
+        [text_script("ok")],
+        registry=SkillRegistry.load(BUILTIN_ROOT),
+        tool_executor_factory=factory,
+    )
+    try:
+        assert service._make_executor(None) is sentinel  # noqa: SLF001
     finally:
         store.close()
