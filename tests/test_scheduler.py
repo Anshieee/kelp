@@ -23,6 +23,7 @@ from chat.scheduler import (
     ScheduleStore,
     SchedulerError,
     SchedulerRuntime,
+    create_task,
     next_run_at,
     next_run_local,
     parse_cron,
@@ -414,6 +415,280 @@ def test_task_file_with_bad_cron_or_timezone_is_quarantined(tmp_path: Path) -> N
     assert store.load_tasks(now=BASE) == []
     assert (store.root / "badcron.json.bad").exists()
     assert (store.root / "badzone.json.bad").exists()
+
+
+# ---------------------------------------------------------------------------
+# Configured-value guard: create, edit, and the unguarded standalone path
+# ---------------------------------------------------------------------------
+
+
+SYNTHETIC = "synthetic-configured-value"
+
+
+def _guard(text: object) -> bool:
+    """A bool-only stand-in for ``ChatService.contains_known_value``."""
+
+    return isinstance(text, str) and SYNTHETIC in text
+
+
+def _guarded_store(tmp_path: Path, **kwargs: Any) -> ScheduleStore:
+    return _store(tmp_path, content_guard=_guard, **kwargs)
+
+
+def _seed_legacy_task(tmp_path: Path, **overrides: Any) -> tuple[ScheduleStore, dict[str, Any]]:
+    """Write a task with no guard, then hand back a guarded store over it.
+
+    This is exactly the shape of a task file from before the boundary existed:
+    valid, already on disk, and possibly holding a configured value.
+    """
+
+    values: dict[str, Any] = {
+        "title": "Legacy brief",
+        "prompt": "Legacy prompt",
+        "expr": "0 9 * * *",
+        "timezone": "UTC",
+        "now": BASE,
+    }
+    values.update(overrides)
+    unguarded = _store(tmp_path)
+    task = unguarded.create_task(**values)
+    return _guarded_store(tmp_path), task
+
+
+def test_store_without_a_content_guard_keeps_the_previous_behavior(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert store.content_guard is None
+
+    task = store.create_task(
+        title=f"Brief {SYNTHETIC}",
+        prompt=f"Prompt {SYNTHETIC}",
+        expr="* * * * *",
+        timezone="UTC",
+        now=BASE,
+    )
+    assert store.task_path(task["task_id"]).exists()
+
+    # The same unguarded store can also edit that value in.
+    current = store.read_task(task["task_id"])
+    current["prompt"] = f"Edited {SYNTHETIC}"
+    store.write_task(current, now=BASE)
+    assert store.read_task(task["task_id"])["prompt"] == f"Edited {SYNTHETIC}"
+
+
+def test_store_with_a_content_guard_still_creates_an_ordinary_task(tmp_path: Path) -> None:
+    clock = Clock()
+    store = _guarded_store(tmp_path, clock=clock)
+    audit = AuditLog(tmp_path / "audit.jsonl")
+
+    task = store.create_task(
+        title="Ordinary brief",
+        prompt="Summarize the open issues",
+        expr="0 9 * * *",
+        timezone="UTC",
+        now=BASE,
+        audit=audit,
+    )
+
+    document = json.loads(store.task_path(task["task_id"]).read_text(encoding="utf-8"))
+    assert document["title"] == "Ordinary brief"
+    assert document["prompt"] == "Summarize the open issues"
+    assert len(audit.entries(event="schedule_created")) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "overrides"),
+    [
+        ("/title", "synthetic-title-value", {"title": "brief synthetic-title-value"}),
+        ("/prompt", "synthetic-prompt-value", {"prompt": "do synthetic-prompt-value"}),
+        (
+            "/schedule/expr",
+            "MON-FRI",
+            {"expr": "0 9 * * MON-FRI"},
+        ),
+        ("/timezone", "America/New_York", {"timezone": "America/New_York"}),
+    ],
+)
+def test_store_content_guard_refuses_each_field_before_any_disk_state(
+    tmp_path: Path, field: str, value: str, overrides: dict[str, Any]
+) -> None:
+    store = _store(tmp_path, content_guard=lambda text: value in text)
+    arguments: dict[str, Any] = {
+        "title": "clean",
+        "prompt": "clean prompt",
+        "expr": "0 9 * * *",
+        "timezone": "UTC",
+        "now": BASE,
+        "audit": AuditLog(tmp_path / "audit.jsonl"),
+        **overrides,
+    }
+
+    with pytest.raises(SchedulerError) as info:
+        store.create_task(**arguments)
+
+    assert info.value.code == "sensitive_content"
+    assert info.value.field == field
+    # The refusal names the field and nothing else: no value, no offset.
+    assert value not in str(info.value)
+    # Guarded before the write scope exists: no directory, no task, no audit.
+    assert store.root.exists() is False
+    assert list(_workspace(tmp_path).rglob("*")) == []
+    assert (tmp_path / "audit.jsonl").exists() is False
+
+
+def test_store_content_guard_fails_closed_when_the_predicate_raises(tmp_path: Path) -> None:
+    def broken(_text: object) -> bool:
+        raise RuntimeError("guard unavailable")
+
+    store = _store(tmp_path, content_guard=broken)
+    with pytest.raises(SchedulerError) as info:
+        store.create_task(
+            title="clean", prompt="clean", expr="* * * * *", timezone="UTC", now=BASE
+        )
+    assert info.value.code == "sensitive_content"
+    assert store.root.exists() is False
+
+
+def test_create_task_wrapper_passes_the_content_guard(tmp_path: Path) -> None:
+    with pytest.raises(SchedulerError) as info:
+        create_task(
+            _workspace(tmp_path),
+            title="wrapper",
+            prompt=f"carries {SYNTHETIC}",
+            expr="* * * * *",
+            timezone="UTC",
+            now=BASE,
+            content_guard=_guard,
+        )
+
+    assert info.value.code == "sensitive_content"
+    assert info.value.field == "/prompt"
+    assert _workspace(tmp_path).exists() is False
+
+
+@pytest.mark.parametrize("field", ["prompt", "title"])
+def test_write_task_allows_an_unchanged_legacy_value_on_a_state_update(
+    tmp_path: Path, field: str
+) -> None:
+    guarded, task = _seed_legacy_task(tmp_path, **{field: f"Legacy {SYNTHETIC}"})
+
+    current = guarded.read_task(task["task_id"])
+    current["state"] = "paused_needs_approval"
+    current["skipped_count"] = 1
+    guarded.write_task(current, now=BASE)
+
+    stored = json.loads(guarded.task_path(task["task_id"]).read_text(encoding="utf-8"))
+    assert stored["state"] == "paused_needs_approval"
+    assert stored["skipped_count"] == 1
+    assert stored[field] == f"Legacy {SYNTHETIC}"
+
+
+def test_write_task_allows_repairing_a_legacy_value_out_of_the_task(tmp_path: Path) -> None:
+    guarded, task = _seed_legacy_task(tmp_path, prompt=f"Legacy {SYNTHETIC}")
+
+    current = guarded.read_task(task["task_id"])
+    current["prompt"] = "Cleaned prompt"
+    current["state"] = "active"
+    guarded.write_task(current, now=BASE)
+
+    stored = guarded.read_task(task["task_id"])
+    assert stored["prompt"] == "Cleaned prompt"
+    assert stored["state"] == "active"
+
+
+def test_write_task_refuses_an_introduced_value_on_an_edit(tmp_path: Path) -> None:
+    guarded, task = _seed_legacy_task(tmp_path)
+    before = guarded.task_path(task["task_id"]).read_text(encoding="utf-8")
+
+    current = guarded.read_task(task["task_id"])
+    current["prompt"] = f"Edited in {SYNTHETIC}"
+    with pytest.raises(SchedulerError) as info:
+        guarded.write_task(current, now=BASE)
+
+    assert info.value.code == "sensitive_content"
+    assert info.value.field == "/prompt"
+    assert SYNTHETIC not in str(info.value)
+    assert guarded.task_path(task["task_id"]).read_text(encoding="utf-8") == before
+
+
+def test_write_task_refuses_a_changed_legacy_value(tmp_path: Path) -> None:
+    guarded, task = _seed_legacy_task(tmp_path, prompt=f"Legacy {SYNTHETIC}")
+
+    current = guarded.read_task(task["task_id"])
+    current["prompt"] = f"Replaced {SYNTHETIC}"
+    with pytest.raises(SchedulerError) as info:
+        guarded.write_task(current, now=BASE)
+
+    assert info.value.code == "sensitive_content"
+    assert guarded.read_task(task["task_id"])["prompt"] == f"Legacy {SYNTHETIC}"
+
+
+def test_write_task_checks_every_guarded_field_not_just_the_first(
+    tmp_path: Path,
+) -> None:
+    guarded, task = _seed_legacy_task(
+        tmp_path,
+        title=f"Legacy {SYNTHETIC} title",
+        prompt=f"Legacy {SYNTHETIC} prompt",
+    )
+
+    # Both fields hold the value and both are unchanged: the pause is allowed.
+    current = guarded.read_task(task["task_id"])
+    current["state"] = "paused_needs_approval"
+    guarded.write_task(current, now=BASE)
+    assert guarded.read_task(task["task_id"])["state"] == "paused_needs_approval"
+
+    # Only the second field changes. The first unchanged match must not hide it.
+    current = guarded.read_task(task["task_id"])
+    current["prompt"] = f"Replaced {SYNTHETIC} prompt"
+    with pytest.raises(SchedulerError) as info:
+        guarded.write_task(current, now=BASE)
+
+    assert info.value.code == "sensitive_content"
+    assert info.value.field == "/prompt"
+    stored = guarded.read_task(task["task_id"])
+    assert stored["prompt"] == f"Legacy {SYNTHETIC} prompt"
+    assert stored["title"] == f"Legacy {SYNTHETIC} title"
+
+
+def test_write_task_refuses_a_value_when_no_prior_document_can_be_verified(
+    tmp_path: Path,
+) -> None:
+    guarded = _guarded_store(tmp_path)
+    body = _task_body(task_id="task_unverifiable", prompt=f"carries {SYNTHETIC}")
+
+    # No file at all: the value is new, so the prior value cannot be verified.
+    with pytest.raises(SchedulerError) as info:
+        guarded.write_task(body, now=BASE)
+    assert info.value.code == "sensitive_content"
+    assert guarded.task_path("task_unverifiable").exists() is False
+
+    # A file that cannot be parsed is equally unverifiable.
+    guarded.ensure_root()
+    guarded.task_path("task_unverifiable").write_text("{ not json", encoding="utf-8")
+    with pytest.raises(SchedulerError) as info:
+        guarded.write_task(body, now=BASE)
+    assert info.value.code == "sensitive_content"
+    assert guarded.task_path("task_unverifiable").read_text(encoding="utf-8") == "{ not json"
+
+
+def test_guarded_store_ticker_still_updates_a_legacy_task(tmp_path: Path) -> None:
+    clock = Clock()
+    guarded, task = _seed_legacy_task(
+        tmp_path, prompt=f"Legacy {SYNTHETIC}", expr="* * * * *"
+    )
+    fired: list[str] = []
+    runtime = SchedulerRuntime(
+        guarded, on_fire=lambda item, when: fired.append(item["task_id"]), now=clock
+    )
+
+    clock.advance(minutes=1)
+    report = runtime.tick()
+
+    assert report["fired"] == 1
+    assert fired == [task["task_id"]]
+    stored = guarded.read_task(task["task_id"])
+    assert stored["prompt"] == f"Legacy {SYNTHETIC}"
+    assert stored["next_run_at"] == "2026-10-30T12:02:00Z"
 
 
 # ---------------------------------------------------------------------------

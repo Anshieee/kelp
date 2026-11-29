@@ -9,6 +9,7 @@ ones. No test sleeps for the scheduler's tick interval.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 import subprocess
@@ -20,14 +21,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from chat import ChatService, ChatStore
 from chat.api import LoopRunner
 from chat.proactive import (
+    CONTENT_REFUSAL_REASON,
     TRIGGER_BLOCK_TYPE,
     ProactiveConfig,
     ProactiveRunner,
 )
-from chat.scheduler import ScheduleStore, SchedulerRuntime
+from chat.scheduler import ScheduleStore, SchedulerError, SchedulerRuntime
 from chat.server import ServerConfig, build_app
 from chat.stream import sse_frames
 from kernel import CallableToolExecutor
@@ -120,7 +124,14 @@ class Rig:
             audit=self.audit,
             **service_kwargs,
         )
-        self.schedule_store = ScheduleStore(tmp_path / "workspace", now=self.clock)
+        self.schedule_store = ScheduleStore(
+            tmp_path / "workspace",
+            now=self.clock,
+            # The hosted composition injects the service predicate; the rig
+            # mirrors that so a test can seed a legacy task file and check the
+            # store and the runner agree on the same boundary.
+            content_guard=self.service.contains_known_value,
+        )
         self.runner = LoopRunner()
         self.proactive = ProactiveRunner(
             service=self.service,
@@ -515,6 +526,194 @@ def test_spend_cap_is_checked_before_the_hourly_cap(tmp_path: Path) -> None:
         assert rig.schedule_store.read_task(task["task_id"])["skipped_count"] == 1
     finally:
         rig.close()
+
+
+# ---------------------------------------------------------------------------
+# Configured-value boundary for a legacy task file
+# ---------------------------------------------------------------------------
+
+#: A synthetic configured value: it is fed to ``ChatService(secrets=...)`` and
+#: is never a real credential.
+CONFIGURED = "synthetic-configured-value"
+
+
+def _rewrite_stored_task(rig: Rig, task_id: str, **fields: Any) -> dict[str, Any]:
+    """Edit a task file on disk exactly as a pre-boundary writer would have.
+
+    ``ScheduleStore.create_task`` is guarded in this rig, so a legacy document
+    holding a configured value is seeded by rewriting the validated file
+    instead of going through the create path.
+    """
+
+    path = rig.schedule_store.task_path(task_id)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document.update(fields)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return document
+
+
+def _over_cap_guard(tmp_path: Path) -> SpendGuard:
+    usage_path = tmp_path / "usage" / "usage.jsonl"
+    usage_path.parent.mkdir(parents=True, exist_ok=True)
+    JsonlUsageStore(usage_path).record(
+        UsageRecord(
+            turn_id="turn_old",
+            session_id="ses_old",
+            model=MODEL,
+            input_tokens=10,
+            output_tokens=5,
+            total_tokens=15,
+            estimated_cost_usd=2.0,
+            cost_known=True,
+            usage_reported=True,
+            steps=1,
+            tool_calls=0,
+            started_at=BASE.isoformat(),
+            finished_at=BASE.isoformat(),
+            duration_ms=10,
+            outcome="stop",
+        )
+    )
+    return SpendGuard(
+        JsonlUsageStore(usage_path),
+        SpendCaps(day_usd=1.0),
+        now_fn=lambda: BASE,
+    )
+
+
+def test_legacy_prompt_value_skips_before_spend_admission_thread_or_provider(
+    tmp_path: Path,
+) -> None:
+    provider = ForbiddenProvider()
+    rig = Rig(
+        tmp_path,
+        provider=provider,
+        secrets={"SYNTHETIC": CONFIGURED},
+        spend_guard=_over_cap_guard(tmp_path),
+        # A zero hourly ceiling would refuse admission on its own, and the
+        # spend ceiling would refuse guard 1; the content refusal must win over
+        # both, so no window and no accounting read is spent on this fire.
+        config=ProactiveConfig(max_concurrent=1, max_runs_per_hour=0),
+    )
+    try:
+        task = rig.create_due_task()
+        _rewrite_stored_task(
+            rig, task["task_id"], prompt=f"Do the thing with {CONFIGURED}"
+        )
+        report = rig.tick()
+
+        assert report["due"] == 1
+        assert report["fired"] == 1  # the ticker still claims the window
+        assert rig.proactive.wait_for_idle(2.0) is True
+        assert provider.calls == 0
+        assert rig.store.list_threads()[0] == []
+        thread_id = rig.proactive.thread_id_for(task["task_id"])
+        assert _turns(tmp_path / "chat.db", thread_id) == 0
+        # Nothing was admitted: neither guard consumed a slot or a counter.
+        assert rig.proactive.in_flight == 0
+        assert list(rig.proactive._started) == []
+
+        rows = rig.audit.entries(event="schedule_run")
+        assert len(rows) == 1  # exactly one row: the scheduler's is suppressed
+        row = rows[0]
+        assert row["outcome"] == "skipped"
+        assert row["extra"]["reason"] == CONTENT_REFUSAL_REASON
+        assert row.get("turn_id") is None
+        assert row["extra"]["turn_id"] is None
+        assert row["extra"]["thread_id"] is None
+        assert row["extra"]["schedule_id"] == task["task_id"]
+        assert row["extra"]["run_id"].startswith("run_")
+        # A refused task's own schedule text is not projected into the row.
+        assert "cron" not in row["extra"]
+        assert "timezone" not in row["extra"]
+
+        stored = rig.schedule_store.read_task(task["task_id"])
+        assert stored["prompt"] == f"Do the thing with {CONFIGURED}"
+        assert stored["state"] == "active"
+        assert stored["skipped_count"] == 1
+
+        blob = (tmp_path / "audit" / "audit.jsonl").read_text(encoding="utf-8")
+        assert CONFIGURED not in blob
+        assert "Do the thing with" not in blob
+    finally:
+        rig.close()
+
+
+def test_legacy_title_value_never_becomes_a_thread_title(tmp_path: Path) -> None:
+    provider = ForbiddenProvider()
+    rig = Rig(tmp_path, provider=provider, secrets={"SYNTHETIC": CONFIGURED})
+    try:
+        task = rig.create_due_task()
+        _rewrite_stored_task(
+            rig, task["task_id"], title=f"Nightly {CONFIGURED}"
+        )
+        rig.tick()
+        assert rig.proactive.wait_for_idle(2.0) is True
+
+        # The title is persisted on the dedicated thread, so no thread at all.
+        assert rig.store.list_threads()[0] == []
+        assert provider.calls == 0
+        rows = rig.audit.entries(event="schedule_run")
+        assert len(rows) == 1
+        assert rows[0]["extra"]["reason"] == CONTENT_REFUSAL_REASON
+
+        stored = rig.schedule_store.read_task(task["task_id"])
+        assert stored["title"] == f"Nightly {CONFIGURED}"
+        assert stored["state"] == "active"
+    finally:
+        rig.close()
+
+
+def test_guarded_runner_still_fires_an_ordinary_task(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, scripts=[text_script("Ordinary brief ready")])
+    try:
+        task = rig.create_due_task()
+        rig.tick()
+        assert rig.proactive.wait_for_idle(5.0) is True
+
+        assert rig.store.get_thread(rig.proactive.thread_id_for(task["task_id"])) is not None
+        rows = rig.audit.entries(event="schedule_run")
+        assert len(rows) == 1
+        assert rows[0]["outcome"] == "ok"
+        assert rows[0]["extra"]["cron"] == "* * * * *"
+        assert rows[0]["extra"]["timezone"] == "UTC"
+    finally:
+        rig.close()
+
+
+def test_hosted_composition_injects_the_service_predicate_into_the_store(
+    tmp_path: Path,
+) -> None:
+    env = {**_server_env(tmp_path), "KELP_SCHEDULER_ENABLED": "0"}
+    app = build_app(
+        ServerConfig.from_env(env),
+        provider=NoopProvider(),
+        environ=env,
+    )
+    try:
+        assert app.scheduler is not None
+        store = app.scheduler.store
+        assert store.content_guard == app.service.contains_known_value
+
+        token = env["KELP_AUTH_TOKEN"]
+        with pytest.raises(SchedulerError) as info:
+            store.create_task(
+                title="wired",
+                prompt=f"token {token}",
+                expr="* * * * *",
+                timezone="UTC",
+            )
+        assert info.value.code == "sensitive_content"
+        assert info.value.field == "/prompt"
+        assert token not in str(info.value)
+        assert list(store.root.glob("*.json")) == []
+
+        clean = store.create_task(
+            title="wired", prompt="Ordinary prompt", expr="* * * * *", timezone="UTC"
+        )
+        assert store.task_path(clean["task_id"]).exists()
+    finally:
+        app.close()
 
 
 def test_failure_breaker_disables_the_schedule_at_the_limit(tmp_path: Path) -> None:

@@ -8,16 +8,23 @@ and no second message store.
 
 What one fire does, in order:
 
-1. **Spend gate.** :meth:`ChatService._refuse_if_over_spend` runs before a
+1. **Stored-content gate.** The task's own text is checked against this
+   process's configured values (the service's ``contains_known_value``) before
+   anything else. The title becomes the dedicated thread's title and the prompt
+   becomes the user message, so a legacy task that already carries such a value
+   is skipped with a fixed content-free reason, before a spend check, an
+   admission slot, a thread, a turn, or a provider call. The stored text is not
+   rewritten and the task is not disabled: the owner edits it.
+2. **Spend gate.** :meth:`ChatService._refuse_if_over_spend` runs before a
    thread, a message, a turn, or a provider call exists. A capped window skips
    the run; an approval can never buy past a ceiling.
-2. **Concurrency gate.** At most ``KELP_PROACTIVE_MAX_CONCURRENT`` (default 1)
+3. **Concurrency gate.** At most ``KELP_PROACTIVE_MAX_CONCURRENT`` (default 1)
    proactive runs are in flight. Being over the cap is a skip, never a queue:
    the due window is consumed and a reason code is recorded.
-3. **Hourly gate.** At most ``KELP_PROACTIVE_MAX_RUNS_PER_HOUR`` (default 5)
+4. **Hourly gate.** At most ``KELP_PROACTIVE_MAX_RUNS_PER_HOUR`` (default 5)
    runs start in a rolling hour, counted from this process. Again a skip, not a
    queue.
-4. **Dispatch.** A stable dedicated thread per schedule receives the task's
+5. **Dispatch.** A stable dedicated thread per schedule receives the task's
    system-authored intent, prefixed with one ``schedule_trigger`` block that
    carries ``origin=schedule``, the schedule id, the run id, and the scheduled
    instant. The turn then streams over the existing SSE path like any other.
@@ -63,12 +70,20 @@ from openshell.audit import AuditLog
 
 from .errors import ChatError
 from .logging import log
-from .scheduler import MAX_SKIPS, RUNNABLE_STATES, ScheduleStore, tick_lock, utc_now
+from .scheduler import (
+    MAX_SKIPS,
+    RUNNABLE_STATES,
+    ScheduleStore,
+    known_value_fields,
+    tick_lock,
+    utc_now,
+)
 from .tenancy import OWNER_TENANT_ID, TenantContext, validate_tenant_id
 from .service import ChatService
 from .store import ChatStore
 
 __all__ = [
+    "CONTENT_REFUSAL_REASON",
     "DEFAULT_FAILURE_LIMIT",
     "DEFAULT_MAX_CONCURRENT",
     "DEFAULT_MAX_RUNS_PER_HOUR",
@@ -86,6 +101,12 @@ __all__ = [
 #: the thread's ``title_source``, and in every run row.
 SCHEDULE_ORIGIN = "schedule"
 TRIGGER_BLOCK_TYPE = "schedule_trigger"
+
+#: The fixed, content-free reason a fire is refused because the stored task
+#: text carries one of this process's configured values. It is a stable code,
+#: not a message: the run row and the log line carry this string and nothing
+#: from the task.
+CONTENT_REFUSAL_REASON = "sensitive_content"
 
 MAX_CONCURRENT_ENV = "KELP_PROACTIVE_MAX_CONCURRENT"
 MAX_RUNS_PER_HOUR_ENV = "KELP_PROACTIVE_MAX_RUNS_PER_HOUR"
@@ -347,11 +368,30 @@ class ProactiveRunner:
             # one this runner writes, so exactly one row exists per fire.
             self.audit_gate.expect(schedule_id, run.scheduled_iso)
 
-            reason = self._pre_turn_refusal()
+            # Guard 0: stored text. A task file written before this boundary
+            # existed can hold one of this process's configured values in its
+            # title or prompt; the title becomes the dedicated thread's title
+            # and the prompt becomes the user message. So this runs before the
+            # spend gate, the admission, the thread, and the turn, and it
+            # neither rewrites the stored text nor disables the task: the run
+            # is skipped like any other pre-turn refusal, with the counters and
+            # the cursor behaving as usual, and the owner can edit the task.
+            reason = self._content_refusal(task)
+            if reason is None:
+                reason = self._pre_turn_refusal()
             if reason is None:
                 reason = self._admit(run)
             if reason is not None:
-                self._write_run_row(task, run, "skipped", reason, 0)
+                self._write_run_row(
+                    task,
+                    run,
+                    "skipped",
+                    reason,
+                    0,
+                    # A task refused for its own text is untrusted input:
+                    # its cron and timezone are not projected into the row.
+                    include_schedule=reason != CONTENT_REFUSAL_REASON,
+                )
                 self._note_skipped(task, run)
                 recorded = True
                 log(
@@ -404,6 +444,19 @@ class ProactiveRunner:
             }
 
     # -- pre-turn guards ---------------------------------------------------
+
+    def _content_refusal(self, task: Mapping[str, Any]) -> str | None:
+        """Guard 0: the stored task text must not carry a configured value.
+
+        The predicate is the service's bounded, bool-only
+        ``contains_known_value``. It covers only the values configured in this
+        process: a rotated, differently encoded, or never-configured credential
+        is outside its contract, and that residual is not papered over here.
+        The check is read-only, so a blocked task keeps its text and its state.
+        """
+
+        matches = known_value_fields(self._service.contains_known_value, task)
+        return None if not matches else CONTENT_REFUSAL_REASON
 
     def _pre_turn_refusal(self) -> str | None:
         """Guard 1: the persisted spend ceiling, before anything is written."""
@@ -836,8 +889,15 @@ class ProactiveRunner:
         turn_id: str | None = None,
         thread_id: str | None = None,
         usage: Mapping[str, Any] | None = None,
+        include_schedule: bool = True,
     ) -> None:
-        """One content-free ``schedule_run`` row; the prompt never appears."""
+        """One content-free ``schedule_run`` row; the prompt never appears.
+
+        ``include_schedule=False`` drops the ``cron`` and ``timezone``
+        projection. A fire refused for carrying a configured value is refused
+        because its stored text is untrusted, so the row keeps only ids,
+        counters, and timestamps taken from the trusted scheduler record.
+        """
 
         usage = usage or {}
         schedule = task.get("schedule") if isinstance(task.get("schedule"), Mapping) else {}
@@ -859,6 +919,9 @@ class ProactiveRunner:
             "estimated_cost_usd": _usage_cost(usage.get("estimated_cost_usd")),
             "cost_class": "chat",
         }
+        if not include_schedule:
+            extra.pop("cron", None)
+            extra.pop("timezone", None)
         try:
             self._audit.record(
                 "schedule_run",

@@ -992,7 +992,16 @@ def build_app(
                 proactive_config = ProactiveConfig.from_env(source)
             except ValueError as exc:
                 raise ConfigError("invalid_config", str(exc)) from None
-            schedule_store = ScheduleStore(config.workspace_root)
+            # The store shares the service's configured-value predicate, so a
+            # task created through this composition cannot persist one of this
+            # process's credentials in its title, prompt, cron, or timezone,
+            # and a legacy task is only rewritable while its guarded fields stay
+            # exactly as stored. The direct ``schedule.create`` handler builds
+            # its own unguarded store; this wiring says nothing about it.
+            schedule_store = ScheduleStore(
+                config.workspace_root,
+                content_guard=service.contains_known_value,
+            )
             proactive = ProactiveRunner(
                 service=service,
                 store=store,

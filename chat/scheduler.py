@@ -40,6 +40,27 @@ one ``schedule_run`` row per fire, missed window, or expired window. Neither row
 contains the task title or prompt; only ids, the cron expression, the timezone,
 timestamps, outcome, duration, and cost class.
 
+**Configured-value guard.** :class:`ScheduleStore` accepts an optional
+``content_guard``: a bool-only predicate over text, such as
+:meth:`chat.service.ChatService.contains_known_value`. The module stays free of
+a service import; the composition injects the predicate. When it is present,
+``create_task`` refuses a task whose bounded, already-validated ``title``,
+``prompt``, cron expression, or timezone carries a configured value, before any
+directory, file, or audit row is created. ``write_task`` is stricter about
+intent and looser about history: a legacy task file may already hold a
+configured value (it was written before this guard existed), and the ticker's
+claim, the ``paused_needs_approval`` transition, and the counter updates must
+still be able to persist that document. So an update is refused only when a
+guarded field carries a configured value that the stored document does not
+already hold *exactly*; when the stored document cannot be read and validated,
+no prior value can be verified and the field counts as introduced. An explicit
+``content_guard=None`` (the default) keeps the previous, unguarded behavior for
+standalone embedders and tests.
+
+The direct ``schedule.create`` skill handler is a separate path: it builds its
+own :class:`ScheduleStore` without a predicate, so this guard does not cover it
+and nothing here should be read as claiming that it does.
+
 **Audit sink.** The server passes its retained :class:`openshell.audit.AuditLog`
 (``KELP_AUDIT_DIR/audit.jsonl``) into both the store and the runtime, and that
 file is rotated by :class:`chat.retention.RetentionMaintenance`. A direct store
@@ -83,6 +104,7 @@ __all__ = [
     "DEFAULT_MAX_TASKS",
     "DEFAULT_TICK_SECONDS",
     "ENABLED_ENV",
+    "GUARDED_FIELDS",
     "MAX_EXPR_LENGTH",
     "MAX_PROMPT_LENGTH",
     "MAX_SKIPS",
@@ -96,6 +118,7 @@ __all__ = [
     "SchedulerStore",
     "ScheduledTask",
     "create_task",
+    "known_value_fields",
     "load_tasks",
     "next_run_at",
     "next_run_local",
@@ -556,6 +579,62 @@ def next_run_local(
 # ---------------------------------------------------------------------------
 
 
+#: The bounded, already-validated task text fields a configured-value guard
+#: inspects, paired with the JSON pointer used to name a refusal. The order is
+#: stable so a refusal always names the same field for the same document.
+GUARDED_FIELDS: tuple[tuple[str, str], ...] = (
+    ("title", "/title"),
+    ("prompt", "/prompt"),
+    ("expr", "/schedule/expr"),
+    ("timezone", "/timezone"),
+)
+_GUARDED_POINTERS: dict[str, str] = dict(GUARDED_FIELDS)
+
+
+def _content_value(document: Mapping[str, Any], name: str) -> Any:
+    """Read one guarded field from a task document without validating it."""
+
+    if name == "expr":
+        schedule = document.get("schedule")
+        return schedule.get("expr") if isinstance(schedule, Mapping) else None
+    return document.get(name)
+
+
+def known_value_fields(
+    predicate: Callable[[object], bool] | None,
+    document: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Name every guarded field of ``document`` carrying a configured value.
+
+    ``predicate`` is the caller-supplied, bool-only check (the hosted
+    composition passes :meth:`chat.service.ChatService.contains_known_value`).
+    ``None`` means "no guard configured" and returns ``()`` immediately, which
+    is what keeps standalone embedders and the direct skill handler on their
+    previous behavior.
+
+    Only field *names* (``"title"``, ``"prompt"``, ``"expr"``, ``"timezone"``)
+    are returned, in document order. The value, the offset, and the match
+    source are never formatted, returned, or logged. A predicate that raises
+    counts as a match: a broken guard refuses text instead of passing it
+    through.
+    """
+
+    if predicate is None:
+        return ()
+    matched: list[str] = []
+    for name, _pointer in GUARDED_FIELDS:
+        text = _content_value(document, name)
+        if not isinstance(text, str) or not text:
+            continue
+        try:
+            carries = bool(predicate(text))
+        except Exception:  # noqa: BLE001 - fail closed and never echo the error
+            carries = True
+        if carries:
+            matched.append(name)
+    return tuple(matched)
+
+
 @dataclass(frozen=True)
 class ScheduledTask:
     """A validated task document. ``to_dict`` returns the on-disk shape."""
@@ -820,6 +899,9 @@ class ScheduleStore:
     where it always was; any other tenant gets
     ``<workspace>/tenants/<tenant>/var/scheduler``. The tenant id is validated
     before it becomes a path segment.
+
+    ``content_guard`` is the optional configured-value predicate described in
+    the module docstring. ``None`` keeps the historical, unguarded behavior.
     """
 
     def __init__(
@@ -829,6 +911,7 @@ class ScheduleStore:
         tenant_id: str = OWNER_TENANT_ID,
         now: Callable[[], datetime] | None = None,
         max_tasks: int | None = None,
+        content_guard: Callable[[object], bool] | None = None,
     ):
         self.tenant_id = validate_tenant_id(tenant_id)
         base = Path(workspace_root)
@@ -839,6 +922,7 @@ class ScheduleStore:
         )
         self.root = self.workspace_root / "var" / "scheduler"
         self.max_tasks = _env_int(MAX_TASKS_ENV, DEFAULT_MAX_TASKS, minimum=1) if max_tasks is None else max_tasks
+        self.content_guard = content_guard
         self._now = now or utc_now
         self._create_lock = threading.Lock()
         self.last_quarantined: list[str] = []
@@ -927,9 +1011,61 @@ class ScheduleStore:
         else:
             normalised = _coerce_task(task, now=moment)
         document = normalised.to_dict()
+        self._refuse_sensitive_content(document, prior_task_id=normalised.task_id)
         path = self.task_path(normalised.task_id)
         _atomic_write_json(path, document)
         return document
+
+    def _refuse_sensitive_content(
+        self,
+        document: Mapping[str, Any],
+        *,
+        prior_task_id: str | None = None,
+    ) -> None:
+        """Refuse text that would introduce a configured value into a task.
+
+        Creation is all-or-nothing: every guarded field must be clean. An
+        update is allowed to carry a configured value that the stored document
+        already holds *exactly* for that field, because a legacy task was
+        written before this guard existed and the ticker's claim, the pause
+        transition, and the counter updates must still persist it. Every
+        matching field is checked, not just the first: a changed field, a
+        newly added value, or an unreadable/unverifiable prior document counts
+        as introduced and is refused. The error names the field only: the
+        value, the offset, and the predicate never appear in it.
+        """
+
+        matches = known_value_fields(self.content_guard, document)
+        if not matches:
+            return
+        prior = self._stored_content(prior_task_id) if prior_task_id is not None else None
+        for name in matches:
+            if prior is not None and prior.get(name) == _content_value(document, name):
+                continue
+            raise SchedulerError(
+                "sensitive_content",
+                "task content contains a configured value.",
+                field=_GUARDED_POINTERS[name],
+            )
+
+    def _stored_content(self, task_id: str) -> dict[str, Any] | None:
+        """The validated guarded fields already on disk, or ``None``.
+
+        The comparison uses the same coercion ``read_task`` returns, so a
+        state-only rewrite compares equal even when the stored JSON spelled an
+        optional field differently. A missing, unreadable, or invalid document
+        returns ``None``: the caller then treats the field as introduced
+        rather than assuming a value it cannot verify.
+        """
+
+        try:
+            data = json.loads(self.task_path(task_id).read_text(encoding="utf-8"))
+            stored = _coerce_task(data).to_dict()
+        except (OSError, ValueError):
+            # ``SchedulerError`` and ``json.JSONDecodeError`` are both
+            # ``ValueError`` subclasses; anything unreadable is unverifiable.
+            return None
+        return {name: _content_value(stored, name) for name, _pointer in GUARDED_FIELDS}
 
     def create_task(
         self,
@@ -970,6 +1106,17 @@ class ScheduleStore:
         prompt = _require_text(prompt, "prompt", MAX_PROMPT_LENGTH)
         spec = parse_cron(expr)
         zone = resolve_timezone(timezone)
+        # Bounded and validated first, then checked: the predicate is never
+        # handed an unbounded body, and a refused create has written no
+        # directory, no task file, and no audit row.
+        self._refuse_sensitive_content(
+            {
+                "title": title,
+                "prompt": prompt,
+                "schedule": {"kind": "cron", "expr": spec.expr},
+                "timezone": zone.key,
+            }
+        )
 
         start = _parse_iso(start_at, field="/start_at")
         end = _parse_iso(end_at, field="/end_at")
@@ -1516,11 +1663,15 @@ def create_task(
     now: datetime | None = None,
     audit: AuditLog | None = None,
     max_tasks: int | None = None,
+    content_guard: Callable[[object], bool] | None = None,
 ) -> dict[str, Any]:
     """Convenience wrapper around :meth:`ScheduleStore.create_task`."""
 
     store = ScheduleStore(
-        workspace_root, tenant_id=tenant_id, max_tasks=max_tasks
+        workspace_root,
+        tenant_id=tenant_id,
+        max_tasks=max_tasks,
+        content_guard=content_guard,
     )
     return store.create_task(
         title=title,
