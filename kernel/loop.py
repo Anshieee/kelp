@@ -25,7 +25,11 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Mappi
 
 from skills import cli as skill_cli
 from skills.context import ApprovalRequest
-from skills.loader import find_pinned_plugin, plugin_review_warnings
+from skills.loader import (
+    ArtifactResolver,
+    find_pinned_plugin,
+    plugin_review_warnings,
+)
 
 from . import events
 from .config import KernelConfig
@@ -142,6 +146,7 @@ class RegistryToolExecutor:
         audit: Any | None = None,
         turn_id: str | None = None,
         time_fn: Callable[[], float] | None = None,
+        artifact_resolver: ArtifactResolver | None = None,
     ):
         self._registry = registry
         self._approval = approval
@@ -151,6 +156,7 @@ class RegistryToolExecutor:
         self._audit = audit
         self._turn_id = turn_id
         self._time = time_fn or time.monotonic
+        self._artifact_resolver = artifact_resolver
         self._waits: dict[str, int] = {}
         self._active_call: str | None = None
 
@@ -188,6 +194,7 @@ class RegistryToolExecutor:
                 policy=self._policy,
                 audit=self._audit,
                 turn_id=self._turn_id,
+                artifact_resolver=self._artifact_resolver,
             )
         finally:
             self._active_call = None

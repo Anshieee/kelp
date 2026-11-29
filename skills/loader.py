@@ -26,7 +26,16 @@ import zipfile
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Protocol,
+    Sequence,
+)
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -51,6 +60,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 __all__ = [
     "APPROVAL_TTL_SECONDS",
+    "ArtifactResolver",
     "DEFAULT_PLUGIN_ROOT",
     "DEFAULT_SKILL_ROOT",
     "LoadedSkill",
@@ -98,6 +108,25 @@ _PLUGIN_IGNORED_SUFFIXES = (".pyc", ".pyo")
 _MEMBER_CHARS_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 ApprovalHook = Callable[[ApprovalRequest], Awaitable[bool]]
+
+
+class ArtifactResolver(Protocol):
+    """The calling turn's scoped resolver for opaque artifact handles.
+
+    ``resolve`` is called **once** per registry ``docs.answer`` invocation, and
+    only after that invocation's arguments, policy, and approval are settled. It
+    returns the confined on-disk path of an artifact the turn is currently
+    authorized to read, or ``None`` when the turn holds no such artifact. The
+    implementation must treat a missing row, a foreign thread, and a kind
+    mismatch alike; the caller cannot tell them apart.
+
+    The returned path is the only thing the handler ever sees. The resolver
+    itself is never placed on the handler's context, so a handler cannot ask for
+    a second path, and no process-global holds it between invocations.
+    """
+
+    def resolve(self, handle: str, kind: str) -> Path | None: ...
+
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}(\.[a-z][a-z0-9_]{1,31})+$")
 _HOST_RE = re.compile(
@@ -1374,7 +1403,21 @@ class SkillRegistry:
         audit: "AuditLog | None" = None,
         turn_id: str | None = None,
         actor: str | None = None,
+        artifact_resolver: ArtifactResolver | None = None,
     ) -> dict[str, Any]:
+        """Run one skill handler.
+
+        ``artifact_resolver`` is the calling turn's scoped resolver. It is used
+        for exactly one designated tool (``docs.answer``), it is consulted once,
+        and only after the arguments, policy, and approval for that call are
+        settled. Its answer becomes :attr:`SkillContext.artifact_path` for that
+        one handler call; the resolver object itself is never handed on. A
+        registry invocation of the designated tool without a resolver, with a
+        resolver that refuses, or with a resolver that faults all fail closed
+        with the same fixed absence error and never enter the handler. Every
+        other tool is unaffected: it neither consults the resolver nor receives
+        an authorized path.
+        """
         started = time.perf_counter()
         effective_audit = audit if audit is not None else self._audit
         skill = self._by_tool.get(tool)
@@ -1560,6 +1603,29 @@ class SkillRegistry:
                     approval_hash=request.argument_hash,
                 )
 
+        # The designated document reader gets a single authorized path. This is
+        # the only place the resolver is consulted, it is consulted once, and
+        # the decision is final: a missing resolver, a refusal, or a resolver
+        # fault all produce the same fixed absence envelope before the handler
+        # (and therefore before any file or index access) can run.
+        if tool == _ARTIFACT_TOOL:
+            artifact_path = _resolve_artifact_path(artifact_resolver, args)
+            if artifact_path is None:
+                return finish(
+                    _artifact_unavailable_envelope(
+                        skill, tool, args.get("artifact"), _ms(started)
+                    ),
+                    decision=verdict.decision.value,
+                    outcome="handler_error",
+                )
+            ctx = GuardedSkillContext(
+                inner,
+                invocation_policy,
+                audit=effective_audit,
+                turn_id=turn_id,
+                artifact_path=artifact_path,
+            )
+
         try:
             with active_invocation(
                 invocation_policy,
@@ -1676,6 +1742,20 @@ class SkillRegistry:
                 outcome="invalid_output",
             )
 
+        # The output must describe the artifact the validated request named. A
+        # handler that answers about a different handle (or a different kind)
+        # would let the UI project a card, sources, and answer text for a file
+        # this turn never authorized; the fixed absence failure is returned
+        # instead, so the mismatch cannot be used to probe another artifact.
+        if tool == _ARTIFACT_TOOL and not _output_matches_arguments(output, args):
+            return finish(
+                _artifact_unavailable_envelope(
+                    skill, tool, args.get("artifact"), _ms(started)
+                ),
+                decision=verdict.decision.value,
+                outcome="handler_error",
+            )
+
         return finish(
             {
                 "ok": True,
@@ -1713,6 +1793,79 @@ def _resolve_policy_config(
     if config.allow_write_outside_scope:
         config = replace(config, allow_write_outside_scope=False)
     return config
+
+
+#: The only tool that reads a document. Its registry invocation is the one that
+#: requires a turn-scoped artifact resolver and an output bound to the request.
+_ARTIFACT_TOOL = "docs.answer"
+
+
+def _resolve_artifact_path(
+    resolver: ArtifactResolver | None, arguments: Mapping[str, Any]
+) -> Path | None:
+    """Consult the turn's resolver exactly once for the designated tool.
+
+    ``None`` means "no path is authorized": the caller has no turn scope, the
+    resolver declined, or it raised. A resolver's answer is used only when it is
+    a :class:`Path`; anything else is a refusal. This function performs no
+    filesystem access of its own and never falls back to a local convention.
+    """
+
+    if resolver is None:
+        return None
+    handle = arguments.get("artifact")
+    kind = arguments.get("kind")
+    if not isinstance(handle, str) or not isinstance(kind, str):
+        return None
+    try:
+        resolved = resolver.resolve(handle, kind)
+    except Exception:  # noqa: BLE001 - a broken resolver must fail closed
+        return None
+    return resolved if isinstance(resolved, Path) else None
+
+
+def _output_matches_arguments(
+    output: Mapping[str, Any], arguments: Mapping[str, Any]
+) -> bool:
+    """Whether the handler's artifact reference is the request's reference."""
+
+    artifact = output.get("artifact")
+    if not isinstance(artifact, Mapping):
+        return False
+    return (
+        artifact.get("handle") == arguments.get("artifact")
+        and artifact.get("kind") == arguments.get("kind")
+    )
+
+
+def _artifact_unavailable_envelope(
+    skill: LoadedSkill,
+    tool: str,
+    handle: Any,
+    duration_ms: int,
+) -> dict[str, Any]:
+    """The one fixed failure for an artifact the invocation cannot answer for.
+
+    It carries the same code, copy, retry semantics, and details as the
+    handler's own missing-file error, so a refused scope, a refused resolver,
+    and a vanished file are indistinguishable to the model and the UI. The copy
+    is imported from the one reader that produces it, only on this refusal
+    path, so the two can never drift while the loader stays free of a built-in
+    handler import at module scope.
+    """
+
+    from .builtin.docs_answer.handler import ARTIFACT_UNAVAILABLE_MESSAGE
+
+    return _error_envelope(
+        skill.name,
+        tool,
+        "handler_error",
+        ARTIFACT_UNAVAILABLE_MESSAGE,
+        retryable=False,
+        user_fixable=True,
+        details={"artifact": handle} if isinstance(handle, str) else None,
+        duration_ms=duration_ms,
+    )
 
 
 def _policy_category(exc: PolicyDenied) -> str:

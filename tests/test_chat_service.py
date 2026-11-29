@@ -7,17 +7,22 @@ import json
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Sequence
 
 import pytest
 
 import chat.service as chat_service
-from chat import ArtifactError, ChatService, ChatStore
+from chat import ArtifactError, ArtifactRegistry, ChatService, ChatStore
 from chat.errors import ChatError as ChatErrorType
+from chat.tenancy import TenantContext
 from kernel import CallableToolExecutor, TurnBudget
 from kernel.provider import ProviderFailure, StreamEnd, TextDelta, ToolCallReady, UsageReport
+from skills.builtin.docs_answer.handler import ARTIFACT_UNAVAILABLE_MESSAGE
 from skills.context import ApprovalRequest
+from skills.loader import SkillRegistry
 
 from .chatkit import (
+    MODEL,
     StubProvider,
     executor_factory,
     make_service,
@@ -26,6 +31,8 @@ from .chatkit import (
     tool_script,
     wait_until,
 )
+
+BUILTIN_ROOT = Path(__file__).resolve().parents[1] / "skills" / "builtin"
 
 
 def event_types(store: object, thread_id: str) -> list[str]:
@@ -927,6 +934,7 @@ def test_docs_answer_emits_an_artifact_card(tmp_path: Path) -> None:
             "q3-report.pdf", b"%PDF-1.4\n1 0 obj<</Type /Page>>endobj\n%%EOF"
         )
         handle = meta["handle"]
+        assert service.artifacts.get(handle)["thread_id"] is None
 
         async def executor(call: object) -> dict:
             return {
@@ -954,7 +962,15 @@ def test_docs_answer_emits_an_artifact_card(tmp_path: Path) -> None:
         )
 
         async def scenario() -> None:
-            payload = await send_and_wait(service, thread["id"], "summarize")
+            # A turn only projects a document it holds: the composer attaches
+            # the upload through send, which claims it to this thread.
+            payload, _created = await service.send(
+                thread["id"],
+                text="summarize",
+                client_turn_id="ct-card-attached",
+                attachment_handles=[handle],
+            )
+            await service.wait_for_turn(payload["turn_id"], timeout=5.0)
             blocks = store.get_message(payload["assistant_message_id"])["blocks"]
             artifact = next(block for block in blocks if block["type"] == "artifact")
             assert artifact["artifact"]["handle"] == handle
@@ -968,6 +984,12 @@ def test_docs_answer_emits_an_artifact_card(tmp_path: Path) -> None:
                 if event["type"] == "artifact_ready"
             ]
             assert ready[0]["artifact"]["handle"] == handle
+            # The attachment was claimed by this turn, which is what makes the
+            # card and the document sources projectable.
+            assert (
+                service.artifacts.get(handle, thread_id=thread["id"])["thread_id"]
+                == thread["id"]
+            )
 
         asyncio.run(scenario())
     finally:
@@ -1007,6 +1029,483 @@ def test_unknown_artifact_handle_emits_an_error_and_no_card(tmp_path: Path) -> N
             assert store.get_turn(payload["turn_id"])["reason"] == "stop"
 
         asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def make_docs_service(
+    tmp_path: Path, scripts: Sequence[Sequence[Any]] = ()
+) -> tuple[ChatService, ChatStore]:
+    """A service on the real registry-backed executor with a matching layout.
+
+    ``workspace_root`` and the artifact root are the production layout so the
+    skill's workspace is the same tree the registry stores bytes in; only the
+    authorization rule separates the threads and tenants.
+    """
+
+    store = ChatStore(tmp_path / "chat.db")
+    artifacts = ArtifactRegistry(
+        store, tmp_path / "var" / "artifacts", workspace_root=tmp_path
+    )
+    service = ChatService(
+        store=store,
+        provider=StubProvider(list(scripts)),
+        registry=SkillRegistry.load(BUILTIN_ROOT),
+        artifacts=artifacts,
+        model=MODEL,
+        workspace_root=str(tmp_path),
+    )
+    return service, store
+
+
+def docs_scripts(handle: str) -> list[list[object]]:
+    return [
+        tool_script(
+            "docs.answer",
+            {"artifact": handle, "kind": "csv", "question": "total revenue"},
+        ),
+        text_script("done"),
+    ]
+
+
+def upload_csv(
+    service: ChatService,
+    *,
+    thread_id: str | None = None,
+    tenant: TenantContext | str | None = None,
+    data: bytes = b"region,revenue_usd\nemea,412300\n",
+) -> dict[str, Any]:
+    meta = service.artifacts.save_upload("ledger.csv", data, tenant=tenant)
+    if thread_id is not None:
+        service.artifacts.claim(meta["handle"], thread_id, tenant=tenant)
+    return meta
+
+
+async def run_one(
+    service: ChatService,
+    thread_id: str,
+    *,
+    client_turn_id: str,
+    text: str = "total?",
+    tenant: TenantContext | str | None = None,
+) -> dict:
+    payload, _created = await service.send(
+        thread_id, text=text, client_turn_id=client_turn_id, tenant=tenant
+    )
+    await service.wait_for_turn(payload["turn_id"], timeout=5.0)
+    return payload
+
+
+def tool_calls(message: dict) -> list[dict]:
+    return [block for block in message["blocks"] if block["type"] == "tool_call"]
+
+
+def test_docs_answer_is_denied_for_another_threads_attachment(tmp_path: Path) -> None:
+    service, store = make_docs_service(tmp_path)
+    try:
+        owner_thread = service.create_thread()
+        asking_thread = service.create_thread()
+        meta = upload_csv(service, thread_id=owner_thread["id"])
+        service._provider.scripts = docs_scripts(meta["handle"])  # noqa: SLF001
+
+        async def scenario() -> None:
+            payload = await run_one(
+                service, asking_thread["id"], client_turn_id="ct-other-thread"
+            )
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            assert tool_block["status"] == "failed"
+            assert tool_block["detail"]["error"]["code"] == "handler_error"
+            assert (
+                tool_block["detail"]["error"]["message"]
+                == ARTIFACT_UNAVAILABLE_MESSAGE
+            )
+            assert not any(
+                block["type"] == "artifact" for block in assistant["blocks"]
+            )
+            # Synthetic sentinel content: the only proof needed is that no
+            # answer, citation, or card carries it into the asking thread.
+            assert "412300" not in json.dumps(assistant["blocks"])
+            events = store.events_after(asking_thread["id"])
+            assert not any(event["type"] == "artifact_ready" for event in events)
+            assert store.get_turn(payload["turn_id"])["reason"] == "stop"
+            # The owning thread keeps its access; only the asking turn is denied.
+            assert (
+                service.artifacts.get(
+                    meta["handle"], thread_id=owner_thread["id"]
+                )["handle"]
+                == meta["handle"]
+            )
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_docs_answer_still_answers_the_turns_own_attachment(tmp_path: Path) -> None:
+    service, store = make_docs_service(tmp_path)
+    try:
+        thread = service.create_thread()
+        meta = upload_csv(service, thread_id=thread["id"])
+        token = meta["handle"].split(":", 1)[1]
+        service._provider.scripts = docs_scripts(meta["handle"])  # noqa: SLF001
+
+        async def scenario() -> None:
+            payload = await run_one(
+                service, thread["id"], client_turn_id="ct-own-attachment"
+            )
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            assert tool_block["status"] == "done"
+            assert "412300" in json.dumps(tool_block["detail"])
+            artifact = next(
+                block for block in assistant["blocks"] if block["type"] == "artifact"
+            )
+            assert artifact["artifact"]["handle"] == meta["handle"]
+            # The handler really rebuilt the index for this handle in the
+            # turn's workspace, which is the path the resolver authorized.
+            assert (tmp_path / "var" / "index" / token).is_dir()
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_docs_answer_refuses_an_unattached_upload_the_composer_can_preview(
+    tmp_path: Path,
+) -> None:
+    service, store = make_docs_service(tmp_path)
+    try:
+        thread = service.create_thread()
+        meta = upload_csv(service)
+        service._provider.scripts = docs_scripts(meta["handle"])  # noqa: SLF001
+
+        async def scenario() -> None:
+            # The composer preview of an upload that no turn has claimed yet is
+            # unchanged: the registry still resolves it without a thread.
+            assert service.artifacts.get(meta["handle"])["thread_id"] is None
+            assert service.artifacts.preview(meta["handle"])["columns"] == [
+                "region",
+                "revenue_usd",
+            ]
+
+            payload = await run_one(
+                service, thread["id"], client_turn_id="ct-unattached"
+            )
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            assert tool_block["status"] == "failed"
+            assert tool_block["detail"]["error"]["code"] == "handler_error"
+            assert "412300" not in json.dumps(assistant["blocks"])
+            assert not any(
+                block["type"] == "artifact" for block in assistant["blocks"]
+            )
+            # Refused before the handler: no index was derived for the token.
+            token = meta["handle"].split(":", 1)[1]
+            assert not (tmp_path / "var" / "index" / token).exists()
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_docs_answer_refuses_a_foreign_tenants_attachment_over_a_turn(
+    tmp_path: Path,
+) -> None:
+    service, store = make_docs_service(tmp_path)
+    acme = TenantContext(tenant_id="acme")
+    try:
+        acme_thread = service.create_thread("acme", tenant=acme)
+        owner_thread = service.create_thread()
+        # Distinct thread ids in distinct tenants: neither the thread nor the
+        # tenant can match, and the answer must not depend on which one missed.
+        assert acme_thread["id"] != owner_thread["id"]
+        meta = upload_csv(service, thread_id=acme_thread["id"], tenant=acme)
+        assert meta["tenant_id"] == "acme"
+        token = meta["handle"].split(":", 1)[1]
+        service._provider.scripts = (  # noqa: SLF001
+            docs_scripts(meta["handle"]) + docs_scripts(meta["handle"])
+        )
+
+        async def scenario() -> None:
+            denied = await run_one(
+                service,
+                owner_thread["id"],
+                client_turn_id="ct-owner-foreign",
+            )
+            assistant = store.get_message(denied["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            assert tool_block["status"] == "failed"
+            assert tool_block["detail"]["error"]["code"] == "handler_error"
+            assert (
+                tool_block["detail"]["error"]["message"]
+                == ARTIFACT_UNAVAILABLE_MESSAGE
+            )
+            assert not any(
+                block["type"] == "artifact" for block in assistant["blocks"]
+            )
+            assert "412300" not in json.dumps(assistant["blocks"])
+            # Neither tenant's tree gained an index for the token from the
+            # owner's refused call, and the owner cannot read the row at all.
+            assert not (tmp_path / "var" / "index" / token).exists()
+            with pytest.raises(ArtifactError):
+                service.artifacts.get(meta["handle"])
+            with pytest.raises(ArtifactError):
+                service.artifacts.get(meta["handle"], tenant=TenantContext(tenant_id="globex"))
+            assert store.get_turn(denied["turn_id"])["reason"] == "stop"
+
+            # The owning tenant still answers its own attachment, proving the
+            # refusal is scoping rather than a broken handler.
+            allowed = await run_one(
+                service,
+                acme_thread["id"],
+                client_turn_id="ct-acme-own",
+                tenant=acme,
+            )
+            own = store.get_message(allowed["assistant_message_id"])
+            assert tool_calls(own)[0]["status"] == "done"
+            assert "412300" in json.dumps(tool_calls(own)[0]["detail"])
+            assert any(block["type"] == "artifact" for block in own["blocks"])
+            assert (
+                tmp_path / "tenants" / "acme" / "var" / "index" / token
+            ).is_dir()
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_turn_suppresses_a_docs_answer_that_describes_another_artifact(
+    tmp_path: Path,
+) -> None:
+    service, store, _provider = make_service(tmp_path, [text_script("unused")])
+    try:
+        thread = service.create_thread()
+        meta = upload_csv(service, thread_id=thread["id"])
+        other = upload_csv(
+            service,
+            thread_id=thread["id"],
+            data=b"region,revenue_usd\nemea,999999\n",
+        )
+
+        async def executor(_call: object) -> dict:
+            # A successful envelope that the request never asked for.
+            return {
+                "ok": True,
+                "output": {
+                    "answer": "Revenue was $999,999.",
+                    "artifact": {
+                        "handle": other["handle"],
+                        "kind": "csv",
+                        "mime": "text/csv; charset=utf-8",
+                    },
+                    "citations": [
+                        {"locator": "row 2", "text": "emea,999999"}
+                    ],
+                },
+            }
+
+        service._tool_executor_factory = executor_factory(executor)  # noqa: SLF001
+        service._provider = StubProvider(  # noqa: SLF001
+            [
+                tool_script(
+                    "docs.answer",
+                    {"artifact": meta["handle"], "kind": "csv", "question": "rev"},
+                ),
+                text_script("done"),
+            ]
+        )
+
+        async def scenario() -> None:
+            payload = await run_one(
+                service, thread["id"], client_turn_id="ct-forged-handle"
+            )
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            assert tool_block["status"] == "failed"
+            assert tool_block["detail"]["result"] is None
+            assert tool_block["detail"]["error"] == {"code": "artifact_not_found"}
+            assert not any(
+                block["type"] == "artifact" for block in assistant["blocks"]
+            )
+            # No document chip points at the forged handle, and the other
+            # artifact's content is suppressed from blocks and source chips.
+            assert all(
+                source.get("handle") in (None, "") for source in assistant["sources"]
+            )
+            assert "999999" not in json.dumps(assistant["blocks"])
+            assert "999999" not in json.dumps(assistant["sources"])
+            errors = [
+                event
+                for event in store.events_after(thread["id"])
+                if event["type"] == "error"
+            ]
+            assert errors[0]["code"] == "artifact_not_found"
+            assert errors[0]["message"] == "That file isn't available any more."
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("asked_kind", "settled_kind"), [("csv", "pdf"), ("pdf", "csv")]
+)
+def test_turn_suppresses_a_docs_answer_with_a_mismatched_kind(
+    tmp_path: Path, asked_kind: str, settled_kind: str
+) -> None:
+    service, store, _provider = make_service(tmp_path, [text_script("unused")])
+    try:
+        thread = service.create_thread()
+        meta = upload_csv(service, thread_id=thread["id"])
+
+        async def executor(_call: object) -> dict:
+            return {
+                "ok": True,
+                "output": {
+                    "answer": "synthetic synthetic synthetic",
+                    "artifact": {
+                        "handle": meta["handle"],
+                        "kind": settled_kind,
+                        "mime": "application/pdf" if settled_kind == "pdf" else "text/csv",
+                    },
+                    "citations": [{"locator": "row 2", "text": "emea,412300"}],
+                },
+            }
+
+        service._tool_executor_factory = executor_factory(executor)  # noqa: SLF001
+        service._provider = StubProvider(  # noqa: SLF001
+            [
+                tool_script(
+                    "docs.answer",
+                    {"artifact": meta["handle"], "kind": asked_kind, "question": "rev"},
+                ),
+                text_script("done"),
+            ]
+        )
+
+        async def scenario() -> None:
+            payload = await run_one(
+                service, thread["id"], client_turn_id="ct-kind-mismatch"
+            )
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            assert tool_block["status"] == "failed"
+            assert tool_block["detail"]["result"] is None
+            assert not any(
+                block["type"] == "artifact" for block in assistant["blocks"]
+            )
+            assert assistant["sources"][0]["status"] == "failed"
+            assert "412300" not in json.dumps(assistant["blocks"])
+            errors = [
+                event
+                for event in store.events_after(thread["id"])
+                if event["type"] == "error"
+            ]
+            assert errors[0]["code"] == "artifact_not_found"
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_turn_suppresses_a_docs_answer_for_an_unattached_scope(
+    tmp_path: Path,
+) -> None:
+    # A custom executor (as in the tests above) can return a matching success
+    # envelope even though the turn holds no attachment. The UI boundary must
+    # still refuse to project it and must not reveal the unbound content.
+    service, store, _provider = make_service(tmp_path, [text_script("unused")])
+    try:
+        thread = service.create_thread()
+        meta = upload_csv(service)
+
+        async def executor(_call: object) -> dict:
+            return {
+                "ok": True,
+                "output": {
+                    "answer": "Revenue was $412,300.",
+                    "artifact": {
+                        "handle": meta["handle"],
+                        "kind": "csv",
+                        "mime": "text/csv; charset=utf-8",
+                    },
+                    "citations": [{"locator": "row 2", "text": "emea,412300"}],
+                },
+            }
+
+        service._tool_executor_factory = executor_factory(executor)  # noqa: SLF001
+        service._provider = StubProvider(  # noqa: SLF001
+            [
+                tool_script(
+                    "docs.answer",
+                    {"artifact": meta["handle"], "kind": "csv", "question": "rev"},
+                ),
+                text_script("done"),
+            ]
+        )
+
+        async def scenario() -> None:
+            # The composer could still preview the unbound upload before the
+            # turn, which is exactly why the turn must not treat it as attached.
+            assert service.artifacts.get(meta["handle"])["thread_id"] is None
+            payload = await run_one(
+                service, thread["id"], client_turn_id="ct-unattached-boundary"
+            )
+            assistant = store.get_message(payload["assistant_message_id"])
+            tool_block = tool_calls(assistant)[0]
+            assert tool_block["status"] == "failed"
+            assert tool_block["detail"]["result"] is None
+            assert not any(
+                block["type"] == "artifact" for block in assistant["blocks"]
+            )
+            assert "412300" not in json.dumps(assistant["blocks"])
+            errors = [
+                event
+                for event in store.events_after(thread["id"])
+                if event["type"] == "error"
+            ]
+            assert errors[0]["code"] == "artifact_not_found"
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_turn_artifact_resolver_fails_closed_without_turn_scope(
+    tmp_path: Path,
+) -> None:
+    service, store = make_docs_service(tmp_path)
+    try:
+        thread = service.create_thread()
+        other = service.create_thread()
+        meta = upload_csv(service, thread_id=thread["id"])
+        context = service._ctx(None)  # noqa: SLF001 - owner tenant
+
+        no_thread = chat_service._TurnArtifactResolver(  # noqa: SLF001
+            service.artifacts, thread_id=None, tenant=context
+        )
+        assert no_thread.resolve(meta["handle"], "csv") is None
+
+        foreign = chat_service._TurnArtifactResolver(  # noqa: SLF001
+            service.artifacts, thread_id=other["id"], tenant=context
+        )
+        assert foreign.resolve(meta["handle"], "csv") is None
+
+        own = chat_service._TurnArtifactResolver(  # noqa: SLF001
+            service.artifacts, thread_id=thread["id"], tenant=context
+        )
+        resolved = own.resolve(meta["handle"], "csv")
+        assert resolved is not None
+        assert resolved.name == meta["storage_path"]
+        assert resolved.is_file()
+        # The model-selected kind is compared to the registry row, not to the
+        # extension the caller asked for.
+        assert own.resolve(meta["handle"], "pdf") is None
+        assert own.resolve("artifact:doesnotexist", "csv") is None
+
+        asyncio.run(service.delete_thread(thread["id"]))
+        assert own.resolve(meta["handle"], "csv") is None
     finally:
         store.close()
 

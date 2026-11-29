@@ -577,6 +577,7 @@ def test_model_authored_tool_name_is_bucketed_before_logs_metrics_and_audit(
     metrics = Metrics(scrubber=SecretScrubber([SECRET]))
     audit = AuditLog(tmp_path / "audit" / "audit.jsonl", secret_values=(SECRET,))
     crafted = 'docs.answer"}' + SECRET + "\n" + "z" * 300
+    handle: str
 
     async def executor(call: Any) -> dict[str, Any]:
         return {
@@ -584,17 +585,16 @@ def test_model_authored_tool_name_is_bucketed_before_logs_metrics_and_audit(
             "skill": "docs.answer",
             "tool": "docs.answer",
             "duration_ms": 1,
-            "output": {"answer": "ok"},
+            "output": {
+                "answer": "ok",
+                "artifact": {"handle": handle, "kind": "csv", "mime": "text/csv"},
+                "citations": [],
+            },
         }
 
-    scripts = [
-        tool_script(crafted, {"query": "q"}, call_id="call_bad"),
-        tool_script("docs.answer", {"query": "q"}, call_id="call_good"),
-        text_script("done"),
-    ]
     service, store, _provider = make_service(
         tmp_path,
-        scripts,
+        [text_script("unused")],
         tool_executor_factory=executor_factory(executor),
         tools=({"type": "function", "function": {"name": "docs.answer"}},),
         metrics=metrics,
@@ -602,6 +602,23 @@ def test_model_authored_tool_name_is_bucketed_before_logs_metrics_and_audit(
     )
     try:
         thread = service.create_thread()
+        # Keep this a successful known tool call under the real document
+        # projection contract. The other call still exercises unknown labels.
+        handle = service.artifacts.save_upload(
+            "metrics.csv", b"region,count\nnorth,2\n"
+        )["handle"]
+        service.artifacts.claim(handle, thread["id"])
+        service._provider = StubProvider(
+            [
+                tool_script(crafted, {"query": "q"}, call_id="call_bad"),
+                tool_script(
+                    "docs.answer",
+                    {"artifact": handle, "kind": "csv", "question": "How many?"},
+                    call_id="call_good",
+                ),
+                text_script("done"),
+            ]
+        )
 
         async def scenario() -> None:
             await send_and_wait(service, thread["id"], "go")

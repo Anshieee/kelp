@@ -9,7 +9,13 @@ Per invocation:
 
 1. Validate arguments against the manifest contract (the loader already does
    this for registry calls; direct calls get the same treatment).
-2. Resolve the opaque ``artifact:<token>`` handle inside ``var/artifacts``.
+2. Read the one file this invocation authorized. The registry resolves the
+   opaque ``artifact:<token>`` handle against the calling turn's scope and puts
+   the resulting confined path on the context as ``artifact_path``; the handler
+   never re-derives a path from the handle. An isolated invocation (a plain
+   ``SkillContext``, e.g. offline tooling, evals, or a direct unit call) leaves
+   ``artifact_path`` unset and keeps the documented
+   ``${WORKSPACE}/var/artifacts`` confinement rule.
 3. Load or rebuild the SHA-256-keyed index, pruning indexes whose artifacts
    were deleted.
 4. Score chunks, take the top few that fit the context-token cap, and return an
@@ -30,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 from typing import Any, Mapping
 
 from skills.context import SkillContext
@@ -42,7 +49,14 @@ from .index import ensure_index
 from .paths import HANDLE_RE, KINDS, artifact_path
 from .retrieval import score_chunks, select_chunks
 
-__all__ = ["run"]
+__all__ = ["ARTIFACT_UNAVAILABLE_MESSAGE", "run"]
+
+#: The one sentence this reader says when it cannot answer for a handle. The
+#: registry reuses the identical copy when it refuses to authorize a path, so an
+#: unauthorized, foreign, missing, or mismatched artifact is indistinguishable
+#: to the model and the UI. Kept here, next to the only producer of the answer,
+#: rather than duplicated at the call site.
+ARTIFACT_UNAVAILABLE_MESSAGE = "The attached file is no longer on disk."
 
 _QUESTION_MAX = 1000
 _MAX_ROWS_DEFAULT = 20
@@ -58,6 +72,39 @@ def _invalid(field: str, message: str) -> SkillHandlerError:
         user_fixable=True,
         details={"field": field},
     )
+
+
+def _unavailable(handle: str) -> SkillHandlerError:
+    """The single refusal for an unknown, foreign, or missing artifact.
+
+    A denied handle and a file that is genuinely gone share this code, copy, and
+    details so the model cannot use the answer as an existence oracle.
+    """
+
+    return SkillHandlerError(
+        "handler_error",
+        ARTIFACT_UNAVAILABLE_MESSAGE,
+        retryable=False,
+        user_fixable=True,
+        details={"artifact": handle},
+    )
+
+
+def _reader_path(context: SkillContext, handle: str, kind: str) -> Path:
+    """The one file this invocation may read.
+
+    A registry invocation of ``docs.answer`` carries the path the calling turn
+    authorized; when it is present it is used as-is and the local
+    ``${WORKSPACE}/var/artifacts`` convention is never consulted, so a refused
+    or foreign handle cannot fall back to a same-named local file. A plain
+    context (direct handler call) has no authorized path and keeps the
+    documented isolated confinement rule.
+    """
+
+    authorized = getattr(context, "artifact_path", None)
+    if authorized is not None:
+        return Path(authorized)
+    return artifact_path(context, handle, kind)
 
 
 def _validate(arguments: Mapping[str, Any]) -> tuple[str, str, str, int]:
@@ -129,17 +176,11 @@ def _answer(
     """Synchronous body; runs in a worker thread via :func:`run`."""
 
     try:
-        path = artifact_path(context, handle, kind)
+        path = _reader_path(context, handle, kind)
     except ValueError as exc:
         raise _invalid("/artifact", "artifact is not a valid handle for this kind.") from exc
     except FileNotFoundError as exc:
-        raise SkillHandlerError(
-            "handler_error",
-            "The attached file is no longer on disk.",
-            retryable=False,
-            user_fixable=True,
-            details={"artifact": handle},
-        ) from exc
+        raise _unavailable(handle) from exc
 
     try:
         index = ensure_index(
@@ -158,6 +199,11 @@ def _answer(
             details={"artifact": handle},
         ) from exc
     except OSError as exc:
+        # A file that disappeared between authorization and the read is the
+        # same absence as an unauthorized one. (A deletion race after the read
+        # starts is not detectable here; the bytes were already opened.)
+        if isinstance(exc, FileNotFoundError):
+            raise _unavailable(handle) from exc
         raise SkillHandlerError(
             "handler_error",
             "The attached file could not be read or indexed.",

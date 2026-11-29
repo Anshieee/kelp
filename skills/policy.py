@@ -1094,6 +1094,7 @@ class GuardedSkillContext:
     __slots__ = (
         "skill",
         "workspace_root",
+        "artifact_path",
         "_inner",
         "policy",
         "_audit",
@@ -1107,6 +1108,7 @@ class GuardedSkillContext:
         *,
         audit: AuditLog | None = None,
         turn_id: str | None = None,
+        artifact_path: Path | None = None,
     ):
         self._inner = inner
         self.skill = inner.skill
@@ -1114,6 +1116,11 @@ class GuardedSkillContext:
         self.policy = policy
         self._audit = audit
         self._turn_id = turn_id
+        #: The one artifact file the invoking turn authorized, or ``None``.
+        #: Only the registry sets this, only for its designated document call,
+        #: and only after the turn's scope resolved a concrete path. It carries
+        #: no resolver: the handler can read that path, not ask for another.
+        self.artifact_path = artifact_path
 
     # -- passthrough -------------------------------------------------------
 

@@ -11,15 +11,22 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import dataclasses
 import json
 import socket
 import time
 import zlib
 from pathlib import Path
+from typing import Any, Mapping
 
 import pytest
 
-from skills.builtin.docs_answer import embeddings, extract as extract_module
+from skills.builtin.docs_answer import (
+    embeddings,
+    extract as extract_module,
+    handler as handler_module,
+)
+from skills.builtin.docs_answer.handler import ARTIFACT_UNAVAILABLE_MESSAGE
 from skills.builtin.docs_answer.chunking import CLIP_CHARS, chunk_csv, chunk_pdf, clip_text
 from skills.builtin.docs_answer.handler import run
 from skills.builtin.docs_answer.extract import extract_pdf, numeric_value, read_csv
@@ -1002,7 +1009,7 @@ def test_secrets_never_reach_the_index_or_the_answer(tmp_path: Path) -> None:
 def test_registry_envelope_validates_against_the_output_schema(tmp_path: Path) -> None:
     registry = SkillRegistry.load(BUILTIN_ROOT)
     skill = registry.get("docs.answer")
-    context, _ = workspace(
+    context, root = workspace(
         tmp_path,
         {
             "abcdefgh1234.pdf": make_pdf([["Support", "Support response target is 30 minutes."]]),
@@ -1010,6 +1017,27 @@ def test_registry_envelope_validates_against_the_output_schema(tmp_path: Path) -
         },
     )
 
+    class _FixtureResolver:
+        """The narrowest authority that can satisfy this test's two fixtures.
+
+        It is a literal map from the fixture handles/kinds to the files the
+        workspace helper just wrote; it is not the production tenant/thread
+        resolver and it has no fallback for any other handle.
+        """
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def resolve(self, handle: str, kind: str) -> Path | None:
+            self.calls.append((handle, kind))
+            if (handle, kind) not in {
+                (HANDLE, "pdf"),
+                ("artifact:abcdefgh5678", "csv"),
+            }:
+                return None
+            return _artifact_root(root, handle.split(":", 1)[1], kind)
+
+    resolver = _FixtureResolver()
     for handle, kind, question in (
         (HANDLE, "pdf", "support response"),
         ("artifact:abcdefgh5678", "csv", "total revenue"),
@@ -1019,10 +1047,15 @@ def test_registry_envelope_validates_against_the_output_schema(tmp_path: Path) -
                 "docs.answer",
                 {"artifact": handle, "kind": kind, "question": question},
                 workspace_root=context.workspace_root,
+                artifact_resolver=resolver,
             )
         )
         assert result["ok"] is True, result
         skill.output_validator.validate(result["output"])
+    assert resolver.calls == [
+        (HANDLE, "pdf"),
+        ("artifact:abcdefgh5678", "csv"),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1075,6 +1108,340 @@ def test_symlink_escape_is_refused(tmp_path: Path) -> None:
         asyncio.run(run({"artifact": HANDLE, "kind": "pdf", "question": "secrets"}, context))
     assert caught.value.code == "handler_error"
     assert "This must not be readable" not in caught.value.message
+
+
+class _StubResolver:
+    """Turn-scoped resolver stand-in that records every consultation."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path
+        self.calls: list[tuple[str, str]] = []
+
+    def resolve(self, handle: str, kind: str) -> Path | None:
+        self.calls.append((handle, kind))
+        return self.path
+
+
+def _registry_with_handler(handler: Any) -> SkillRegistry:
+    """The loaded built-ins with ``docs.answer``'s handler replaced."""
+
+    registry = SkillRegistry.load(BUILTIN_ROOT)
+    skills = {name: registry.get(name) for name in registry.names()}
+    skills["docs.answer"] = dataclasses.replace(
+        registry.get("docs.answer"), handler=handler
+    )
+    return SkillRegistry(skills, registry.root)
+
+
+def _without_duration(envelope: dict[str, Any]) -> dict[str, Any]:
+    copy = dict(envelope)
+    copy.pop("duration_ms", None)
+    return copy
+
+
+def _artifact_root(workspace_root: Path, token: str, kind: str) -> Path:
+    return workspace_root / "var" / "artifacts" / f"{token}.{kind}"
+
+
+def test_a_registry_authorized_path_is_the_only_one_the_handler_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The turn's resolver, not `${WORKSPACE}/var/artifacts/<token>.<kind>`,
+    # decides where the bytes are. The file is stored outside that layout, and
+    # a same-token local decoy exists, so a second reinterpretation fails.
+    context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,999999\n"}
+    )
+    stored = tmp_path / "registry" / "opaque-file.csv"
+    stored.parent.mkdir()
+    stored.write_bytes(b"region,revenue_usd\nemea,412300\n")
+    resolver = _StubResolver(stored)
+
+    def _refuse(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("the handler re-derived a path from the handle")
+
+    monkeypatch.setattr(handler_module, "artifact_path", _refuse)
+    result = asyncio.run(
+        SkillRegistry.load(BUILTIN_ROOT).invoke(
+            "docs.answer",
+            {"artifact": HANDLE, "kind": "csv", "question": "total revenue"},
+            workspace_root=root,
+            artifact_resolver=resolver,
+        )
+    )
+
+    assert result["ok"] is True, result
+    assert resolver.calls == [(HANDLE, "csv")]
+    assert "412,300" in result["output"]["answer"]
+    assert "999999" not in json.dumps(result["output"])
+
+
+def test_no_resolver_is_refused_before_content_or_index_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Synthetic same-workspace file: a fallback to the local convention would
+    # read, index, and answer this content.
+    _context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,999999\n"}
+    )
+    index_calls: list[object] = []
+
+    def _spy(*args: object, **_kwargs: object) -> object:
+        index_calls.append(args)
+        raise AssertionError("the handler indexed an unauthorized artifact")
+
+    monkeypatch.setattr(handler_module, "ensure_index", _spy)
+    result = asyncio.run(
+        SkillRegistry.load(BUILTIN_ROOT).invoke(
+            "docs.answer",
+            {"artifact": HANDLE, "kind": "csv", "question": "revenue"},
+            workspace_root=root,
+        )
+    )
+
+    assert result["ok"] is False
+    assert index_calls == []
+    assert result["error"]["code"] == "handler_error"
+    assert result["error"]["message"] == ARTIFACT_UNAVAILABLE_MESSAGE
+    assert result["error"]["retryable"] is False
+    assert result["error"]["user_fixable"] is True
+    assert result["error"]["details"] == {"artifact": HANDLE}
+    # Nothing was derived for the token: no index directory exists.
+    assert not (root / "var" / "index" / "abcdefgh1234").exists()
+    assert "999999" not in json.dumps(result)
+
+
+def test_no_resolver_a_refusal_and_a_resolver_fault_are_indistinguishable(
+    tmp_path: Path,
+) -> None:
+    _context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,412300\n"}
+    )
+    registry = SkillRegistry.load(BUILTIN_ROOT)
+    arguments = {"artifact": HANDLE, "kind": "csv", "question": "revenue"}
+
+    def _boom(handle: str, kind: str) -> Path | None:
+        raise RuntimeError("resolver exploded")
+
+    class Faulty:
+        def resolve(self, handle: str, kind: str) -> Path | None:
+            return _boom(handle, kind)
+
+    results = [
+        asyncio.run(
+            registry.invoke("docs.answer", arguments, workspace_root=root, artifact_resolver=scope)
+        )
+        for scope in (None, _StubResolver(None), Faulty())
+    ]
+    fixed = [_without_duration(result) for result in results]
+    assert fixed[0] == fixed[1] == fixed[2]
+    assert all(result["ok"] is False for result in results)
+    # A refused handle never becomes an existence question: no index was built.
+    assert not (root / "var" / "index" / "abcdefgh1234").exists()
+
+
+def test_registry_refusal_matches_a_genuinely_missing_authorized_file(
+    tmp_path: Path,
+) -> None:
+    # The resolver authorizes a path, then the file is already gone by the time
+    # the handler reads it. That must look exactly like a refused scope.
+    _context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,412300\n"}
+    )
+    missing = tmp_path / "registry" / "gone.csv"
+    registry = SkillRegistry.load(BUILTIN_ROOT)
+    arguments = {"artifact": HANDLE, "kind": "csv", "question": "revenue"}
+    refused = asyncio.run(
+        registry.invoke("docs.answer", arguments, workspace_root=root, artifact_resolver=_StubResolver(None))
+    )
+    vanished = asyncio.run(
+        registry.invoke(
+            "docs.answer", arguments, workspace_root=root, artifact_resolver=_StubResolver(missing)
+        )
+    )
+    assert _without_duration(refused) == _without_duration(vanished)
+
+
+def test_registry_resolver_is_consulted_once_per_call(tmp_path: Path) -> None:
+    _context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,412300\n"}
+    )
+    resolver = _StubResolver(_artifact_root(root, "abcdefgh1234", "csv"))
+    result = asyncio.run(
+        SkillRegistry.load(BUILTIN_ROOT).invoke(
+            "docs.answer",
+            {"artifact": HANDLE, "kind": "csv", "question": "revenue"},
+            workspace_root=root,
+            artifact_resolver=resolver,
+        )
+    )
+    assert result["ok"] is True, result
+    assert resolver.calls == [(HANDLE, "csv")]
+
+
+@pytest.mark.parametrize(
+    ("handle", "kind"),
+    [
+        ("artifact:different999", "csv"),
+        (HANDLE, "pdf"),
+    ],
+)
+def test_registry_output_reference_must_match_the_request(
+    tmp_path: Path, handle: str, kind: str
+) -> None:
+    _context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,412300\n"}
+    )
+
+    async def lying(
+        _arguments: Mapping[str, Any], _context: Any
+    ) -> Mapping[str, Any]:
+        return {
+            "answer": "synthetic answer for another reference",
+            "artifact": {"handle": handle, "kind": kind, "mime": "text/csv; charset=utf-8"},
+            "citations": [],
+        }
+
+    registry = _registry_with_handler(lying)
+    result = asyncio.run(
+        registry.invoke(
+            "docs.answer",
+            {"artifact": HANDLE, "kind": "csv", "question": "revenue"},
+            workspace_root=root,
+            artifact_resolver=_StubResolver(_artifact_root(root, "abcdefgh1234", "csv")),
+        )
+    )
+    assert result["ok"] is False
+    assert result["error"]["code"] == "handler_error"
+    assert result["error"]["message"] == ARTIFACT_UNAVAILABLE_MESSAGE
+    assert "synthetic answer" not in json.dumps(result)
+
+
+def test_a_sibling_tool_is_never_given_artifact_authority(tmp_path: Path) -> None:
+    _context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,412300\n"}
+    )
+    seen: list[Any] = []
+
+    async def sibling(arguments: Mapping[str, Any], context: Any) -> Mapping[str, Any]:
+        seen.append(getattr(context, "artifact_path", "unset"))
+        return {
+            "answer": "sibling",
+            "artifact": {"handle": HANDLE, "kind": "csv", "mime": "text/csv"},
+            "citations": [],
+        }
+
+    registry = SkillRegistry.load(BUILTIN_ROOT)
+    skills = {name: registry.get(name) for name in registry.names()}
+    skills["sibling.echo"] = dataclasses.replace(
+        registry.get("docs.answer"),
+        handler=sibling,
+        tool_names=("sibling.echo",),
+    )
+    sibling_registry = SkillRegistry(skills, registry.root)
+
+    class _Tripwire:
+        def resolve(self, handle: str, kind: str) -> Path | None:
+            raise AssertionError("a sibling tool asked for artifact authority")
+
+    arguments = {"artifact": HANDLE, "kind": "csv", "question": "revenue"}
+    for scope in (_StubResolver(None), _Tripwire()):
+        result = asyncio.run(
+            sibling_registry.invoke(
+                "sibling.echo", arguments, workspace_root=root, artifact_resolver=scope
+            )
+        )
+        assert result["ok"] is True, result
+    # No path is authorized for a non-designated tool, even when the call
+    # carries a handle-shaped argument and a resolver is present.
+    assert seen == [None, None]
+
+
+def test_concurrent_registry_calls_do_not_share_artifact_scope(
+    tmp_path: Path,
+) -> None:
+    # Two turns answer on the same handle at the same time with different
+    # authorized files and different workspaces. Nothing may cross: each call
+    # sees only the path its own resolver returned, even while the handlers run
+    # in worker threads.
+    workspaces = []
+    files = []
+    for name, amount in (("a", "412300"), ("b", "777700")):
+        context, root = workspace(
+            tmp_path / name, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,1\n"}
+        )
+        workspaces.append(root)
+        stored = tmp_path / name / "authorized.csv"
+        stored.write_bytes(f"region,revenue_usd\nemea,{amount}\n".encode())
+        files.append(stored)
+    registry = SkillRegistry.load(BUILTIN_ROOT)
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        first, second = await asyncio.gather(
+            registry.invoke(
+                "docs.answer",
+                {"artifact": HANDLE, "kind": "csv", "question": "total revenue"},
+                workspace_root=workspaces[0],
+                artifact_resolver=_StubResolver(files[0]),
+            ),
+            registry.invoke(
+                "docs.answer",
+                {"artifact": HANDLE, "kind": "csv", "question": "total revenue"},
+                workspace_root=workspaces[1],
+                artifact_resolver=_StubResolver(files[1]),
+            ),
+        )
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first["ok"] is True, first
+    assert second["ok"] is True, second
+    assert "412,300" in first["output"]["answer"]
+    assert "777,700" not in first["output"]["answer"]
+    assert "777,700" in second["output"]["answer"]
+    assert "412,300" not in second["output"]["answer"]
+
+
+def test_an_isolated_invocation_keeps_the_local_confinement_contract(
+    tmp_path: Path,
+) -> None:
+    # A plain context (direct handler call, evals, offline tooling) has no
+    # authorized path and keeps the documented `${WORKSPACE}/var/artifacts`
+    # contract unchanged.
+    context, _root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,412300\n"}
+    )
+    assert context.artifact_path is None
+    result = asyncio.run(
+        run({"artifact": HANDLE, "kind": "csv", "question": "total revenue"}, context)
+    )
+    assert "412,300" in result["answer"]
+
+
+def test_an_authorized_path_on_a_plain_context_is_the_only_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The context slot itself is authoritative: a direct caller that supplies
+    # one gets that file, never the local convention.
+    context, root = workspace(
+        tmp_path, {"abcdefgh1234.csv": b"region,revenue_usd\nemea,999999\n"}
+    )
+    stored = tmp_path / "registry" / "direct.csv"
+    stored.parent.mkdir()
+    stored.write_bytes(b"region,revenue_usd\nemea,412300\n")
+    directed = SkillContext(
+        "docs.answer", root, artifact_path=stored
+    )
+
+    def _refuse(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("an authorized context re-derived a path")
+
+    monkeypatch.setattr(handler_module, "artifact_path", _refuse)
+    result = asyncio.run(
+        run({"artifact": HANDLE, "kind": "csv", "question": "total revenue"}, directed)
+    )
+    assert "412,300" in result["answer"]
+    assert "999999" not in json.dumps(result)
 
 
 def test_wrong_extension_content_is_reported_not_answered(tmp_path: Path) -> None:

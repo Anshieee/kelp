@@ -164,6 +164,35 @@ def _error_code(value: Any) -> str | None:
     return _shorten(code, _MAX_ERROR_CODE_CHARS)
 
 
+def _artifact_key(value: Any) -> tuple[str, str] | None:
+    """``(handle, kind)`` for an artifact reference, or ``None`` if unusable.
+
+    Used on the settled tool output's ``artifact`` block, which the registry
+    already validated. The shape check keeps a custom executor's malformed
+    envelope from reaching the projection code.
+    """
+
+    if not isinstance(value, Mapping):
+        return None
+    handle = value.get("handle")
+    kind = value.get("kind")
+    if not isinstance(handle, str) or not HANDLE_RE.match(handle):
+        return None
+    if kind not in {"pdf", "csv"}:
+        return None
+    return handle, str(kind)
+
+
+def _docs_reference(arguments: Any) -> tuple[str, str] | None:
+    """The reference a ``docs.answer`` call requested, from its arguments."""
+
+    if not isinstance(arguments, Mapping):
+        return None
+    return _artifact_key(
+        {"handle": arguments.get("artifact"), "kind": arguments.get("kind")}
+    )
+
+
 @dataclass
 class _TurnState:
     turn: dict[str, Any]
@@ -188,6 +217,13 @@ class _TurnState:
     #: Last kernel or executor error code seen for this turn, used only for
     #: logs and audit (never for a metric label).
     error_code: str | None = None
+    #: ``docs.answer`` call id -> ``(handle, kind)`` exactly as the model asked
+    #: for it, recorded when the call starts. The settled envelope must describe
+    #: that same reference before this layer projects a card, sources, or the
+    #: raw result. Ephemeral and bounded by the turn's tool-call budget: an
+    #: entry is popped when its call settles and the whole map is cleared when
+    #: the turn finishes.
+    requested_artifacts: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 class _ScopedArtifacts:
@@ -295,6 +331,59 @@ class _ScopedArtifacts:
     ) -> dict[str, Any]:
         context = self._context(tenant)
         return self._registry.save_upload(filename, data, tenant=context)
+
+    def resolve_attached(
+        self,
+        handle: str,
+        *,
+        thread_id: str,
+        kind: str,
+        tenant: TenantContext | str | None = None,
+    ) -> tuple[dict[str, Any], Path]:
+        context = self._context(tenant)
+        return self._registry.resolve_attached(
+            handle, thread_id=thread_id, kind=kind, tenant=context
+        )
+
+
+class _TurnArtifactResolver:
+    """The scoped artifact resolver for one authenticated turn.
+
+    A model-selected ``artifact:<token>`` is not authority by itself: the row
+    must belong to the turn's tenant, be attached to the turn's thread, and
+    carry the requested kind. Anything else, including a turn with no thread,
+    resolves to ``None`` so the registry refuses before it hands the handler a
+    path, opens a file, or touches an index. The registry's own lookup stays
+    the only interpreter of the handle, and this object is consulted once per
+    ``docs.answer`` call; it is never placed on the handler's context.
+    """
+
+    def __init__(
+        self,
+        artifacts: _ScopedArtifacts,
+        *,
+        thread_id: str | None,
+        tenant: TenantContext | str | None,
+    ):
+        self._artifacts = artifacts
+        self._thread_id = thread_id
+        self._tenant = tenant
+
+    def resolve(self, handle: str, kind: str) -> Path | None:
+        if not isinstance(handle, str) or not isinstance(kind, str):
+            return None
+        if not isinstance(self._thread_id, str) or not self._thread_id:
+            return None
+        try:
+            _meta, path = self._artifacts.resolve_attached(
+                handle,
+                thread_id=self._thread_id,
+                kind=kind,
+                tenant=self._tenant,
+            )
+        except ArtifactError:
+            return None
+        return path
 
 
 class ChatService:
@@ -1263,7 +1352,10 @@ class ChatService:
 
             approval_hook = self._approval_hook(state)
             executor = self._make_executor(
-                approval_hook, turn_id=turn_id, tenant=state.tenant
+                approval_hook,
+                turn_id=turn_id,
+                thread_id=state.thread_id,
+                tenant=state.tenant,
             )
             loop = AgentLoop(
                 provider=self._provider,
@@ -1372,6 +1464,7 @@ class ChatService:
         approval_hook: Any,
         *,
         turn_id: str | None = None,
+        thread_id: str | None = None,
         tenant: TenantContext | str | None = None,
     ) -> Any:
         if self._tool_executor_factory is not None:
@@ -1387,6 +1480,15 @@ class ChatService:
                 # call, attributed to the turn that made it.
                 audit=self._audit,
                 turn_id=turn_id,
+                # The turn, not the model's arguments, decides which documents a
+                # skill may read. A turn without a thread resolves nothing. The
+                # registry consults this once for ``docs.answer`` and hands the
+                # handler only the resolved path.
+                artifact_resolver=_TurnArtifactResolver(
+                    self.artifacts,
+                    thread_id=thread_id,
+                    tenant=context,
+                ),
             )
         return None
 
@@ -1463,6 +1565,13 @@ class ChatService:
                 },
             }
             state.blocks.append(block)
+            # Record the reference this call asked for, not the reference its
+            # output later claims. Ephemeral turn state only; the reducer pops
+            # it when the call settles, so it is bounded by the tool budget.
+            if event.name == "docs.answer":
+                requested = _docs_reference(event.arguments)
+                if requested is not None:
+                    state.requested_artifacts[event.call_id] = requested
             self._flush(state, force=True)
             self._emit(
                 state.thread_id,
@@ -1533,14 +1642,29 @@ class ChatService:
             detail["error"] = self._scrub(event.error)
 
             artifact_meta = None
-            if event.ok and isinstance(result, Mapping):
-                output = result.get("output")
-                if isinstance(output, Mapping) and event.name == "docs.answer":
-                    artifact_meta = self._resolve_docs_artifact(state, output)
-            detail["result_summary"] = _result_summary(event.name, result, event.ok)
+            docs_refused = False
+            if event.name == "docs.answer":
+                expected = state.requested_artifacts.pop(event.call_id, None)
+                if event.ok:
+                    # A success envelope is projected only when it describes
+                    # the reference this call asked for and that artifact is
+                    # still attached to this thread/tenant. Otherwise the call
+                    # is presented as the fixed absence, and its card, sources,
+                    # and raw result are suppressed.
+                    artifact_meta = self._resolve_docs_artifact(state, expected, result)
+                    docs_refused = artifact_meta is None
+                    if docs_refused:
+                        block["status"] = "failed"
+                        detail["result"] = None
+                        detail["error"] = {"code": "artifact_not_found"}
+            detail["result_summary"] = _result_summary(
+                event.name, None if docs_refused else result, event.ok and not docs_refused
+            )
 
             new_sources = cards.sources_from_envelope(
-                event.name, result, artifact=artifact_meta
+                event.name,
+                None if docs_refused else result,
+                artifact=artifact_meta,
             )
             merged, total = cards.merge_sources(state.sources, new_sources)
             sources_changed = len(merged) != len(state.sources) or total != state.sources_total
@@ -1691,24 +1815,53 @@ class ChatService:
     # -- cards -------------------------------------------------------------
 
     def _resolve_docs_artifact(
-        self, state: _TurnState, output: Mapping[str, Any]
+        self,
+        state: _TurnState,
+        expected: tuple[str, str] | None,
+        result: Any,
     ) -> dict[str, Any] | None:
-        artifact = output.get("artifact")
-        handle = artifact.get("handle") if isinstance(artifact, Mapping) else None
-        if not isinstance(handle, str) or not HANDLE_RE.match(handle):
+        """The registry row for a settled ``docs.answer`` call, or ``None``.
+
+        The settled envelope must name exactly the ``(handle, kind)`` the call
+        requested (``expected``), and that artifact must still be attached to
+        this turn's thread in this turn's tenant. Any disagreement, a missing
+        originating reference, or an artifact that is no longer attached is the
+        same fixed ``artifact_not_found``. On refusal the caller suppresses the
+        card, the document sources, and the raw result, so a forged or stale
+        reference cannot project another file's answer into this thread.
+        """
+
+        output = result.get("output") if isinstance(result, Mapping) else None
+        settled = _artifact_key(
+            output.get("artifact") if isinstance(output, Mapping) else None
+        )
+        if expected is None or settled != expected:
             self._emit_error(
-                state, "artifact_not_found", retryable=False, details=None, step=state.steps
+                state,
+                "artifact_not_found",
+                retryable=False,
+                details=None,
+                step=state.steps,
             )
             return None
+        handle, kind = expected
         try:
-            return self.artifacts.get(
-                handle, thread_id=state.thread_id, tenant=state.tenant
+            meta, _path = self.artifacts.resolve_attached(
+                handle,
+                thread_id=state.thread_id,
+                kind=kind,
+                tenant=state.tenant,
             )
         except ArtifactError:
             self._emit_error(
-                state, "artifact_not_found", retryable=False, details=None, step=state.steps
+                state,
+                "artifact_not_found",
+                retryable=False,
+                details=None,
+                step=state.steps,
             )
             return None
+        return meta
 
     def _emit_sources(self, state: _TurnState) -> None:
         self._flush(state, force=True)
@@ -1807,6 +1960,9 @@ class ChatService:
         if state.finished:
             return
         state.finished = True
+        # The turn is over: drop the ephemeral per-call reference map so an
+        # interrupted call cannot leave a binding behind.
+        state.requested_artifacts.clear()
         # An explicit code wins. Otherwise only an ``error`` end inherits the
         # turn's last code: a recovered mid-turn error must not label a turn
         # that went on to finish normally.

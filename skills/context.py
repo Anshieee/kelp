@@ -52,18 +52,31 @@ class ApprovalRequest:
 
 
 class SkillContext:
-    """Per-invocation context. Secrets are resolved by name, never by value."""
+    """Per-invocation context. Secrets are resolved by name, never by value.
 
-    __slots__ = ("skill", "workspace_root", "_secrets")
+    ``artifact_path`` is the single file this invocation is authorized to read
+    as an attached artifact. It is set by the registry for exactly the
+    ``docs.answer`` call, after the request's arguments, policy, and approval
+    have been decided and after the calling turn's scope resolved one concrete
+    path; it is never derived by the handler from the model-selected handle.
+    A plain context built by a direct caller (offline tooling, evals, a unit
+    test) leaves it ``None`` and keeps the handler's documented workspace
+    confinement rule.
+    """
+
+    __slots__ = ("skill", "workspace_root", "artifact_path", "_secrets")
 
     def __init__(
         self,
         skill: str,
         workspace_root: str | Path,
         secrets: Mapping[str, str] | None = None,
+        *,
+        artifact_path: Path | None = None,
     ):
         self.skill = skill
         self.workspace_root = Path(workspace_root)
+        self.artifact_path = artifact_path
         self._secrets = dict(secrets or {})
 
     def secret(self, name: str) -> str:

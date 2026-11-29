@@ -63,6 +63,12 @@ class ArtifactError(Exception):
         self.status = status
 
 
+def _artifact_not_found() -> ArtifactError:
+    """The one refusal a scoped reader ever sees (no existence oracle)."""
+
+    return ArtifactError("artifact_not_found", "That file isn't available any more.")
+
+
 @dataclass(frozen=True)
 class ContentResult:
     status: int
@@ -370,6 +376,10 @@ class ArtifactRegistry:
         matching ``thread_id`` is indistinguishable from an unknown one, so a
         guessed handle cannot be read from another thread. A handle from
         another tenant never matches at all.
+
+        This method is the UI/composer read path. A turn-scoped skill reader
+        must use :meth:`resolve_attached`, which does not grant the unbound
+        preview and also requires the requested kind to match the row.
         """
 
         tenant_id = self._tenant(tenant)
@@ -382,6 +392,45 @@ class ArtifactRegistry:
                 raise ArtifactError("artifact_not_found", "That file isn't available any more.")
         self._resolve_path(meta, tenant_id=tenant_id)
         return meta
+
+    def resolve_attached(
+        self,
+        handle: str,
+        *,
+        thread_id: str,
+        kind: str,
+        tenant: Any | None = None,
+    ) -> tuple[dict[str, Any], Path]:
+        """Resolve a handle for a turn-scoped skill reader.
+
+        :meth:`get` deliberately serves an *unbound* upload to the composer that
+        will attach it. A skill invoked by a turn has no such exemption: the
+        registry row must already be attached to ``thread_id`` inside this
+        tenant, and its stored ``kind`` must match the caller's requested kind.
+        The returned path is the row's confined file, so a skill never derives a
+        path from the model-selected handle itself. Every refusal is the same
+        ``artifact_not_found``, and a refusal does not touch the filesystem.
+
+        The decision here is made before any handler I/O. A deletion or swap
+        that lands after this call is not prevented: the handler still opens the
+        path it was given and fails closed if the bytes are gone, but a hostile
+        process with the same UID is outside this boundary.
+        """
+
+        tenant_id = self._tenant(tenant)
+        if (
+            not isinstance(thread_id, str)
+            or not thread_id
+            or not isinstance(kind, str)
+            or not kind
+        ):
+            raise _artifact_not_found()
+        meta = self._lookup(handle, tenant_id=tenant_id)
+        if meta.get("thread_id") != thread_id or meta.get("kind") != kind:
+            raise _artifact_not_found()
+        if self._store.get_thread(thread_id, tenant_id=tenant_id) is None:
+            raise _artifact_not_found()
+        return meta, self._resolve_path(meta, tenant_id=tenant_id)
 
     def _lookup(
         self, handle: str, *, tenant_id: str = OWNER_TENANT_ID
