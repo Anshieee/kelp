@@ -30,9 +30,28 @@ cd desktop
 npm install
 npm run dev         # vite dev server (open / and /overlay.html)
 npm run typecheck   # tsc --noEmit
-npm run build       # typecheck + vite build (three entries)
+npm run build       # typecheck + vite build (four entries)
 npm run pet:dev     # pet overlay only
 ```
+
+### First-run setup (in progress, #83)
+
+`setup.html` is the setup and recovery window. The shell does not open it
+yet; the runtime wiring is tracked separately.
+
+- `src/setup.ts`: the status contract, the fail-closed parser, and what
+  each status may offer.
+- `src/useSetup.ts`: when an action may be sent. Quit always can, even while
+  another action is pending, and Hosted only where the screen offers it.
+- `src/setupDriver.ts`: the only shell-facing code. The command and event
+  names live in one `SetupBinding` (`PROPOSED_BINDING`). Without a push
+  event, the page polls the status command.
+
+To review the screen in a browser, run `npm run dev` and open
+`/setup.html?setup=<scenario>`, where the scenario is `first-run`,
+`local-only`, `broken`, `guard`, `missing`, `garbage`, or `stuck`. Add
+`&events=0` to make the page poll. The fake (`src/setupFake.ts`) only loads
+in dev builds outside the shell.
 
 Rust/Tauri shell:
 
