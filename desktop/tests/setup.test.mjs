@@ -1,15 +1,10 @@
-// First-run setup and recovery (#83). The rules about what the screen may
-// offer live in src/setup.ts and are pinned here directly; the hook test at
-// the bottom pins how Rust's status reaches the screen.
+// First-run setup and recovery (#83): the status contract and what each
+// status may offer, pinned directly against src/setup.ts. How the status
+// reaches the screen is in setup_screen.test.mjs; the shell adapter is in
+// setup_driver.test.mjs.
 
-import { register } from "node:module";
-import { describe, it, before } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-
-// See use_viewer.test.mjs: React 19 needs the dev bundle for `act`.
-process.env.NODE_ENV = "test";
-register(new URL("./helpers/hook_loader.mjs", import.meta.url));
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { SETUP_STEPS, UNKNOWN_FAILURE, parseSetupStatus, setupView } from "../src/setup.ts";
 
@@ -113,110 +108,20 @@ describe("setupView", () => {
   it("offers nothing once ready", () => {
     assert.deepEqual(actions({ phase: "ready", mode: "local" }), []);
   });
-});
 
-describe("useSetup", () => {
-  let React;
-  let TestRenderer;
-  let useSetup;
-
-  before(async () => {
-    React = await import("react");
-    TestRenderer = await import("react-test-renderer");
-    ({ useSetup } = await import("../src/useSetup.ts"));
+  it("offers only Quit before the first status arrives", () => {
+    assert.deepEqual(actions(null), ["quit"]);
   });
 
-  function fakeDriver({ initial, rejectStatus = false, rejectCommands = false } = {}) {
-    const listeners = new Set();
-    let resolveStatus;
-    const calls = [];
-    const driver = {
-      status: () =>
-        new Promise((resolve, reject) => {
-          resolveStatus = rejectStatus ? () => reject(new Error("no shell")) : () => resolve(initial);
-        }),
-      subscribe(handler) {
-        listeners.add(handler);
-        return () => listeners.delete(handler);
-      },
-      choose: async (mode) => {
-        calls.push(["choose", mode]);
-        if (rejectCommands) throw new Error("refused");
-      },
-      retry: async () => void calls.push(["retry"]),
-      quit: async () => void calls.push(["quit"]),
-    };
-    return {
-      driver,
-      calls,
-      answer: () => resolveStatus(),
-      push: (status) => listeners.forEach((listener) => listener(status)),
-    };
-  }
-
-  async function mount(driver) {
-    const hook = { current: null };
-    function Probe() {
-      hook.current = useSetup(driver);
-      return null;
-    }
-    let renderer;
-    await TestRenderer.act(async () => {
-      renderer = TestRenderer.create(React.createElement(Probe));
-    });
-    return { hook, renderer };
-  }
-
-  it("starts empty, then shows the parsed initial status", async () => {
-    const fake = fakeDriver({ initial: { phase: "choose", hostedAvailable: true, path: "/x" } });
-    const { hook } = await mount(fake.driver);
-    assert.equal(hook.current.status, null);
-    await TestRenderer.act(async () => fake.answer());
-    assert.deepEqual(hook.current.status, { phase: "choose", hostedAvailable: true });
-  });
-
-  it("lets a pushed status win over a late initial answer", async () => {
-    const fake = fakeDriver({ initial: { phase: "choose", hostedAvailable: true } });
-    const { hook } = await mount(fake.driver);
-    await TestRenderer.act(async () => fake.push({ phase: "verifying", step: "runtime" }));
-    await TestRenderer.act(async () => fake.answer());
-    assert.deepEqual(hook.current.status, { phase: "verifying", step: "runtime" });
-  });
-
-  it("shows the generic failure when there is no shell to ask", async () => {
-    const fake = fakeDriver({ rejectStatus: true });
-    const { hook } = await mount(fake.driver);
-    await TestRenderer.act(async () => fake.answer());
-    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE);
-  });
-
-  it("sends the chosen action and stays busy until Rust reports back", async () => {
-    const fake = fakeDriver({ initial: { phase: "choose", hostedAvailable: false } });
-    const { hook } = await mount(fake.driver);
-    await TestRenderer.act(async () => fake.answer());
-    await TestRenderer.act(async () => hook.current.act("local"));
-    assert.deepEqual(fake.calls, [["choose", "local"]]);
-    assert.equal(hook.current.busy, true);
-    await TestRenderer.act(async () => fake.push({ phase: "verifying", step: "runtime" }));
-    assert.equal(hook.current.busy, false);
-  });
-
-  it("recovers from a refused command instead of hanging on a disabled button", async () => {
-    const fake = fakeDriver({ initial: { phase: "choose", hostedAvailable: true }, rejectCommands: true });
-    const { hook } = await mount(fake.driver);
-    await TestRenderer.act(async () => fake.answer());
-    await TestRenderer.act(async () => hook.current.act("hosted"));
-    assert.equal(hook.current.busy, false);
-    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE);
-  });
-
-  it("stops listening when unmounted", async () => {
-    const fake = fakeDriver({ initial: { phase: "choose", hostedAvailable: false } });
-    const { hook, renderer } = await mount(fake.driver);
-    await TestRenderer.act(async () => fake.answer());
-    await TestRenderer.act(async () => renderer.unmount());
-    const before = hook.current.status;
-    fake.push({ phase: "ready", mode: "local" });
-    assert.deepEqual(hook.current.status, before);
+  it("offers Quit on every screen still waiting on the user or the shell", () => {
+    const waiting = [
+      null,
+      { phase: "choose", hostedAvailable: true },
+      { phase: "choose", hostedAvailable: false },
+      ...SETUP_STEPS.map((step) => ({ phase: "verifying", step })),
+      { phase: "failed", reason: "unknown", retryable: true },
+      { phase: "failed", reason: "bundle-missing", retryable: false },
+    ];
+    for (const status of waiting) assert.ok(actions(status).includes("quit"), JSON.stringify(status));
   });
 });

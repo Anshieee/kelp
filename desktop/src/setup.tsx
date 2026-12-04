@@ -4,7 +4,7 @@ import CssBaseline from "@mui/material/CssBaseline";
 import { ThemeProvider } from "@mui/material/styles";
 
 import SetupScreen from "./SetupScreen";
-import { tauriSetupDriver, type SetupDriver } from "./setupDriver";
+import { PROPOSED_BINDING, createSetupDriver, tauriTransport, type SetupDriver } from "./setupDriver";
 import { isTauri } from "./tauri";
 import { theme } from "./theme";
 
@@ -16,9 +16,13 @@ if (!host) throw new Error("missing #root");
 async function pickDriver(): Promise<SetupDriver> {
   if (import.meta.env.DEV && !isTauri()) {
     const { fakeSetupDriver } = await import("./setupFake");
-    return fakeSetupDriver(new URLSearchParams(window.location.search).get("setup"));
+    const params = new URLSearchParams(window.location.search);
+    return fakeSetupDriver(params.get("setup"), {
+      events: params.get("events") !== "0",
+      onQuit: () => console.info("[setup fake] quit requested"),
+    });
   }
-  return tauriSetupDriver;
+  return createSetupDriver(tauriTransport, PROPOSED_BINDING);
 }
 
 void pickDriver().then((driver) => {

@@ -107,9 +107,14 @@ const QUIT = { action: "quit", label: "Quit" } as const;
  *   into Hosted;
  * - Hosted appears only in `choose`, only when Rust says it may, and is
  *   worded as this launch only (Rust does not remember it);
+ * - Quit is offered on every screen that is still waiting on the user or the
+ *   shell, including before the first status arrives;
  * - there are no inputs: no paths, commands, or keys.
  */
-export function setupView(status: SetupStatus): SetupView {
+export function setupView(status: SetupStatus | null): SetupView {
+  if (status === null) {
+    return { title: "Starting Kelp", body: "Checking how Kelp was last set up…", actions: [QUIT] };
+  }
   switch (status.phase) {
     case "choose":
       return {
