@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Awaitable, Callable, Iterator, Sequence
 
 import pytest
 
@@ -16,9 +19,11 @@ import chat.service as chat_service
 from chat import ArtifactError, ArtifactRegistry, ChatService, ChatStore, cards
 from chat.errors import ChatError as ChatErrorType
 from chat.store import new_id
+from chat.stream import sse_frames
 from chat.tenancy import TenantContext
 from chat.tool_projection import ToolProjection
 from kernel import CallableToolExecutor, RegistryToolExecutor, ToolCall, TurnBudget
+from kernel.events import TokenDelta, ToolCallFinished, ToolCallStarted
 from kernel.provider import ProviderFailure, StreamEnd, TextDelta, ToolCallReady, UsageReport
 from skills.builtin.docs_answer.handler import ARTIFACT_UNAVAILABLE_MESSAGE
 from skills.context import ApprovalRequest
@@ -75,6 +80,309 @@ def test_text_turn_streams_in_order_and_carries_kernel_limits(tmp_path: Path) ->
         asyncio.run(scenario())
     finally:
         store.close()
+
+
+def make_live_text_state(service: ChatService) -> chat_service._TurnState:
+    thread_id = service.create_thread()["id"]
+    turn_id = "turn_live"
+    user, assistant = [
+        service.store.create_message(
+            thread_id=thread_id, turn_id=turn_id, role=role, status="streaming",
+            blocks=[],
+        )
+        for role in ("user", "assistant")
+    ]
+    state = chat_service._TurnState(
+        turn={"id": turn_id}, thread_id=thread_id, user_id=user["id"],
+        assistant_id=assistant["id"], model=MODEL,
+    )
+    service._live_blocks[state.assistant_id] = state.blocks
+    return state
+
+
+def replay_frames(service: ChatService, thread_id: str, after: int) -> list[dict]:
+    return [
+        json.loads(frame.split("data: ", 1)[1])
+        for frame in sse_frames(service.store, service.bus, thread_id, after=after, idle=0)
+    ]
+
+
+def test_token_delta_snapshot_and_sse_resume_share_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, store, _provider = make_service(tmp_path, [])
+    with store, ChatStore(store.path) as reader:
+        reader_service = ChatService(store=reader, model=MODEL)
+        state = make_live_text_state(service)
+        thread_id, message_id = state.thread_id, state.assistant_id
+        service._handle_kernel_event(state, TokenDelta(text="same", step=1))
+        alias = service._live_blocks[message_id]
+        old_tail = alias[-1]
+        _, generation = service.bus.watch(thread_id)
+        old_view = []
+        notifications = []
+        append_event = store.append_event
+        publish = service.bus.publish
+
+        def append_then_read(*args: Any, **kwargs: Any) -> dict:
+            event = append_event(*args, **kwargs)
+            # At this point INSERT has happened, but not the block write.
+            old_view.append(reader_service.get_thread(thread_id))
+            assert old_view[-1]["last_seq"] == 1
+            assert alias == [{"type": "text", "text": "same"}]
+            assert service.bus.watch(thread_id)[1] == generation
+            return event
+
+        def publish_after_read(notified_id: str) -> None:
+            assert notified_id == thread_id
+            assert reader.get_blocks(message_id) == [{"type": "text", "text": "samesame"}]
+            assert reader.last_seq(thread_id) == 2
+            assert state.blocks is alias
+            assert alias == [{"type": "text", "text": "samesame"}]
+            assert (state.steps, state.text_open) == (2, True)
+            notifications.append(notified_id)
+            publish(notified_id)
+
+        assert reader._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "append_event", append_then_read)
+            patch.setattr(service.bus, "publish", publish_after_read)
+            service._handle_kernel_event(state, TokenDelta(text="same", step=2))
+
+        (old,) = old_view
+        new = reader_service.get_thread(thread_id)
+
+        def assistant_blocks(snapshot: dict) -> list[dict]:
+            return next(msg["blocks"] for msg in snapshot["messages"] if msg["id"] == message_id)
+
+        assert old_tail == {"type": "text", "text": "same"}
+        assert notifications == [thread_id]
+        assert assistant_blocks(old) == [{"type": "text", "text": "same"}]
+        assert assistant_blocks(new) == [{"type": "text", "text": "samesame"}]
+        assert (old["last_seq"], new["last_seq"]) == (1, 2)
+        (first, second) = replay_frames(reader_service, thread_id, 0)
+        for seq, event in enumerate((first, second), 1):
+            assert event == {
+                "type": "token_delta", "seq": seq, "thread_id": thread_id,
+                "turn_id": state.turn["id"], "message_id": message_id,
+                "text": "same", "step": seq, "ts": event["ts"],
+            }
+        assert replay_frames(reader_service, thread_id, old["last_seq"]) == [second]
+        assert replay_frames(reader_service, thread_id, new["last_seq"]) == []
+
+        service._handle_kernel_event(state, TokenDelta(text="", step=1))
+        empty_view = reader_service.get_thread(thread_id)
+        assert assistant_blocks(empty_view) == assistant_blocks(new)
+        assert empty_view["last_seq"] == 3
+        (empty,) = replay_frames(reader_service, thread_id, 2)
+        assert (empty["text"], empty["step"], state.steps) == ("", 1, 2)
+
+
+@pytest.mark.parametrize("failure", ["write", "commit"])
+def test_token_delta_rollback_keeps_live_state_and_terminal_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    service, store, _provider = make_service(tmp_path, [])
+    with store, ChatStore(store.path) as reader:
+        state = make_live_text_state(service)
+        thread_id, message_id = state.thread_id, state.assistant_id
+        store.create_turn(
+            turn_id=state.turn["id"], thread_id=thread_id, user_message_id=state.user_id,
+            assistant_message_id=message_id, client_turn_id="ct-live",
+            budget={},
+        )
+        service._handle_kernel_event(state, TokenDelta(text="saved", step=1))
+        alias = service._live_blocks[message_id]
+        old_tail = alias[-1]
+        _, generation = service.bus.watch(thread_id)
+        write_blocks = store._write_blocks
+
+        store._conn.execute(
+            "CREATE TABLE deferred_test (thread_id TEXT REFERENCES threads(id) "
+            "DEFERRABLE INITIALLY DEFERRED)"
+        )
+
+        def write_then_fail(id_: str, blocks: Sequence[dict]) -> None:
+            write_blocks(id_, blocks)
+            if failure == "write":
+                raise sqlite3.OperationalError("block write failed")
+            store._conn.execute("INSERT INTO deferred_test VALUES ('missing')")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_write_blocks", write_then_fail)
+            error, match = (
+                (sqlite3.OperationalError, "block write failed")
+                if failure == "write" else (sqlite3.IntegrityError, "FOREIGN KEY")
+            )
+            with pytest.raises(error, match=match):
+                service._handle_kernel_event(state, TokenDelta(text=" discarded", step=3))
+
+        assert reader.last_seq(thread_id) == 1
+        assert not store._conn.in_transaction
+        assert reader.get_blocks(message_id) == [{"type": "text", "text": "saved"}]
+        assert service.bus.watch(thread_id)[1] == generation
+        assert state.blocks is alias
+        assert old_tail == {"type": "text", "text": "saved"}
+        assert alias == [old_tail]
+        assert (state.steps, state.text_open) == (1, True)
+
+        service._finalize(state, "error", duration_ms=0)
+        assert reader.get_blocks(message_id) == [{"type": "text", "text": "saved"}]
+        replayed = replay_frames(service, thread_id, 1)
+        assert [(event["seq"], event["type"], event["steps"]) for event in replayed] == [
+            (2, "turn_finished", 1)
+        ]
+
+
+def test_late_approval_projection_cannot_hide_a_committed_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, store, _provider = make_service(tmp_path, [])
+    with store, ChatStore(store.path) as reader:
+        state = make_live_text_state(service)
+        thread_id, message_id = state.thread_id, state.assistant_id
+        turn_id = state.turn["id"]
+        store.create_turn(
+            turn_id=turn_id, thread_id=thread_id, user_message_id=state.user_id,
+            assistant_message_id=message_id, client_turn_id="ct-live", budget={},
+        )
+        card = store.save_approval({
+            "id": "apr_late", "thread_id": thread_id, "turn_id": turn_id,
+            "status": "pending",
+        })
+        state.blocks.append({"type": "approval", "approval": card})
+        service._handle_kernel_event(state, TokenDelta(text="saved", step=1))
+
+        token_committed = threading.Event()
+        allow_alias_install = threading.Event()
+        approval_checkpoint = threading.Event()
+        transaction = store.transaction
+        token_thread: threading.Thread | None = None
+        approval_thread: threading.Thread | None = None
+
+        @contextmanager
+        def pause_after_commit(*args: Any, **kwargs: Any) -> Iterator[None]:
+            with transaction(*args, **kwargs):
+                yield
+            if threading.current_thread() is token_thread and not store._conn.in_transaction:
+                token_committed.set()
+                assert allow_alias_install.wait(5), "token alias install was not released"
+
+        def token() -> None:
+            nonlocal token_thread
+            token_thread = threading.current_thread()
+            service._handle_kernel_event(state, TokenDelta(text=" and kept", step=2))
+
+        def resolve() -> tuple[dict[str, Any], bool]:
+            nonlocal approval_thread
+            approval_thread = threading.current_thread()
+            try:
+                return service._record_resolution(None, card["id"], "expired", executed=False)
+            finally:
+                approval_checkpoint.set()
+
+        def snapshot() -> tuple[int, str, str]:
+            _, messages, seq, _ = reader.snapshot(thread_id)
+            blocks = next(msg["blocks"] for msg in messages if msg["id"] == message_id)
+            approval, text = blocks
+            return seq, text["text"], approval["approval"]["status"]
+
+        monkeypatch.setattr(store, "transaction", pause_after_commit)
+        projection_lock = getattr(service, "_projection_lock", None)
+        if projection_lock is not None:
+            class ObserveContention:
+                def __enter__(self) -> None:
+                    if threading.current_thread() is approval_thread:
+                        if projection_lock.acquire(blocking=False):
+                            return
+                        # Resolution has attempted the lock but cannot have
+                        # looked up the live alias; let the token install it.
+                        approval_checkpoint.set()
+                    projection_lock.acquire()
+
+                def __exit__(self, *_exc: object) -> None:
+                    projection_lock.release()
+
+            monkeypatch.setattr(service, "_projection_lock", ObserveContention())
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            token_result = workers.submit(token)
+            try:
+                assert token_committed.wait(5), "token did not finish its SQL commit"
+                trace = [snapshot()]
+                assert state.blocks[-1]["text"] == "saved"
+                resolution = workers.submit(resolve)
+                assert approval_checkpoint.wait(5), "approval did not contend or finish"
+                trace.append(snapshot())
+            finally:
+                allow_alias_install.set()
+            token_result.result(timeout=5)
+            updated, applied = resolution.result(timeout=5)
+
+        trace.append(snapshot())
+        assert (updated["status"], applied) == ("expired", True)
+        assert replay_frames(ChatService(store=reader, model=MODEL), thread_id, trace[-1][0]) == []
+        assert trace == [
+            (2, "saved and kept", "pending"),
+            (2, "saved and kept", "pending"),
+            (3, "saved and kept", "expired"),
+        ], f"(snapshot seq, text, approval) before/during/after alias install: {trace!r}"
+
+
+@pytest.mark.parametrize("entry", ["token", "approval"])
+def test_projection_rejects_nested_write_before_lock_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    service, store, _provider = make_service(tmp_path, [])
+    with store, ChatStore(store.path) as reader:
+        state = make_live_text_state(service)
+        thread_id = state.thread_id
+        service._handle_kernel_event(state, TokenDelta(text="saved", step=1))
+        card = store.save_approval({"id": "apr_nested", "thread_id": thread_id})
+        _, generation = service.bus.watch(thread_id)
+        projection_lock = service._projection_lock
+        store_contended = threading.Event()
+        nested_caller = threading.get_ident()
+
+        def competing_writer() -> None:
+            with projection_lock:
+                acquired = store._lock.acquire(blocking=False)
+                if acquired:
+                    store._lock.release()
+                assert not acquired, "nested caller was not holding the store lock"
+                store_contended.set()
+                with store.transaction():
+                    pass
+
+        class RejectInverseAttempt:
+            def __enter__(self) -> None:
+                if threading.get_ident() == nested_caller:
+                    # Raise here on red rather than actually deadlocking.
+                    pytest.fail("nested caller attempted the projection lock while holding the store")
+                projection_lock.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                projection_lock.release()
+
+        monkeypatch.setattr(service, "_projection_lock", RejectInverseAttempt())
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with store.transaction():
+                competitor = workers.submit(competing_writer)
+                assert store_contended.wait(5), "competing writer did not contend for the store"
+                with pytest.raises(RuntimeError, match="outermost"):
+                    if entry == "token":
+                        service._handle_kernel_event(state, TokenDelta(text=" discarded", step=2))
+                    else:
+                        service._record_resolution(None, card["id"], "expired", executed=False)
+                assert store._conn.in_transaction
+                assert store.last_seq(thread_id) == 1
+            competitor.result(timeout=5)
+        assert reader.last_seq(thread_id) == 1
+        assert reader.get_approval(card["id"])["status"] == "pending"
+        assert reader.get_blocks(state.assistant_id) == [{"type": "text", "text": "saved"}]
+        assert state.blocks == [{"type": "text", "text": "saved"}]
+        assert (state.steps, state.text_open) == (1, True)
+        assert service.bus.watch(thread_id)[1] == generation
 
 
 def test_tool_call_opens_a_card_and_text_continues_after_it(tmp_path: Path) -> None:
@@ -173,6 +481,144 @@ def _schedule_request(call: object) -> ApprovalRequest:
         requested_at=now.isoformat(),
         expires_at=(now + timedelta(seconds=600)).isoformat(),
     )
+
+
+@pytest.mark.parametrize("contended_lock", ["projection", "sqlite"])
+def test_skill_approval_expiring_while_consume_waits_never_dispatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contended_lock: str,
+) -> None:
+    before = datetime(2026, 10, 29, 9, 0, 0, 123456, tzinfo=timezone.utc)
+    now = before
+    executions: list[bool] = []
+    with ChatStore(tmp_path / "chat.db") as store, ChatStore(tmp_path / "chat.db") as writer:
+        service = ChatService(store=store, model=MODEL, now=lambda: now, approval_ttl_seconds=60)
+        state = make_live_text_state(service)
+        executor = _approval_factory(executions)(service._approval_hook(state))
+        call = ToolCall("call_expiring", "schedule.create", {})
+        waiter_ready = threading.Event()
+        start_consume = threading.Event()
+        contended = threading.Event()
+        original_wait = service._wait_for_decision
+
+        async def gate_after_decision(
+            state: chat_service._TurnState, waiter: asyncio.Event, timeout: float,
+        ) -> bool:
+            waiter_ready.set()
+            stopped = await asyncio.wait_for(original_wait(state, waiter, timeout), timeout=5)
+            assert await asyncio.to_thread(start_consume.wait, 5), "consume was not released"
+            return stopped
+
+        monkeypatch.setattr(service, "_wait_for_decision", gate_after_decision)
+        projection_lock = service._projection_lock
+
+        class ObserveProjectionContention:
+            def __enter__(self) -> None:
+                if projection_lock.acquire(blocking=False):
+                    return
+                contended.set()
+                projection_lock.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                projection_lock.release()
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            consume = workers.submit(lambda: asyncio.run(executor.execute(call)))
+            try:
+                assert waiter_ready.wait(5), "the skill did not request approval"
+                (pending,) = store.list_approvals(status="pending")
+                approved = service.decide(pending["id"], "approve")["approval"]
+                assert approved["status"] == "approved"
+                expires = datetime.fromisoformat(approved["expires_at"])
+                assert before < expires
+                if contended_lock == "projection":
+                    monkeypatch.setattr(service, "_projection_lock", ObserveProjectionContention())
+                    wait_lock = projection_lock
+                else:
+                    def observe_sql(statement: str) -> None:
+                        if statement == "BEGIN IMMEDIATE":
+                            contended.set()
+
+                    store._conn.set_trace_callback(observe_sql)
+                    wait_lock = writer.transaction()
+                with wait_lock:
+                    start_consume.set()
+                    assert contended.wait(3), "consume did not reach the contended lock"
+                    now = expires  # Equality, with fractional seconds, is expired.
+            finally:
+                start_consume.set()
+            result = consume.result(timeout=5)
+        store._conn.set_trace_callback(None)
+
+        assert result["ok"] is False, "the expired approval released the handler"
+        assert executions == [False]
+        settled = store.get_approval(approved["id"])
+        assert settled["status"] == "expired"
+        assert settled["decided_at"] == "2026-10-29T09:01:00.123456Z"
+        assert settled["consumed_at"] is None
+        resolved = [
+            (event["status"], event["executed"])
+            for event in store.events_after(state.thread_id)
+            if event["type"] == "approval_resolved"
+        ]
+        assert resolved == [("approved", False), ("expired", False)]
+
+
+@pytest.mark.parametrize("invalid_authority", ["expiry", "digest"])
+def test_skill_approval_guard_miss_only_allows_nonexecuting_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_authority: str,
+) -> None:
+    executions: list[bool] = []
+    with ChatStore(tmp_path / "chat.db") as store:
+        service = ChatService(store=store, model=MODEL, approval_ttl_seconds=60)
+        state = make_live_text_state(service)
+        call = ToolCall("call_guard_miss", "schedule.create", {})
+        service._handle_kernel_event(
+            state, ToolCallStarted(call.call_id, call.name, call.arguments, step=1)
+        )
+        executor = _approval_factory(executions)(service._approval_hook(state))
+
+        async def approve_before_consume(
+            _state: chat_service._TurnState, _waiter: asyncio.Event, _timeout: float,
+        ) -> bool:
+            (pending,) = store.list_approvals(status="pending")
+            approved = service.decide(pending["id"], "approve")["approval"]
+            assert approved["status"] == "approved"
+            if invalid_authority == "expiry":
+                with store.transaction():
+                    store._conn.execute(
+                        "UPDATE approvals SET expires_at = 'invalid' WHERE id = ?", (approved["id"],)
+                    )
+            return False
+
+        if invalid_authority == "digest":
+            transition = store.transition_approval
+
+            def replace_digest_before_transition(
+                approval_id: str, status: str, **kwargs: Any,
+            ) -> dict | None:
+                if status == "consumed":
+                    card = store.get_approval(approval_id)
+                    store.save_approval({**card, "arguments_digest": "changed"})
+                return transition(approval_id, status, **kwargs)
+
+            monkeypatch.setattr(store, "transition_approval", replace_digest_before_transition)
+
+        monkeypatch.setattr(service, "_wait_for_decision", approve_before_consume)
+        result = asyncio.run(executor.execute(call))
+        assert result["ok"] is False
+        assert executions == [False]
+        (unspent,) = store.list_approvals()
+        assert unspent["status"] == "approved"
+        service._handle_kernel_event(
+            state, ToolCallFinished(call.call_id, call.name, False, 0, 1, error=result["error"])
+        )
+        assert store.get_approval(unspent["id"])["status"] == "consumed"
+        resolved = [
+            (event["status"], event["executed"])
+            for event in store.events_after(state.thread_id)
+            if event["type"] == "approval_resolved"
+        ]
+        assert resolved == [("approved", False), ("consumed", False)]
 
 
 def test_approval_blocks_the_turn_then_runs_once(tmp_path: Path) -> None:
@@ -453,10 +899,12 @@ def test_hard_cancel_defers_while_an_approval_is_in_flight(
         store.close()
 
 
-def _approval_factory(executions: list[bool]) -> object:
-    def factory(hook: object) -> CallableToolExecutor:
+def _approval_factory(
+    executions: list[bool],
+) -> Callable[[Callable[[ApprovalRequest], Awaitable[bool]]], CallableToolExecutor]:
+    def factory(hook: Callable[[ApprovalRequest], Awaitable[bool]]) -> CallableToolExecutor:
         async def executor(call: object) -> dict:
-            allowed = await hook(_schedule_request(call))  # type: ignore[operator]
+            allowed = await hook(_schedule_request(call))
             executions.append(bool(allowed))
             if not allowed:
                 return {"ok": False, "error": {"code": "approval_denied"}}

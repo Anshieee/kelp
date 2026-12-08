@@ -43,7 +43,7 @@ import ComputerPane from "./ComputerPane";
 import { computerCardAnchors } from "./chatEvents";
 import { buttonStatusLabel } from "./computerViewer";
 import { type Message, type Thread } from "./bridge";
-import { useChat, type SignOutNoticeCode } from "./useChat";
+import { useChat, useChatDraft, type SignOutNoticeCode } from "./useChat";
 import { useViewer } from "./useViewer";
 
 const DRAWER_WIDTH = 280;
@@ -99,7 +99,7 @@ export default function App() {
   const hosted = chat.mode === "hosted";
   const localMode = chat.mode === "local";
   const viewer = useViewer({ enabled: chat.phase === "ready" && hosted });
-  const [draft, setDraft] = useState("");
+  const { draft, setDraft, submitDraft } = useChatDraft(chat);
   const [bearer, setBearer] = useState("");
   const [askSignIn, setAskSignIn] = useState(false);
   // The Computer panel is a toggle on top of an always-mounted viewer: closing
@@ -176,12 +176,22 @@ export default function App() {
     };
   }, [chat.mode]);
 
-  const submit = () => {
-    void chat.send(draft);
-    setDraft("");
-  };
+  useEffect(() => {
+    if (chat.phase !== "ready" && !(hosted && chat.phase === "signed-out")) return;
+    // The full app never resumes a signed-out Hosted surface merely because a
+    // same-generation list read succeeded after a 401. A verified generation
+    // change still clears the projection and reaches ready through the normal
+    // loading path; Overlay keeps its explicit summon/resume behavior.
+    const onFocus = () => void chat.recoverOnFocus({ resumeHosted: false });
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [chat.phase, chat.recoverOnFocus, hosted]);
 
-  const canSend = Boolean(chat.activeId) && Boolean(draft.trim()) && !chat.busy;
+  const canSend = chat.phase === "ready" && !chat.actionsBlocked && Boolean(chat.sendTarget && draft.trim()) &&
+    !chat.busy && !chat.dispatchPending;
+  const submit = () => {
+    if (canSend) void submitDraft(chat.sendTarget);
+  };
   // While a Hosted sign-out receipt is outstanding the dialog keeps the
   // pasted bearer: a new sign-in is refused until the revocation settles, and
   // refusing without clearing lets the owner retry the same paste.
@@ -213,9 +223,10 @@ export default function App() {
         <Box sx={{ px: 1.5, pb: 1 }}>
           <Button
             fullWidth
+            aria-label="New chat"
             startIcon={<AddRoundedIcon />}
             onClick={() => void chat.newChat()}
-            disabled={chat.phase !== "ready"}
+            disabled={chat.phase !== "ready" || chat.actionsBlocked}
             sx={{ justifyContent: "flex-start", color: "text.primary" }}
           >
             New chat
@@ -255,7 +266,9 @@ export default function App() {
                 {group.threads.map((thread) => (
                   <ListItemButton
                     key={thread.id}
+                    aria-label={thread.title === "New chat" ? "Open New chat" : undefined}
                     selected={thread.id === chat.activeId}
+                    disabled={chat.actionsBlocked}
                     onClick={() => void chat.openThread(thread.id)}
                     sx={{ borderRadius: 2, mb: 0.25 }}
                   >
@@ -359,13 +372,27 @@ export default function App() {
             panel is closed; the Computer panel below is always mounted. */}
         {!computerOpen && (
           <>
-        {chat.failure && (
+        {chat.lifecyclePending && !chat.failure && (
+          <Alert
+            severity="info"
+            sx={{ mx: 3, mt: 2 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => void chat.recover()}>
+                Retry
+              </Button>
+            }
+          >
+            Waiting for the live turn to catch up.
+          </Alert>
+        )}
+
+        {(chat.failure || (!chat.lifecyclePending && chat.needsReconnect)) && (
           <Alert
             severity="error"
             sx={{ mx: 3, mt: 2 }}
             action={
               <Stack direction="row" spacing={1}>
-                <Button color="inherit" size="small" onClick={() => void chat.refreshThreads()}>
+                <Button color="inherit" size="small" onClick={() => void chat.recover()}>
                   Retry
                 </Button>
                 {hosted && (
@@ -376,7 +403,7 @@ export default function App() {
               </Stack>
             }
           >
-            {chat.failure.message}
+            {chat.failure?.message ?? "The live stream dropped."}
           </Alert>
         )}
 
@@ -387,7 +414,7 @@ export default function App() {
                 <MessageRow
                   key={message.id}
                   message={message}
-                  onDecide={hosted ? chat.decide : undefined}
+                  onDecide={hosted && !chat.actionsBlocked && !chat.lifecyclePending ? chat.decide : undefined}
                   computer={computerCards}
                 />
               ))}
@@ -447,7 +474,7 @@ export default function App() {
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  if (canSend) submit();
+                  submit();
                 }
               }}
               placeholder={chat.activeId ? "Ask Kelp…" : "Start a new chat first"}
@@ -466,10 +493,11 @@ export default function App() {
                 <MicRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
-            {chat.busy ? (
+            {chat.busy && !chat.lifecyclePending ? (
               <IconButton
                 size="small"
                 aria-label="Stop"
+                disabled={chat.actionsBlocked}
                 onClick={() => void chat.stop()}
                 sx={{ background: "rgba(25,24,23,0.08)" }}
               >
@@ -496,7 +524,12 @@ export default function App() {
           {chat.turnStatus &&
             ["error", "stopped", "interrupted"].includes(chat.turnStatus) && (
               <Stack direction="row" justifyContent="center" sx={{ mt: 1 }}>
-                <Button size="small" startIcon={<ReplayRoundedIcon />} onClick={() => void chat.retry()}>
+                <Button
+                  size="small"
+                  startIcon={<ReplayRoundedIcon />}
+                  disabled={!chat.sendTarget || chat.dispatchPending}
+                  onClick={() => void chat.retry()}
+                >
                   Try again
                 </Button>
               </Stack>

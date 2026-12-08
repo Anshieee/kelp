@@ -45,7 +45,10 @@ use std::time::Duration;
 
 use reqwest::Url;
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use std::num::NonZeroU16;
 #[cfg(all(
     any(test, feature = "local-dev", feature = "bundled-runtime"),
@@ -58,7 +61,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ))]
 use std::sync::{Arc, Mutex};
 
-#[cfg(all(any(test, feature = "local-dev"), target_os = "linux"))]
+#[cfg(all(
+    feature = "local-qualification",
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+use crate::local_qualification::{PreparedBridge, ReadyLaunch};
+#[cfg(all(
+    any(test, feature = "local-dev", feature = "bundled-runtime"),
+    target_os = "linux"
+))]
 use crate::local_supervisor::SupervisorSettings;
 #[cfg(all(
     any(test, feature = "local-dev", feature = "bundled-runtime"),
@@ -555,12 +568,30 @@ impl LocalSession {
         Self::start_with_settings(&settings)
     }
 
-    /// Spawn the sidecar, bind the transport to its reported port, and require
-    /// the bounded guard probe to pass. Every failure path drops the owned
-    /// child, which closes the channel and reaps it.
-    #[cfg(any(test, feature = "local-dev"))]
+    /// Spawn the ordinary sidecar through the shared post-spawn path.
+    #[cfg(any(test, feature = "local-dev", feature = "bundled-runtime"))]
     fn start_with_settings(settings: &SupervisorSettings<'_>) -> Result<Self, RuntimeError> {
-        let mut supervisor = Supervisor::spawn(settings).map_err(|_| RuntimeError::SidecarStart)?;
+        Self::start_supervised(|| Supervisor::spawn(settings))
+    }
+
+    /// Shared post-spawn ownership, transport, guard probe, and reap path.
+    ///
+    /// `spawn` is the only profile-specific step. The ordinary `local-dev`
+    /// launch and the guarded qualification launch both hand the exact
+    /// supervisor to this one function, so the owner/CSRF transport binding and
+    /// the bounded guard probe cannot diverge. On every failure the owned
+    /// supervisor is dropped after an explicit shutdown, which closes the
+    /// control channel and reaps the child.
+    ///
+    /// This is synchronous and calls [`verify_guard`], which uses Tauri's
+    /// global async runtime. The caller must invoke it from outside another
+    /// `block_on`, exactly as the setup command does today; the guarded
+    /// qualification caller is responsible for the same invariant.
+    fn start_supervised<F>(spawn: F) -> Result<Self, RuntimeError>
+    where
+        F: FnOnce() -> Result<Supervisor, crate::local_supervisor::SupervisorError>,
+    {
+        let mut supervisor = spawn().map_err(|_| RuntimeError::SidecarStart)?;
 
         let port = match NonZeroU16::new(supervisor.endpoint().port()) {
             Some(port) => port,
@@ -596,6 +627,61 @@ impl LocalSession {
             },
             transport,
         })
+    }
+
+    /// Guarded qualification entrypoint.
+    ///
+    /// `verified_python` is the interpreter the caller already verified for
+    /// this launch, `ready` is the descriptor-pinned admitted capability, and
+    /// `bridge` is the owned loopback listener with its per-launch credential.
+    /// The state path is revalidated by [`ReadyLaunch::path_for_spawn`]
+    /// immediately before the supervisor handoff and mapped to one fixed
+    /// invalid-state error. The settings borrow only the checked interpreter,
+    /// that revalidated path, the bridge's own endpoint and secret, and the
+    /// exact frozen [`crate::local_qualification::MODEL_ALIAS`]. Both borrowed
+    /// capabilities stay alive through the spawn and the shared guard path.
+    ///
+    /// This slice does not arm the bridge or start the app: the only effect is
+    /// the sidecar spawn, handshake, and guard probe.
+    ///
+    /// The call is synchronous and the shared guard probe uses Tauri's global
+    /// async runtime through `block_on`. The caller must therefore invoke it
+    /// from outside another `block_on`; no setup, IPC, or startup path calls it
+    /// in this slice.
+    ///
+    /// Compiled only for the same private gate as the qualification modules.
+    /// The future launcher is its sole caller.
+    #[cfg(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    #[allow(dead_code)]
+    pub(crate) fn start_qualification(
+        verified_python: &Path,
+        ready: &ReadyLaunch,
+        bridge: &PreparedBridge,
+    ) -> Result<Self, RuntimeError> {
+        if verified_python.as_os_str().is_empty() || !verified_python.is_absolute() {
+            return Err(RuntimeError::InvalidPython);
+        }
+
+        // Revalidate the retained descriptors and obtain the exact leaf path
+        // immediately before the handoff. The value borrows `ready`; both
+        // `ready` and `bridge` remain borrowed until the spawn completes.
+        let state_dir = ready
+            .path_for_spawn()
+            .map_err(|_| RuntimeError::InvalidStateDir)?;
+
+        let mut settings =
+            SupervisorSettings::new(verified_python, state_dir, bridge.provider_secret_hex());
+        settings.provider_base_url = Some(bridge.endpoint());
+        settings.primary_model = Some(crate::local_qualification::MODEL_ALIAS);
+        settings.handshake_timeout = crate::local_supervisor::DEFAULT_HANDSHAKE_TIMEOUT;
+        settings.shutdown_timeout = crate::local_supervisor::DEFAULT_SHUTDOWN_TIMEOUT;
+
+        Self::start_supervised(|| Supervisor::spawn_qualification(&settings))
     }
 }
 

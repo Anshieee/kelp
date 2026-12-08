@@ -1813,17 +1813,26 @@ dependencies = [
 name = "kelp-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
+ "gio",
+ "gtk",
+ "httparse",
  "libc",
  "mouse_position",
+ "qualification-attempt",
+ "qualification-token-profile",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2577,6 +2586,28 @@ checksum = "6f42ea446cab60335f76979ec15e12619a2165b5ae2c12166bef27d283a9fadf"
 dependencies = [
  "idna",
  "psl-types",
+]
+
+[[package]]
+name = "qualification-attempt"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "qualification-token-profile"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

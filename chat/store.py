@@ -18,7 +18,8 @@ import re
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -34,6 +35,7 @@ __all__ = [
     "RUN_STATUSES",
     "RUN_TERMINAL_STATUSES",
     "SHARE_ID_LENGTH",
+    "SkillApprovalExecution",
     "ThreadBusyError",
     "ThreadGoneError",
     "iso_now",
@@ -283,6 +285,16 @@ APPROVAL_TRANSITIONS: dict[str, tuple[str, ...]] = {
     "expired": ("pending", "approved"),
     "consumed": ("approved",),
 }
+
+
+@dataclass(frozen=True)
+class SkillApprovalExecution:
+    """Identity and service clock for an approval that may dispatch a skill."""
+
+    turn_id: str
+    tool: str
+    arguments_digest: str
+    now: Callable[[], datetime]
 
 
 def _dump(value: Any) -> str:
@@ -646,6 +658,7 @@ class ChatStore:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._audit = audit
         self._lock = threading.RLock()
+        self._transaction_local = threading.local()
         self._depth = 0
         self._conn = sqlite3.connect(
             str(self.path), check_same_thread=False, isolation_level=None
@@ -904,29 +917,55 @@ class ChatStore:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
+    def require_no_current_transaction(self) -> None:
+        """Reject nested projection before taking a lock ordered above the store."""
+
+        # Neither take the store lock nor inspect another thread's _depth here.
+        if getattr(self._transaction_local, "active", False):
+            raise RuntimeError("an outermost write transaction is required")
+
     @contextmanager
-    def transaction(self) -> Iterator[None]:
-        """Re-entrant write transaction; nested blocks share the outer one."""
+    def transaction(self, *, require_outermost: bool = False) -> Iterator[None]:
+        """Share an active outer write unless the caller must own its commit."""
 
         with self._lock:
             if self._depth:
+                if not self._conn.in_transaction:
+                    raise RuntimeError("outer write transaction has already rolled back")
+                if require_outermost:
+                    raise RuntimeError("an outermost write transaction is required")
                 self._depth += 1
                 try:
                     yield
                 finally:
                     self._depth -= 1
                 return
-            self._conn.execute("BEGIN IMMEDIATE")
-            self._depth = 1
             try:
-                yield
-            except BaseException:
+                with self._sqlite_transaction("BEGIN IMMEDIATE"):
+                    self._depth = 1
+                    yield
+            finally:
                 self._depth = 0
-                self._conn.execute("ROLLBACK")
-                raise
-            else:
-                self._depth = 0
-                self._conn.execute("COMMIT")
+
+    @contextmanager
+    def _sqlite_transaction(self, begin: str) -> Iterator[None]:
+        """Own one SQLite transaction while the caller holds the lock."""
+        if self._depth or self._conn.in_transaction:
+            raise RuntimeError("cannot start a nested SQLite transaction")
+        self._transaction_local.active = True
+        try:
+            self._conn.execute(begin)
+            yield
+            self._conn.execute("COMMIT")
+        except BaseException:
+            # COMMIT can fail without ending the transaction; other errors
+            # can already have rolled it back. Preserve the primary error.
+            if self._conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    self._conn.execute("ROLLBACK")
+            raise
+        finally:
+            self._transaction_local.active = False
 
     def _now_iso(self) -> str:
         return iso_now(self._now())
@@ -1071,9 +1110,9 @@ class ChatStore:
                 "ORDER BY updated_at DESC, id DESC LIMIT ?",
                 (*params, limit + 1),
             ).fetchall()
-        has_more = len(rows) > limit
-        rows = rows[:limit]
-        threads = [self._thread_record(row) for row in rows]
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            threads = [self._thread_record(row) for row in rows]
         next_cursor = None
         if has_more and rows:
             next_cursor = _encode_cursor(rows[-1]["updated_at"], rows[-1]["id"])
@@ -1282,15 +1321,15 @@ class ChatStore:
         limit = max(1, min(int(limit), 100))
         params: list[Any] = [thread_id]
         clause = ""
-        if before:
-            marker = self._conn.execute(
-                "SELECT created_at, id FROM messages WHERE id = ? AND thread_id = ?",
-                (before, thread_id),
-            ).fetchone()
-            if marker is not None:
-                clause = " AND (created_at < ? OR (created_at = ? AND id < ?))"
-                params.extend([marker["created_at"], marker["created_at"], marker["id"]])
         with self._lock:
+            if before:
+                marker = self._conn.execute(
+                    "SELECT created_at, id FROM messages WHERE id = ? AND thread_id = ?",
+                    (before, thread_id),
+                ).fetchone()
+                if marker is not None:
+                    clause = " AND (created_at < ? OR (created_at = ? AND id < ?))"
+                    params.extend([marker["created_at"], marker["created_at"], marker["id"]])
             rows = self._conn.execute(
                 "SELECT * FROM messages WHERE thread_id = ?" + clause +
                 " ORDER BY created_at DESC, id DESC LIMIT ?",
@@ -1988,34 +2027,78 @@ class ChatStore:
         decided_at: str | None = None,
         consumed_at: str | None = None,
         tenant_id: str = OWNER_TENANT_ID,
+        skill_execution: SkillApprovalExecution | None = None,
     ) -> dict[str, Any] | None:
-        """Guarded, atomic status change. ``None`` means another caller won.
+        """Guarded, atomic status change. ``None`` means no change was applied.
 
         The guard is the SQL predicate itself (``WHERE status IN (...)``) and
         the winner is ``rowcount``, so two concurrent decisions — or a decision
         racing a settle — cannot both move the row. The tenant predicate is part
         of the same statement, so a foreign caller cannot move a row even if it
         knows the id.
+
+        An execution consume additionally binds to the skill call and checks
+        the stored expiry under the same write transaction. An elapsed expiry
+        changes the result to ``expired``; invalid authority leaves the row alone.
         """
 
-        fields = ["status = ?"]
-        values: list[Any] = [status]
-        if decided_at is not None:
-            fields.append("decided_at = ?")
-            values.append(decided_at)
-        if consumed_at is not None:
-            fields.append("consumed_at = ?")
-            values.append(consumed_at)
         allowed = tuple(dict.fromkeys(str(item) for item in allowed_from))
         if not allowed:  # pragma: no cover - callers always name a source state
             raise ValueError("allowed_from must name at least one status")
         placeholders = ", ".join("?" for _ in allowed)
         tenant_clause, tenant_params = self._approval_tenant_clause(tenant_id)
-        with self.transaction():
+        predicate = f"id = ? AND status IN ({placeholders}) AND {tenant_clause}"
+        params = (approval_id, *allowed, *tenant_params)
+        if skill_execution is not None:
+            if status != "consumed" or allowed != ("approved",) or (
+                decided_at is not None or consumed_at is not None
+            ):
+                raise ValueError("skill execution must consume an approved row using its clock")
+            predicate += " AND source = 'skill' AND turn_id = ?"
+            params += (skill_execution.turn_id,)
+        with self.transaction(require_outermost=skill_execution is not None):
+            if skill_execution is not None:
+                row = self._conn.execute(
+                    f"SELECT expires_at, payload_json FROM approvals WHERE {predicate}", params
+                ).fetchone()
+                if row is None:
+                    return None
+                card = _load(row["payload_json"], {})
+                if (
+                    not isinstance(card, dict)
+                    or card.get("turn_id") != skill_execution.turn_id
+                    or card.get("tool") != skill_execution.tool
+                    or card.get("arguments_digest") != skill_execution.arguments_digest
+                ):
+                    return None
+                try:
+                    expiry = datetime.fromisoformat(row["expires_at"])
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=timezone.utc)
+                    expiry = expiry.astimezone(timezone.utc)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                # Sample only after BEGIN IMMEDIATE and validation. A projection
+                # or SQLite writer can hold this consume past the deadline.
+                now = skill_execution.now()
+                if now.tzinfo is None:
+                    now = now.replace(tzinfo=timezone.utc)
+                if now >= expiry:
+                    status, decided_at = "expired", iso_now(now)
+                else:
+                    consumed_at = iso_now(now)
+
+            fields = ["status = ?"]
+            values: list[Any] = [status]
+            if decided_at is not None:
+                fields.append("decided_at = ?")
+                values.append(decided_at)
+            if consumed_at is not None:
+                fields.append("consumed_at = ?")
+                values.append(consumed_at)
             cursor = self._conn.execute(
-                f"UPDATE approvals SET {', '.join(fields)} "
-                f"WHERE id = ? AND status IN ({placeholders}) AND {tenant_clause}",
-                (*values, approval_id, *allowed, *tenant_params),
+                f"UPDATE approvals SET {', '.join(fields)} WHERE {predicate}",
+                (*values, *params),
             )
             if cursor.rowcount == 0:
                 return None
@@ -2980,11 +3063,13 @@ class ChatStore:
     def snapshot(self, thread_id: str, *, limit: int = 50, before: str | None = None,
                  tenant_id: str = OWNER_TENANT_ID
                  ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], int, bool]:
-        thread = self.get_thread(thread_id, tenant_id=tenant_id)
-        if thread is None:
-            return None, [], 0, False
-        messages, has_more = self.list_messages(thread_id, limit=limit, before=before)
-        return thread, messages, self.last_seq(thread_id), has_more
+        # Pin a single WAL read view without taking SQLite's writer lock.
+        with self._lock, self._sqlite_transaction("BEGIN"):
+            thread = self.get_thread(thread_id, tenant_id=tenant_id)
+            if thread is None:
+                return None, [], 0, False
+            messages, has_more = self.list_messages(thread_id, limit=limit, before=before)
+            return thread, messages, self.last_seq(thread_id), has_more
 
 
 def _encode_cursor(updated_at: str, thread_id: str) -> str:

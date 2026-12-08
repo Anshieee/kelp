@@ -8,6 +8,7 @@ import {
   messageText,
   NO_BRIDGE,
   parseBackendMode,
+  parseHostedGenerationReceipt,
   parseSignOutReceipt,
   retryTurn,
   sendTurn,
@@ -15,6 +16,7 @@ import {
   type ApiFailure,
   type BackendMode,
   type ChatEvent,
+  type HostedGeneration,
   type Message,
   type SignOutReceipt,
   type StreamState,
@@ -24,6 +26,31 @@ import { DEBUG_CARD_SESSION, applyEvent, dismissCardMessage, injectDebugCard, is
 import { isTauri } from "./tauri";
 
 export type Phase = "loading" | "signed-out" | "ready" | "error";
+
+// The composer can only pass a token minted for its exact selection. Thread
+// ids alone would let a handler captured in A post into a later A after A→B→A.
+declare const sendTargetBrand: unique symbol;
+type SendTarget = Readonly<{ [sendTargetBrand]: true }>;
+declare const emptyCreateTargetBrand: unique symbol;
+type EmptyCreateTarget = Readonly<{ [emptyCreateTargetBrand]: true }>;
+const mintSendTarget = () => Object.freeze({}) as SendTarget;
+type DispatchResult = "accepted" | "blocked" | "failed";
+type Selection = {
+  readonly threadId: string | null;
+  readonly generation: HostedGeneration | undefined;
+  target: SendTarget;
+  transcriptCursor: number | null;
+  lifecycleCursor: number | null;
+  catchUpThrough: number | null;
+  registrationAck: boolean;
+  armed: boolean;
+  ready: boolean;
+  interrupted: boolean;
+  opening: Promise<SendTarget | null> | null;
+  pending: boolean;
+  busy: boolean;
+  turnId: string | null;
+};
 
 /**
  * The fixed warning the Hosted sign-in dialog can show after an explicit
@@ -61,6 +88,67 @@ function noticeForReceipt(receipt: SignOutReceipt | null): SignOutNoticeCode | n
   return receipt.revocation === "unconfirmed" ? "revocation_unconfirmed" : null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const optionalText = (value: unknown) => value == null || typeof value === "string";
+const optionalTextFields = (record: Record<string, unknown>, keys: string[]) =>
+  keys.every((key) => optionalText(record[key]));
+
+function isSnapshotBlock(block: unknown): boolean {
+  if (!isRecord(block) || typeof block.type !== "string" || !block.type) return false;
+  switch (block.type) {
+    case "text":
+      return optionalText(block.text);
+    case "tool_call":
+      return optionalTextFields(block, ["label", "tool", "summary", "status", "call_id"]) &&
+        (block.session == null || (isRecord(block.session) && optionalTextFields(block.session, ["id", "url"]))) &&
+        (block.duration_ms == null || typeof block.duration_ms === "number");
+    case "approval": {
+      const approval = block.approval;
+      return isRecord(approval) && typeof approval.id === "string" &&
+        optionalTextFields(approval, ["title", "rationale", "summary", "status"]) &&
+        (approval.effects == null || (Array.isArray(approval.effects) &&
+          approval.effects.every((value) => typeof value === "string")));
+    }
+    case "artifact":
+      return isRecord(block.artifact) && optionalTextFields(block.artifact, ["filename", "handle"]);
+    default:
+      // Unknown block types are intentionally ignored by MessageBody.
+      return true;
+  }
+}
+
+function isSnapshotMessages(messages: unknown): messages is Message[] {
+  const ids = new Set<string>();
+  return Array.isArray(messages) && messages.every((message) => {
+    if (!isRecord(message) || typeof message.id !== "string" || !message.id ||
+        ids.has(message.id) ||
+        (message.role !== "user" && message.role !== "assistant") ||
+        !Array.isArray(message.blocks) || !message.blocks.every(isSnapshotBlock)) return false;
+    ids.add(message.id);
+    const { sources } = message;
+    return sources == null || (Array.isArray(sources) && sources.every((source) =>
+      isRecord(source) && optionalTextFields(source, ["title", "url", "kind"])));
+  });
+}
+
+function mergeSnapshotPage(current: Message[], page: Message[], synthetic: Message[], keepOlder: boolean): Message[] {
+  const syntheticIds = new Set(synthetic.map(({ id }) => id));
+  const byId = new Map(page.filter(({ id }) => !syntheticIds.has(id)).map((message) => [message.id, message]));
+  const prefix: Message[] = [];
+  if (keepOlder) {
+    for (const message of current) {
+      // The latest page is chronological. Its first overlap bounds the
+      // preserved prefix; when the page has rolled past it, keep it all.
+      if (byId.has(message.id)) break;
+      if (!syntheticIds.has(message.id)) prefix.push(message);
+    }
+  }
+  return withSyntheticCards([...prefix, ...byId.values()], synthetic);
+}
+
 let counter = 0;
 /** Tauri's webview is a secure context, but keep a fallback for a plain tab. */
 export function clientTurnId(): string {
@@ -72,6 +160,11 @@ export function clientTurnId(): string {
 
 export function useChat() {
   const [phase, setPhase] = useState<Phase>("loading");
+  const phaseRef = useRef<Phase>("loading");
+  const changePhase = useCallback((next: Phase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
   // Which backend Rust reports. Null until the explicit lookup answers, and
   // null again if that answer is unusable — never defaulted to hosted.
   const [mode, setMode] = useState<BackendMode | null>(null);
@@ -84,15 +177,31 @@ export function useChat() {
   // bearer stays where the owner put it.
   const [signOutPending, setSignOutPending] = useState(false);
   const [threads, setThreads] = useState<Thread[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const threadsRef = useRef<Thread[]>([]);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [sendTarget, setSendTarget] = useState<SendTarget | null>(null);
+  const [emptyCreateTarget, setEmptyCreateTarget] = useState<EmptyCreateTarget | null>(null);
+  const emptyCreateTargetRef = useRef<EmptyCreateTarget | null>(null);
+  const [dispatchPending, setDispatchPending] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamState, setStreamState] = useState<string>("closed");
   const [busy, setBusy] = useState(false);
   const [turnId, setTurnId] = useState<string | null>(null);
   const [turnStatus, setTurnStatus] = useState<string | null>(null);
+  const [lifecyclePending, setLifecyclePending] = useState(false);
 
-  const activeRef = useRef<string | null>(null);
-  const lastSeq = useRef(0);
+  const selectionRef = useRef<Selection | null>(null);
+  const listenReady = useRef<(() => Promise<boolean>) | null>(null);
+  const nativeTail = useRef<Promise<void>>(Promise.resolve());
+  const registration = useRef<{ threadId: string; generation: HostedGeneration | undefined } | null>(null);
+  // `undefined` means Local, or no verified Hosted authority. Mode determines
+  // which of those applies; neither an event nor a failed IPC mints authority.
+  const generationRef = useRef<HostedGeneration | undefined>(undefined);
+  const lastGeneration = useRef<HostedGeneration | undefined>(undefined);
+  const rejectedGeneration = useRef<HostedGeneration | undefined>(undefined);
+  const generationRead = useRef(0);
+  const reconcileRef = useRef<(() => Promise<boolean>) | null>(null);
+  const listDirty = useRef(false);
   // Mirror of `mode` for callbacks that must not read a stale render. Every
   // chat action checks it before issuing IPC, so a programmatic caller cannot
   // run ahead of the explicit lookup the UI depends on.
@@ -101,6 +210,19 @@ export function useChat() {
   // newer sign-out makes an older sign-in result stale whether it succeeds or
   // fails, so a late IPC answer cannot clear a warning or reopen the UI.
   const authEpoch = useRef(0);
+  const signingIn = useRef(false);
+  // A render's handlers cannot regain permission just because a rejected
+  // replacement made the same committed session usable again.
+  const [actionAuthority, setActionAuthority] = useState<object | null>(() => ({}));
+  const actionAuthorityRef = useRef(actionAuthority);
+  const publishActionAuthority = useCallback((next: object | null) => {
+    actionAuthorityRef.current = next;
+    setActionAuthority(next);
+  }, []);
+  const canUseRenderedActions = useCallback(
+    () => actionAuthority !== null && actionAuthorityRef.current === actionAuthority,
+    [actionAuthority],
+  );
   // The in-flight Hosted sign-out, tagged with the attempt that owns it. A
   // caller joins it only while that same attempt is still current; a logout
   // issued after a new session is a fresh call, never the old promise.
@@ -120,11 +242,130 @@ export function useChat() {
     (attempt: number) => explicitLogout.current || authEpoch.current !== attempt,
     [],
   );
+  const canReadProjection = useCallback(
+    () => Boolean(modeRef.current) && isTauri() && phaseRef.current === "ready" &&
+      !explicitLogout.current && (modeRef.current === "local" || generationRef.current !== undefined),
+    [],
+  );
+  const canWork = useCallback(
+    () => canReadProjection() && !signingIn.current,
+    [canReadProjection],
+  );
+  const isCurrent = useCallback(
+    (item: Selection) => selectionRef.current === item && canWork(),
+    [canWork],
+  );
+  const isCurrentTarget = useCallback((target: SendTarget) => {
+    const item = selectionRef.current;
+    return item !== null && item.target === target && isCurrent(item);
+  }, [isCurrent]);
+  const syncEmptyCreateTarget = useCallback(() => {
+    const prior = emptyCreateTargetRef.current;
+    const next = actionAuthorityRef.current && canWork() && !selectionRef.current && threadsRef.current.length === 0
+      ? prior ?? Object.freeze({}) as EmptyCreateTarget
+      : null;
+    if (next === prior) return;
+    emptyCreateTargetRef.current = next;
+    setEmptyCreateTarget(next);
+  }, [canWork]);
+  const isCurrentEmptyTarget = useCallback((target: EmptyCreateTarget | null) =>
+    target !== null && target === emptyCreateTargetRef.current && actionAuthorityRef.current !== null && canWork() &&
+      !selectionRef.current && threadsRef.current.length === 0, [canWork]);
+
+  // Only registration/close IPC is serialized, not GETs or HTTP SSE headers.
+  // If a different-ID close has already started, a later open must follow it
+  // even if the later selection happens to be for that close's ID again.
+  const nativeTransition = useCallback(<T,>(run: () => Promise<T>) => {
+    const result = nativeTail.current.then(run);
+    nativeTail.current = result.then(() => {}, () => {});
+    return result;
+  }, []);
+  const closeOtherStream = useCallback(async (next: string | null) => {
+    const prior = registration.current;
+    if (!prior || prior.threadId === next) return;
+    registration.current = null;
+    try {
+      await bridge.closeStream(prior.threadId, prior.generation);
+    } catch {
+      // A best-effort close cannot block selection or replace its failure.
+    }
+  }, []);
+  const replaceSelection = useCallback((next: Selection | null) => {
+    selectionRef.current = next;
+    syncEmptyCreateTarget();
+    setSelection(next);
+    setSendTarget(null);
+    setDispatchPending(false);
+    setMessages([]);
+    setBusy(false);
+    setTurnId(null);
+    setTurnStatus(null);
+    setLifecyclePending(false);
+    setStreamState(next?.threadId ? "connecting" : "closed");
+    void nativeTransition(async () => {
+      if (selectionRef.current === next) await closeOtherStream(next?.threadId ?? null);
+    });
+  }, [closeOtherStream, nativeTransition, syncEmptyCreateTarget]);
+  const reserveSelection = useCallback((threadId: string | null) => {
+    const next: Selection = {
+      threadId,
+      generation: generationRef.current,
+      target: mintSendTarget(),
+      transcriptCursor: null,
+      lifecycleCursor: null,
+      catchUpThrough: null,
+      registrationAck: false,
+      armed: false,
+      ready: false,
+      interrupted: false,
+      opening: null,
+      pending: false,
+      busy: false,
+      turnId: null,
+    };
+    replaceSelection(next);
+    return next;
+  }, [replaceSelection]);
   // Fabricated computer cards, per thread: scaffolding for the debug trigger
   // until the backend emits `surface: "computer"`. They never reach chat.db,
   // and they are re-injected on return because the transcript is the wrong
   // place for them to survive. Cleared on sign-out and on reload.
   const syntheticRef = useRef<Map<string, Message[]>>(new Map());
+
+  const sameGeneration = useCallback((generation: HostedGeneration | undefined) =>
+    modeRef.current === "local" || (generation !== undefined && generation === generationRef.current), []);
+
+  const clearHostedProjection = useCallback((nativeRetired: boolean) => {
+    generationRef.current = undefined;
+    generationRead.current++;
+    // Only confirmed retirement lets us forget the registration. On a
+    // hint/invalid read it might still exist, so close it with its own stamp.
+    if (nativeRetired) registration.current = null;
+    listDirty.current = false;
+    publishActionAuthority(null);
+    replaceSelection(null);
+    syntheticRef.current.clear();
+    threadsRef.current = [];
+    setThreads([]);
+    setFailure(null);
+    changePhase("loading");
+  }, [changePhase, publishActionAuthority, replaceSelection]);
+
+  const generationFailure = useCallback((error: unknown, generation: HostedGeneration | undefined) => {
+    if ((error as Partial<ApiFailure> | null)?.code !== "hosted_session_changed" ||
+        modeRef.current !== "hosted") return false;
+    if (!explicitLogout.current && generation !== undefined &&
+        (sameGeneration(generation) || generation === lastGeneration.current) &&
+        generation !== rejectedGeneration.current) {
+      // Unlike a notification, a native admission refusal proves this
+      // generation has retired. A lagging/malformed metadata reply cannot
+      // reinstall it or cause a loop of rejected reads.
+      rejectedGeneration.current = generation;
+      clearHostedProjection(true);
+      if (!signingIn.current) void reconcileRef.current?.();
+    }
+    return true;
+  }, [clearHostedProjection, sameGeneration]);
 
   /**
    * Ask Rust which backend this window talks to, before any chat call. The
@@ -147,7 +388,13 @@ export function useChat() {
           message: "The desktop bridge reported an unknown backend mode.",
           retryable: true,
         });
-        setPhase("error");
+        changePhase("error");
+      } else {
+        setFailure((previous) =>
+          previous?.code === "unknown_backend_mode" || previous?.code === NO_BRIDGE.code
+            ? null
+            : previous,
+        );
       }
       return resolved;
     } catch (error) {
@@ -168,18 +415,19 @@ export function useChat() {
               retryable: true,
             },
       );
-      setPhase("error");
+      changePhase("error");
       return null;
     }
-  }, []);
+  }, [changePhase]);
 
-  const fail = useCallback((error: unknown) => {
+  const fail = useCallback((error: unknown, rejectedReplacement = false) => {
     const api = error as ApiFailure;
     // A 401 means "signed out" only on the hosted server, and only after the
     // mode lookup confirmed it. Local and unknown modes never prompt for a
     // bearer, so their 401s surface as an ordinary failure instead.
-    if (api?.status === 401 && modeRef.current === "hosted") {
-      setPhase("signed-out");
+    if (api?.status === 401 && modeRef.current === "hosted" && !rejectedReplacement) {
+      changePhase("signed-out");
+      replaceSelection(null);
       return;
     }
     setFailure(
@@ -189,91 +437,314 @@ export function useChat() {
     );
     // A transport failure means the server is unreachable, not that the UI is
     // still loading: show the error instead of a spinner forever.
-    setPhase((current) => (current === "ready" ? current : "error"));
-  }, []);
+    if (phaseRef.current !== "ready") changePhase("error");
+  }, [changePhase, replaceSelection]);
 
-  const refreshThreads = useCallback(async (): Promise<boolean> => {
+  const listFlight = useRef<{
+    attempt: number; generation: HostedGeneration | undefined; dirty: boolean; promise: Promise<boolean>;
+  } | null>(null);
+  const refreshThreads = useCallback((invalidated = false): Promise<boolean> => {
     // An explicit logout owns the signed-out surface until a new sign-in is
     // accepted; a list read (including one driven by a delayed chat event)
     // must not repopulate it.
-    if (explicitLogout.current) return false;
+    if (explicitLogout.current) return Promise.resolve(false);
+    if (invalidated) listDirty.current = true;
+    if (signingIn.current) return Promise.resolve(false);
     const attempt = authEpoch.current;
-    // Retry after a failed/unknown lookup re-asks Rust first: no chat request
-    // may run before the mode is known.
-    if (!modeRef.current && !(await lookupMode())) return false;
-    if (isStale(attempt)) return false;
+    const generation = generationRef.current;
+    if (modeRef.current === "hosted" && generation === undefined) return Promise.resolve(false);
+    const existing = listFlight.current;
+    if (existing?.attempt === attempt && existing.generation === generation) {
+      if (invalidated) existing.dirty = true;
+      return existing.promise;
+    }
+    const run = async () => {
+      try {
+        // Retry after a failed/unknown lookup re-asks Rust first: no chat
+        // request may run before the mode is known.
+        if (!modeRef.current && !(await lookupMode())) return false;
+        if (isStale(attempt) || !sameGeneration(generation)) return false;
+        do {
+          // Equivalent refreshes only join. Each burst of mutations during a
+          // GET makes it obsolete and needs one read started after that burst.
+          flight.dirty = false;
+          listDirty.current = false;
+          try {
+            const next = await listThreads(undefined, generation);
+            if (isStale(attempt) || !sameGeneration(generation)) return false;
+            if (!flight.dirty) {
+              threadsRef.current = next;
+              setThreads(next);
+              setFailure(null);
+              // Finish stalled startup without skipping Hosted sign-in.
+              if (phaseRef.current === "loading" || phaseRef.current === "error") changePhase("ready");
+              syncEmptyCreateTarget();
+              return true;
+            }
+          } catch (error) {
+            if (generationFailure(error, generation) || isStale(attempt) || !sameGeneration(generation)) return false;
+            // This read no longer describes the list after a known mutation;
+            // even its 401 cannot override the required trailing read.
+            if (!flight.dirty) fail(error);
+          }
+        } while (flight.dirty);
+        return false;
+      } finally {
+        if (listFlight.current === flight) listFlight.current = null;
+      }
+    };
+    const flight = { attempt, generation, dirty: false, promise: Promise.resolve().then(run) };
+    listFlight.current = flight;
+    return flight.promise;
+  }, [changePhase, fail, generationFailure, isStale, lookupMode, sameGeneration, syncEmptyCreateTarget]);
+
+  // A metadata read is evidence only for its own request/attempt. Hints and
+  // auth transitions invalidate an in-flight answer; generation is monotonic
+  // and compared as a u64, never coerced through a JS Number.
+  const readGeneration = useCallback(async (attempt: number) => {
+    const read = ++generationRead.current;
+    let generation: HostedGeneration | null = null;
     try {
-      const next = await listThreads();
-      // A logout (or a newer auth attempt) that landed while the list was in
-      // flight wins: the old session's rows must not reappear.
-      if (isStale(attempt)) return false;
-      setThreads(next);
-      // A refresh that worked retires the failure that the Retry button would
-      // have retried; otherwise one flaky startup call leaves a permanent
-      // "Something went wrong" banner over a perfectly working session. It
-      // also finishes a stalled startup, but it never skips a hosted sign-in:
-      // signed-out stays signed-out until the explicit sign-in path restarts
-      // the session.
-      setFailure(null);
-      setPhase((current) => (current === "loading" || current === "error" ? "ready" : current));
-      return true;
-    } catch (error) {
-      if (isStale(attempt)) return false;
-      fail(error);
+      generation = parseHostedGenerationReceipt(await bridge.hostedSessionGeneration());
+    } catch {
+      // Metadata failures are local, never expose arbitrary IPC details.
+    }
+    if (authEpoch.current !== attempt || generationRead.current !== read) return { read, generation: undefined };
+    if (generation !== null && lastGeneration.current !== undefined &&
+        BigInt(generation) < BigInt(lastGeneration.current)) return { read, generation: null };
+    if (generation !== null && rejectedGeneration.current !== undefined &&
+        BigInt(generation) <= BigInt(rejectedGeneration.current)) return { read, generation: null };
+    return { read, generation };
+  }, []);
+
+  const reconcileHosted = useCallback(async (): Promise<boolean> => {
+    if (modeRef.current !== "hosted" || explicitLogout.current || signingIn.current) return false;
+    const attempt = authEpoch.current;
+    const { read, generation } = await readGeneration(attempt);
+    if (generation === undefined || isStale(attempt) || generationRead.current !== read) return false;
+    if (generation === null) {
+      if (generationRef.current !== undefined) clearHostedProjection(false);
+      fail({ status: 0, code: "invalid_hosted_generation",
+        message: "Kelp could not verify the hosted session.", retryable: true });
       return false;
     }
-  }, [fail, isStale, lookupMode]);
+    if (generation !== generationRef.current) {
+      if (generationRef.current !== undefined) clearHostedProjection(true);
+      lastGeneration.current = generation;
+      generationRef.current = generation;
+      publishActionAuthority({});
+    }
+    return true;
+  }, [clearHostedProjection, fail, isStale, publishActionAuthority, readGeneration]);
 
-  const openThread = useCallback(
-    async (threadId: string) => {
-      // No speculative chat IPC before the mode lookup has answered, and none
-      // at all while a deliberate logout is in force.
-      if (!modeRef.current || explicitLogout.current) return;
-      const attempt = authEpoch.current;
-      if (activeRef.current) void bridge.closeStream(activeRef.current);
-      activeRef.current = threadId;
-      setActiveId(threadId);
-      setMessages([]);
-      setBusy(false);
-      setTurnId(null);
-      setTurnStatus(null);
-      lastSeq.current = 0;
+  const recoverHosted = useCallback(async () =>
+    await reconcileHosted() && await refreshThreads(), [reconcileHosted, refreshThreads]);
 
+  const confirmReadiness = useCallback((item: Selection) => {
+    if (!isCurrent(item) || item.ready || !item.armed || !item.registrationAck ||
+        (item.catchUpThrough !== null && (item.lifecycleCursor ?? -1) < item.catchUpThrough)) return;
+    if (item.catchUpThrough !== null) {
+      item.catchUpThrough = null;
+      setLifecyclePending(false);
+    }
+    item.ready = true;
+    setSendTarget(item.target);
+  }, [isCurrent]);
+
+  const connect = useCallback(function connectSelection(
+    item: Selection,
+    refreshSnapshot = false,
+  ): Promise<SendTarget | null> {
+    const { threadId, generation } = item;
+    if (!threadId || !isCurrent(item)) return Promise.resolve(null);
+    if (item.opening) {
+      // A terminal event may beat a delayed native command reply. An
+      // explicit Retry in that interval must reopen once the old IPC settles,
+      // not just join the already-ended attempt.
+      return item.interrupted ? item.opening.then(() => connectSelection(item, refreshSnapshot)) : item.opening;
+    }
+    if (item.ready && !refreshSnapshot) return Promise.resolve(item.target);
+    const authorityEpoch = authEpoch.current;
+    const valid = () => isCurrent(item) && sameGeneration(generation) && authorityEpoch === authEpoch.current;
+    item.ready = false;
+    item.registrationAck = false;
+    item.interrupted = false;
+    setSendTarget(null);
+    setStreamState("connecting");
+    let startedRegistration = false;
+    const run = (async () => {
       try {
-        const snapshot = await getThread(threadId);
-        // The snapshot may resolve after a logout was requested. Showing it or
-        // opening a stream would let the renderer rehydrate, and the stream
-        // would be authenticated by whatever cookies Rust still holds.
-        if (isStale(attempt)) return;
-        setMessages(withSyntheticCards([...(snapshot.messages ?? [])], syntheticRef.current.get(threadId) ?? []));
-        setFailure(null);
-        lastSeq.current = snapshot.last_seq ?? 0;
-        await bridge.openStream(threadId, lastSeq.current);
+        if (item.transcriptCursor === null || refreshSnapshot) {
+          const snapshot = await getThread(threadId, generation);
+          if (!valid()) return null;
+          // Older Hosted snapshots do not include this field. An explicit
+          // null is authoritative; a missing field says nothing about Stop.
+          const snapshotThread = snapshot?.thread as (Thread & { active_turn_id?: unknown }) | undefined;
+          const active = snapshotThread?.active_turn_id;
+          if (snapshot?.thread?.id !== threadId ||
+              !Number.isSafeInteger(snapshot.last_seq) || snapshot.last_seq < 0 ||
+              (Object.hasOwn(snapshot, "has_more") && typeof snapshot.has_more !== "boolean") ||
+              !isSnapshotMessages(snapshot.messages) ||
+              (active !== undefined && active !== null &&
+                (typeof active !== "string" || !/^[A-Za-z0-9_-]+$/.test(active)))) {
+            throw { status: 0, code: "invalid_chat_snapshot", message: "The chat history could not be loaded.", retryable: true };
+          }
+          // The existing same-ID stream may have moved either watermark
+          // during GET. Reconcile each only when the snapshot covers it.
+          if (item.transcriptCursor === null || snapshot.last_seq >= item.transcriptCursor) {
+            const keepOlder = item.transcriptCursor !== null && snapshot.has_more === true;
+            const synthetic = [...(syntheticRef.current.get(threadId) ?? [])];
+            setMessages((current) => mergeSnapshotPage(current, snapshot.messages, synthetic, keepOlder));
+            item.transcriptCursor = snapshot.last_seq;
+          }
+          // The first legacy page has no prior lifecycle to reconcile. Start
+          // at its own watermark rather than replay the thread's full history
+          // or guess a turn ID. A later legacy page may be ahead of lifecycle,
+          // so keep that older watermark and recover just the missing frames.
+          if (item.lifecycleCursor === null ||
+              (active !== undefined && snapshot.last_seq >= item.lifecycleCursor)) {
+            if (typeof active === "string") {
+              item.busy = true;
+              item.turnId = active;
+              setBusy(true);
+              setTurnId(active);
+              setTurnStatus(null);
+            } else if (active === null && (item.busy || item.lifecycleCursor !== snapshot.last_seq)) {
+              // A null active turn retires known running state. A known
+              // terminal retry at the same cursor is still valid history.
+              item.busy = false;
+              item.turnId = null;
+              setBusy(false);
+              setTurnId(null);
+              setTurnStatus(null);
+            }
+            item.lifecycleCursor = snapshot.last_seq;
+          }
+          // Legacy pages may reconcile text ahead of lifecycle. Withhold
+          // all turn controls until a live registration has also replayed
+          // through that boundary; an earlier Stop ID may already be stale.
+          if (item.transcriptCursor > item.lifecycleCursor) {
+            item.catchUpThrough = Math.max(item.catchUpThrough ?? 0, item.transcriptCursor);
+            setLifecyclePending(true);
+          }
+        }
+        if (!(await listenReady.current?.())) {
+          throw { status: 0, code: "stream_listener_unavailable", message: "Kelp could not listen to this chat.", retryable: true };
+        }
+        return await nativeTransition(async () => {
+          if (!valid()) return null;
+          await closeOtherStream(threadId);
+          if (!valid() || item.transcriptCursor === null || item.lifecycleCursor === null) return null;
+          setFailure(null);
+          // Native open acknowledges registry ownership, not HTTP headers.
+          // Arm before IPC: replay can emit before the command reply lands.
+          item.armed = true;
+          item.interrupted = false;
+          startedRegistration = true;
+          await bridge.openStream(threadId, Math.min(item.transcriptCursor, item.lifecycleCursor), generation);
+          if (sameGeneration(generation) ||
+              (generation !== undefined && generation === lastGeneration.current &&
+                generation !== rejectedGeneration.current)) registration.current = { threadId, generation };
+          if (!valid() || !item.armed) return null;
+          item.registrationAck = true;
+          confirmReadiness(item);
+          return item.ready ? item.target : null;
+        });
       } catch (error) {
-        if (isStale(attempt)) return;
-        fail(error);
+        if (!generationFailure(error, generation) && valid()) {
+          if (startedRegistration) item.armed = false;
+          setStreamState("error");
+          fail(error);
+        }
+        return null;
       }
-    },
-    [fail, isStale],
-  );
+    })();
+    item.opening = run;
+    void run.then(() => { item.opening = null; });
+    return run;
+  }, [closeOtherStream, confirmReadiness, fail, generationFailure, isCurrent, nativeTransition, sameGeneration]);
+
+  const openThread = useCallback((threadId: string) => {
+    if (!canWork() || !canUseRenderedActions() || !threadId) return Promise.resolve(null);
+    const current = selectionRef.current;
+    // Explicit healthy history selection is a refresh, not a shortcut to its
+    // cached target. Lost-stream recovery resumes the required watermark.
+    return current?.threadId === threadId
+      ? connect(current, current.ready || current.catchUpThrough !== null)
+      : connect(reserveSelection(threadId));
+  }, [canWork, canUseRenderedActions, connect, reserveSelection]);
 
   const startSession = useCallback(async (): Promise<boolean> => {
     // Explicit lookup before any chat call (reused once confirmed); `fail` has
     // already chosen signed-out or error, and only a successful load may move
     // the UI to ready.
     const attempt = authEpoch.current;
-    if (!(await lookupMode())) return false;
+    const backend = await lookupMode();
+    if (!backend || isStale(attempt)) return false;
+    if (backend === "hosted" && !(await reconcileHosted())) return false;
+    const generation = generationRef.current;
     const ok = await refreshThreads();
     // A sign-out that started while this session was loading wins: do not
     // re-open a surface it already closed.
-    if (ok && !isStale(attempt)) setPhase("ready");
-    return ok;
-  }, [isStale, lookupMode, refreshThreads]);
+    if (ok && !isStale(attempt) && sameGeneration(generation)) {
+      changePhase("ready");
+      syncEmptyCreateTarget();
+      return true;
+    }
+    return false;
+  }, [changePhase, isStale, lookupMode, reconcileHosted, refreshThreads, sameGeneration, syncEmptyCreateTarget]);
+
+  const recoverCurrent = useCallback(async (options?: { resumeHosted: boolean }) => {
+    const current = selectionRef.current;
+    const attempt = authEpoch.current;
+    // A failed initial bridge_backend lookup leaves both mode and generation
+    // unknown. A bare list refresh would learn Hosted internally only after it
+    // captured that undefined generation, so its own generation gate would
+    // discard the result. Re-enter the explicit mode → metadata → list path;
+    // one Retry/summon must be enough.
+    if (modeRef.current === null) {
+      await startSession();
+      return;
+    }
+    if (modeRef.current === "hosted" && !(await reconcileHosted())) return;
+    if (current?.threadId && isCurrent(current)) {
+      // The list can change in another window even if this stream is healthy.
+      // It refreshes navigation metadata only, never the selected projection.
+      // A pending lifecycle barrier means the advertised "live" registration
+      // has not replayed a contiguous turn, so explicit recovery must reopen
+      // once for the gap instead of trusting arm+ack.
+      const hasLiveRegistration = current.armed && current.registrationAck &&
+        current.catchUpThrough === null;
+      await Promise.all([refreshThreads(), hasLiveRegistration ? null : connect(current)]);
+    } else {
+      const generation = generationRef.current;
+      const ok = await refreshThreads();
+      if (ok && options?.resumeHosted && !isStale(attempt) &&
+          sameGeneration(generation) && phaseRef.current === "signed-out") {
+        changePhase("ready");
+        syncEmptyCreateTarget();
+      }
+    }
+  }, [changePhase, connect, isCurrent, isStale, reconcileHosted, refreshThreads, sameGeneration,
+    startSession, syncEmptyCreateTarget]);
+
+  // The focus notification intentionally reads the current renderer. A
+  // button or retained hook callback instead belongs to its original render
+  // and cannot refresh or reconnect whichever identity/row replaced it.
+  const canRecoverRender = () => actionAuthorityRef.current === actionAuthority;
+  const recover = async () => {
+    if (canRecoverRender() && selectionRef.current === selection) await recoverCurrent();
+  };
+
+  useEffect(() => {
+    reconcileRef.current = recoverHosted;
+    return () => { reconcileRef.current = null; generationRead.current++; authEpoch.current++; };
+  }, [recoverHosted]);
 
   useEffect(() => {
     void (async () => {
       if (!isTauri()) {
-        setPhase("error");
+        changePhase("error");
         setFailure({
           status: 0,
           code: "no_bridge",
@@ -284,52 +755,97 @@ export function useChat() {
       }
       await startSession();
     })();
-  }, [startSession]);
+  }, [changePhase, startSession]);
+
+  useEffect(() => {
+    if (!isTauri() || mode !== "hosted") return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const release = async (off: () => void) => {
+      try { await off(); } catch { /* The callback is already inert. */ }
+    };
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        if (disposed) return;
+        const off = await listen<unknown>("bridge-hosted-session-changed", ({ payload }) => {
+          if (disposed || explicitLogout.current) return;
+          const hint = parseHostedGenerationReceipt(payload);
+          if (!hint || (lastGeneration.current !== undefined && BigInt(hint) <= BigInt(lastGeneration.current))) return;
+          clearHostedProjection(false);
+          if (!signingIn.current) void recoverHosted();
+        });
+        if (disposed) void release(off);
+        else unlisten = off;
+      } catch {
+        // A hint is optional; explicit recovery and native admission remain
+        // authoritative even if this subscription cannot be registered.
+      }
+    })();
+    return () => {
+      disposed = true;
+      if (unlisten) void release(unlisten);
+    };
+  }, [clearHostedProjection, mode, recoverHosted]);
 
   // One subscription for the whole session; the active thread decides what is
   // applied, so switching threads never needs a re-subscribe.
   useEffect(() => {
     if (!isTauri()) return;
-    let off: (() => void) | undefined;
+    let disposed = false;
+    let attempt: { ready: Promise<boolean>; stop: () => void } | null = null;
+    const matching = ({ threadId, sessionGeneration }: ChatEvent | StreamState) => {
+      const item = selectionRef.current;
+      // Same-generation same-ID replay is deduplicated by the independent
+      // watermarks. No Hosted frame may borrow the renderer's current stamp.
+      return item?.armed && item.threadId === threadId && canReadProjection() &&
+        (modeRef.current === "local" || sessionGeneration === item.generation) ? item : null;
+    };
 
     const apply = (payload: ChatEvent) => {
-      // A deliberate logout freezes the surface even if an old subscription
-      // frame was already queued.
-      if (explicitLogout.current) return;
-      if (payload.threadId !== activeRef.current) return;
-
-      const seq = payload.id ? Number(payload.id) : 0;
-      if (seq && seq <= lastSeq.current) return;
-      if (seq) lastSeq.current = seq;
+      const item = matching(payload);
+      if (!item || item.transcriptCursor === null || item.lifecycleCursor === null) return;
+      const seq = payload.id ? Number(payload.id) : null;
+      if (seq !== null && (!Number.isSafeInteger(seq) || seq <= 0)) return;
+      if (item.catchUpThrough !== null && seq !== null && seq > item.lifecycleCursor + 1) {
+        // Replay IDs are per-thread and contiguous. A later event (including
+        // one queued by the superseded registration) cannot certify the
+        // intervening lifecycle; keep its cursor and the action barrier.
+        item.catchUpThrough = Math.max(item.catchUpThrough, seq);
+        return;
+      }
+      const project = seq === null || seq > item.transcriptCursor;
+      const lifecycle = seq === null ? item.catchUpThrough === null : seq > item.lifecycleCursor;
+      if (!project && !lifecycle) return;
 
       // Blocks (text, tool calls, approvals, artifacts, sources) are projected
-      // purely; turn and thread state are this hook's job. A no-op event
-      // returns the same array so React skips the render.
-      setMessages((current) => applyEvent(current, payload));
+      // only beyond the snapshot watermark; lifecycle catch-up may replay
+      // additive token deltas the snapshot already includes.
+      if (project) {
+        if (seq !== null) item.transcriptCursor = seq;
+        setMessages((current) => applyEvent(current, payload));
+      }
+      if (lifecycle && seq !== null) item.lifecycleCursor = seq;
 
       const type = payload.event ?? String(payload.data?.type ?? "");
       const data = payload.data ?? {};
 
-      if (type === "turn_started") {
+      if (lifecycle && type === "turn_started") {
+        item.busy = true;
+        item.turnId = String(data.turn_id ?? "") || null;
         setBusy(true);
         setTurnStatus(null);
-        setTurnId(String(data.turn_id ?? "") || null);
-        return;
-      }
-
-      if (type === "turn_finished") {
+        setTurnId(item.turnId);
+      } else if (lifecycle && type === "turn_finished") {
+        item.busy = false;
         setBusy(false);
         setTurnStatus(String(data.message_status ?? data.reason ?? "") || null);
-        void refreshThreads();
-        return;
+        void refreshThreads(true);
+      } else if (lifecycle && type === "thread_updated") {
+        void refreshThreads(true);
       }
 
-      if (type === "thread_updated") {
-        void refreshThreads();
-        return;
-      }
-
-      if (type === "error") {
+      if (project && type === "error") {
         setFailure({
           status: 0,
           code: String(data.code ?? "stream_error"),
@@ -337,33 +853,83 @@ export function useChat() {
           retryable: true,
         });
       }
+      confirmReadiness(item);
     };
 
-    void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      const stopEvent = await listen<ChatEvent>("chat-event", (event) => apply(event.payload));
-      const stopState = await listen<StreamState>("chat-stream-state", (event) => {
-        // A late "open" (or an error) from the old session must not revive the
-        // signed-out surface while the explicit logout gate is up.
-        if (explicitLogout.current) return;
-        setStreamState(event.payload.state);
-        if (event.payload.state === "error") {
-          setFailure({
-            status: event.payload.status ?? 0,
-            code: "stream_error",
-            message: event.payload.message ?? "The live stream dropped.",
-            retryable: true,
-          });
-        }
+    const applyState = (payload: StreamState) => {
+      const item = matching(payload);
+      if (!item) return;
+      setStreamState(payload.state);
+      if (payload.state === "open") return;
+      // Revoke dispatch on a terminal notification, even if it overtakes the
+      // open reply. The transcript, watermarks and known Stop remain available.
+      item.armed = false;
+      item.ready = false;
+      item.registrationAck = false;
+      item.interrupted = true;
+      setSendTarget(null);
+      setFailure({
+        status: payload.status ?? 0,
+        code: "stream_error",
+        message: payload.message ?? "The live stream dropped.",
+        retryable: true,
       });
-      off = () => {
-        stopEvent();
-        stopState();
-      };
-    })();
+    };
 
-    return () => off?.();
-  }, [refreshThreads]);
+    const subscribe = () => {
+      let stopped = false;
+      const offs: (() => void)[] = [];
+      const release = async (off: () => void) => {
+        try {
+          // Tauri types UnlistenFn as void, but its implementation may reject
+          // an async native unregister after dropping the JS callback.
+          await off();
+        } catch {
+          // The stopped callback is already inert; keep cleaning up others.
+        }
+      };
+      const stop = () => {
+        stopped = true;
+        for (const off of offs.splice(0)) void release(off);
+      };
+      const ready = (async () => {
+        try {
+          const { listen } = await import("@tauri-apps/api/event");
+          if (stopped) return false;
+          const keep = async (pending: Promise<() => void>) => {
+            const off = await pending;
+            if (stopped) void release(off);
+            else offs.push(off);
+          };
+          await Promise.all([
+            keep(listen<ChatEvent>("chat-event", ({ payload }) => { if (!stopped) apply(payload); })),
+            keep(listen<StreamState>("chat-stream-state", ({ payload }) => { if (!stopped) applyState(payload); })),
+          ]);
+          return !stopped;
+        } catch {
+          stop();
+          return false;
+        }
+      })();
+      return { ready, stop };
+    };
+    attempt = subscribe();
+    listenReady.current = async () => {
+      if (disposed) return false;
+      const current = attempt ?? (attempt = subscribe());
+      const ready = await current.ready;
+      if (!ready && attempt === current) attempt = null;
+      return ready && !disposed;
+    };
+
+    return () => {
+      disposed = true;
+      listenReady.current = null;
+      selectionRef.current = null;
+      emptyCreateTargetRef.current = null;
+      attempt?.stop();
+    };
+  }, [canReadProjection, confirmReadiness, refreshThreads]);
 
   const signIn = useCallback(
     async (bearer: string): Promise<boolean> => {
@@ -387,31 +953,96 @@ export function useChat() {
       // A pending logout owns the auth transition until its receipt settles.
       // Refuse without clearing anything, so the dialog keeps the pasted
       // bearer and a cross-session sign-in cannot race the revocation.
-      if (signOutPendingRef.current) return false;
+      if (signOutPendingRef.current || signingIn.current) return false;
       // Stamp the attempt now, not on success. A logout invoked while this IPC
       // is outstanding makes the result stale whether it resolves or rejects.
       const attempt = ++authEpoch.current;
+      const preserveCommitted = canReadProjection();
+      const priorGeneration = generationRef.current;
+      const priorVerifiedGeneration = lastGeneration.current;
+      if (listFlight.current) listDirty.current = true;
+      signingIn.current = true;
+      publishActionAuthority(null);
+      syncEmptyCreateTarget();
+      const prior = selectionRef.current;
+      if (prior) prior.target = mintSendTarget();
+      setSendTarget(null);
       setFailure(null);
+      const unverified = { status: 0, code: "invalid_hosted_generation",
+        message: "Kelp could not verify the hosted session.", retryable: true };
+      let candidate: HostedGeneration | null = null;
+      let rejected: unknown = unverified;
       try {
-        await bridge.signIn(bearer, "Kelp desktop");
+        candidate = parseHostedGenerationReceipt(await bridge.signIn(bearer, "Kelp desktop"), true);
       } catch (error) {
-        if (authEpoch.current !== attempt) return false;
-        fail(error);
+        rejected = error;
+      }
+      if (authEpoch.current !== attempt) return false;
+      // Compare the receipt (or rejected candidate) against the committed
+      // native session. Another renderer can win while the reply is queued.
+      let check = await readGeneration(attempt);
+      while ((check.generation === undefined || generationRead.current !== check.read) && authEpoch.current === attempt) {
+        check = await readGeneration(attempt);
+      }
+      if (authEpoch.current !== attempt) return false;
+      const verified = check.generation;
+      signingIn.current = false;
+      if (candidate !== null && BigInt(candidate) > 0n && candidate === verified &&
+          (priorVerifiedGeneration === undefined || BigInt(candidate) > BigInt(priorVerifiedGeneration))) {
+        clearHostedProjection(true);
+        generationRef.current = candidate;
+        lastGeneration.current = candidate;
+        explicitLogout.current = false;
+        setSignOutNotice(null);
+        publishActionAuthority({});
+        await refreshThreads();
+        return !isStale(attempt) && generationRef.current === candidate;
+      }
+
+      if (explicitLogout.current) {
+        // A mismatched, malformed or rejected receipt cannot retire the
+        // warning or allow cross-window focus/notice to revive this surface.
+        fail(rejected);
         return false;
       }
-      // Superseded by a newer logout: it wins, and neither the session nor the
-      // old sign-out warning may change. This is not a claim that the new
-      // bearer revoked anything remotely.
-      if (authEpoch.current !== attempt) return false;
-      // Accepted: this session replaces the one the renderer was holding, so a
-      // warning about that session is retired here and the explicit-logout
-      // gate opens for the new session's reads and actions.
-      explicitLogout.current = false;
-      setSignOutNotice(null);
-      await startSession();
-      return true;
+      if (verified !== null && verified !== undefined && preserveCommitted &&
+          verified === priorGeneration && sameGeneration(verified)) {
+        // The candidate's rejection (including 401) is not a 401 from the
+        // still-committed session. Reconcile the selected transcript and
+        // drain dirty navigation metadata before publishing new callbacks.
+        if (prior?.threadId && isCurrent(prior)) {
+          await prior.opening;
+          if (isStale(attempt)) return false;
+          await connect(prior, true);
+          if (listDirty.current) await refreshThreads();
+        } else {
+          if (prior && selectionRef.current === prior) replaceSelection(null);
+          await refreshThreads();
+        }
+        if (!isStale(attempt) && sameGeneration(verified) && phaseRef.current === "ready") {
+          publishActionAuthority({});
+          syncEmptyCreateTarget();
+          fail(rejected, true);
+        }
+        return false;
+      }
+      if (verified === null || verified !== generationRef.current) {
+        clearHostedProjection(verified !== null && verified !== undefined && verified !== lastGeneration.current);
+        if (verified !== null && verified !== undefined) {
+          generationRef.current = verified;
+          lastGeneration.current = verified;
+          publishActionAuthority({});
+          await refreshThreads();
+        } else {
+          fail(unverified);
+        }
+      } else {
+        fail(rejected);
+      }
+      return false;
     },
-    [fail, startSession],
+    [canReadProjection, clearHostedProjection, connect, fail, isCurrent, isStale, publishActionAuthority,
+      readGeneration, refreshThreads, replaceSelection, sameGeneration, syncEmptyCreateTarget],
   );
 
   const signOut = useCallback(async (): Promise<boolean> => {
@@ -429,17 +1060,14 @@ export function useChat() {
     // surface before any receipt exists. The fixed warning is *not* set here;
     // it may only come from the receipt (or from a rejection).
     explicitLogout.current = true;
-    if (activeRef.current) void bridge.closeStream(activeRef.current);
-    activeRef.current = null;
+    listDirty.current = false;
+    signingIn.current = false;
+    publishActionAuthority(null);
+    replaceSelection(null);
     syntheticRef.current.clear();
-    setActiveId(null);
-    setMessages([]);
+    threadsRef.current = [];
     setThreads([]);
-    setStreamState("closed");
-    setBusy(false);
-    setTurnId(null);
-    setTurnStatus(null);
-    setPhase("signed-out");
+    changePhase("signed-out");
     signOutPendingRef.current = true;
     setSignOutPending(true);
 
@@ -472,23 +1100,44 @@ export function useChat() {
         setSignOutPending(false);
       }
     }
-  }, []);
+  }, [changePhase, publishActionAuthority, replaceSelection]);
 
-  const newChat = useCallback(async () => {
-    // Creating a thread mutates server state, so it may not run on a guess,
-    // and not while a deliberate logout is in force.
-    if (!modeRef.current || explicitLogout.current) return;
+  const createChat = useCallback(async () => {
     const attempt = authEpoch.current;
+    // Reserve before POST so a stale Send cannot use the previous selection,
+    // and a late create result cannot replace a newer user selection.
+    const reservation = reserveSelection(null);
     try {
-      const { thread } = await createThread();
-      if (isStale(attempt)) return;
-      await refreshThreads();
-      await openThread(thread.id);
+      const { thread } = await createThread(undefined, reservation.generation);
+      if (explicitLogout.current || !sameGeneration(reservation.generation)) return null;
+      if (!thread?.id) {
+        throw { status: 0, code: "invalid_chat_thread", message: "The new chat could not be opened.", retryable: true };
+      }
+      // A current-account create dirties history even if another selection
+      // superseded its reservation; only opening the new thread is fenced.
+      void refreshThreads(true);
+      if (isStale(attempt) || !isCurrent(reservation)) return null;
+      const next = reserveSelection(thread.id);
+      return await connect(next);
     } catch (error) {
-      if (isStale(attempt)) return;
-      fail(error);
+      if (!generationFailure(error, reservation.generation) && isCurrent(reservation) && !isStale(attempt)) {
+        replaceSelection(null);
+        fail(error);
+      }
+      return null;
     }
-  }, [fail, isStale, openThread, refreshThreads]);
+  }, [connect, fail, generationFailure, isCurrent, isStale, refreshThreads, replaceSelection, reserveSelection, sameGeneration]);
+
+  const newChat = useCallback(() =>
+    canWork() && canUseRenderedActions() ? createChat() : Promise.resolve(null),
+  [canWork, canUseRenderedActions, createChat]);
+
+  const createFromEmpty = useCallback((target: EmptyCreateTarget) => {
+    if (!isCurrentEmptyTarget(target)) return Promise.resolve(null);
+    // createChat reserves synchronously before its first await. The reservation
+    // consumes this capability even if create fails and the surface is empty again.
+    return createChat();
+  }, [createChat, isCurrentEmptyTarget]);
 
   /**
    * Debug scaffolding: fabricate a finished computer card in the open thread.
@@ -501,7 +1150,7 @@ export function useChat() {
     // Computer viewer for them to point at. The explicit-logout gate also
     // refuses them: a deliberate signed-out surface has no open thread.
     if (modeRef.current !== "hosted" || explicitLogout.current) return false;
-    const threadId = activeRef.current;
+    const threadId = selectionRef.current?.threadId;
     if (!threadId) return false;
     injectDebugCard(syntheticRef.current, threadId);
     const remembered = syntheticRef.current.get(threadId) ?? [];
@@ -521,54 +1170,57 @@ export function useChat() {
 
   /** Drop a fabricated card from both the view and the remembered list. */
   const dismissComputerCard = useCallback((callId: string) => {
-    const threadId = activeRef.current;
+    const threadId = selectionRef.current?.threadId;
     if (!threadId) return;
     const synthetic = syntheticRef.current.get(threadId) ?? [];
     setMessages((current) => dismissCardMessage(current, synthetic, callId));
   }, []);
 
-  const send = useCallback(
-    async (text: string) => {
-      if (!modeRef.current || explicitLogout.current) return;
-      const threadId = activeRef.current;
-      const trimmed = text.trim();
-      if (!threadId || !trimmed) return;
-      const attempt = authEpoch.current;
-      try {
-        await sendTurn(threadId, trimmed, clientTurnId());
-      } catch (error) {
-        if (isStale(attempt)) return;
-        fail(error);
-      }
-    },
-    [fail, isStale],
-  );
+  const dispatch = useCallback(async (item: Selection, post: () => Promise<unknown>): Promise<DispatchResult> => {
+    if (!isCurrent(item) || !actionAuthorityRef.current || !item.ready ||
+        item.catchUpThrough !== null || item.busy || item.pending) return "blocked";
+    const attempt = authEpoch.current;
+    // React hasn't necessarily committed the previous Enter/click yet.
+    item.pending = true;
+    setDispatchPending(true);
+    try {
+      await post();
+      // The POST acknowledges delivery, not turn lifecycle. Only a validated
+      // snapshot or SSE lifecycle frame can set busy/turnId.
+      return isCurrent(item) && !isStale(attempt) ? "accepted" : "blocked";
+    } catch (error) {
+      if (!generationFailure(error, item.generation) && isCurrent(item) && !isStale(attempt)) fail(error);
+      return "failed";
+    } finally {
+      item.pending = false;
+      if (selectionRef.current === item) setDispatchPending(false);
+    }
+  }, [fail, generationFailure, isCurrent, isStale]);
+
+  const send = useCallback(async (target: SendTarget | null, text: string): Promise<DispatchResult> => {
+    const item = selectionRef.current;
+    const threadId = item?.threadId;
+    const trimmed = text.trim();
+    if (!threadId || !trimmed || item.target !== target) return "blocked";
+    return dispatch(item, () => sendTurn(threadId, trimmed, clientTurnId(), item.generation));
+  }, [dispatch]);
 
   const stop = useCallback(async () => {
-    if (!modeRef.current || explicitLogout.current || !turnId) return;
+    if (!canUseRenderedActions() || !selection || !isCurrent(selection) || !turnId ||
+        selection.turnId !== turnId || !selection.busy || selection.catchUpThrough !== null) return;
     const attempt = authEpoch.current;
     try {
-      await stopTurn(turnId);
+      await stopTurn(turnId, selection.generation);
     } catch (error) {
-      if (isStale(attempt)) return;
-      fail(error);
+      if (!generationFailure(error, selection.generation) &&
+          !isStale(attempt) && isCurrent(selection) && selection.turnId === turnId) fail(error);
     }
-  }, [fail, isStale, turnId]);
+  }, [canUseRenderedActions, fail, generationFailure, isCurrent, isStale, selection, turnId]);
 
   const retry = useCallback(async () => {
-    if (!modeRef.current || explicitLogout.current || !turnId) return;
-    const attempt = authEpoch.current;
-    try {
-      const { turn_id } = await retryTurn(turnId);
-      if (isStale(attempt)) return;
-      setTurnId(turn_id);
-      setBusy(true);
-      setTurnStatus(null);
-    } catch (error) {
-      if (isStale(attempt)) return;
-      fail(error);
-    }
-  }, [fail, isStale, turnId]);
+    if (!canUseRenderedActions() || !selection || !turnId || selection.turnId !== turnId) return;
+    return dispatch(selection, () => retryTurn(turnId, selection.generation));
+  }, [canUseRenderedActions, dispatch, selection, turnId]);
 
   const decide = useCallback(
     async (approvalId: string, decision: "approve" | "deny", note?: string) => {
@@ -576,18 +1228,20 @@ export function useChat() {
       // so deciding one from a stale card must not reach the bridge. The
       // explicit-logout gate also refuses them: the card belongs to a session
       // the owner deliberately left.
-      if (modeRef.current !== "hosted" || explicitLogout.current) return;
+      if (modeRef.current !== "hosted" || !selection?.threadId ||
+          !isCurrent(selection) || !canUseRenderedActions() || selection.catchUpThrough !== null) return;
       const attempt = authEpoch.current;
       try {
-        await decideApproval(approvalId, decision, note);
+        await decideApproval(approvalId, decision, note, selection.generation);
       } catch (error) {
-        if (isStale(attempt)) return;
+        if (generationFailure(error, selection.generation) || isStale(attempt) || !isCurrent(selection)) return;
         fail(error);
       }
     },
-    [fail, isStale],
+    [canUseRenderedActions, fail, generationFailure, isCurrent, isStale, selection],
   );
 
+  const activeId = selection?.threadId ?? null;
   return {
     phase,
     mode,
@@ -596,14 +1250,24 @@ export function useChat() {
     signOutPending,
     threads,
     activeId,
+    creating: Boolean(selection && !activeId),
+    emptyCreateTarget,
+    isCurrentEmptyTarget,
+    createFromEmpty,
+    actionsBlocked: actionAuthority === null,
+    sendTarget,
+    dispatchPending,
+    isCurrentTarget,
     activeThread: threads.find((thread) => thread.id === activeId) ?? null,
     messages,
     streamState,
+    needsReconnect: Boolean(activeId && !sendTarget && (streamState === "error" || streamState === "closed")),
     busy,
+    lifecyclePending,
     turnId,
     turnStatus,
     lastMessageText: (message: Message) => messageText(message),
-    startSession,
+    startSession: () => canRecoverRender() ? startSession() : Promise.resolve(false),
     signIn,
     signOut,
     newChat,
@@ -612,8 +1276,50 @@ export function useChat() {
     stop,
     retry,
     decide,
-    refreshThreads,
+    refreshThreads: (invalidated?: boolean) => canRecoverRender() ? refreshThreads(invalidated) : Promise.resolve(false),
+    recover,
+    recoverOnFocus: recoverCurrent,
     injectComputerCard,
     dismissComputerCard,
   };
+}
+
+// An acknowledgement owns only the draft revision and selection submitted,
+// never later typing (even a change back to identical text) or another chat.
+export function useChatDraft({ send, isCurrentTarget, createFromEmpty, isCurrentEmptyTarget }: Pick<
+  ReturnType<typeof useChat>, "send" | "isCurrentTarget" | "createFromEmpty" | "isCurrentEmptyTarget"
+>) {
+  const [draft, setDraftState] = useState({ text: "" });
+  const draftRef = useRef(draft);
+  const submitting = useRef<{ target: SendTarget | null; emptyTarget: EmptyCreateTarget | null } | null>(null);
+  const setDraft = (text: string) => {
+    const next = { text };
+    draftRef.current = next;
+    setDraftState(next);
+  };
+  const submitDraft = async (
+    target: SendTarget | null,
+    emptyTarget: EmptyCreateTarget | null = null,
+  ) => {
+    const prior = submitting.current;
+    if (draftRef.current !== draft || !draft.text.trim() ||
+        (target ? !isCurrentTarget(target) : !isCurrentEmptyTarget(emptyTarget)) ||
+        (prior && (target ? prior.target === target : prior.emptyTarget === emptyTarget))) return;
+    const flight = { target, emptyTarget };
+    submitting.current = flight;
+    try {
+      // The empty overlay submission uses only its own creation result.
+      // Never read an ambient/current target after the await.
+      const selected = target ?? (emptyTarget && await createFromEmpty(emptyTarget));
+      if (!selected || submitting.current !== flight) return;
+      flight.target = selected;
+      if (await send(selected, draft.text) === "accepted" && submitting.current === flight &&
+          draftRef.current === draft && isCurrentTarget(selected)) {
+        setDraft("");
+      }
+    } finally {
+      if (submitting.current === flight) submitting.current = null;
+    }
+  };
+  return { draft: draft.text, setDraft, submitDraft };
 }

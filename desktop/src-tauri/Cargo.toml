@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [build-dependencies]
+ring = { version = "=0.17.14", optional = true }
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -18,14 +19,58 @@ tokio = { version = "1", features = ["time", "sync", "macros"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 libc = { version = "0.2", optional = true }
+# Same pinned CSPRNG the reviewed path crates use. Declared again here as a
+# normal qualification-only dependency because the support module mints
+# identifiers and the per-launch provider secret at runtime; the optional
+# build-dependency of the same name stays enabled by the same feature flag.
+ring = { version = "=0.17.14", optional = true }
+qualification-attempt = { path = "qualification/attempt", optional = true }
+qualification-token-profile = { path = "qualification/token", optional = true }
 sha2 = { version = "0.10", optional = true }
+zeroize = { version = "=1.9.1", optional = true, default-features = false, features = ["alloc"] }
+# Reviewed qualification-only edges. All three exact versions are already in
+# Cargo.lock; `subtle` is the vetted constant-time comparison used by the
+# support secret, and `base64`/`httparse` are required by the frozen issuer
+# wire parser and the later loopback ingress parser respectively.
+base64 = { version = "=0.22.1", optional = true }
+httparse = { version = "=1.10.1", optional = true }
+subtle = { version = "=2.6.1", optional = true, default-features = false }
+# Optional GIO edge for the one native default-browser hand-off in the reviewed
+# qualification browser module. The exact version is already in Cargo.lock; it
+# is enabled only by `local-qualification` and compiled only on this target.
+gio = { version = "=0.18.4", optional = true }
+# The same pinned GTK edge the WebKitGTK child already links against. The
+# qualification publisher needs the `WidgetExt` trait to set the hidden pet
+# webview's size request before window effects run. Exact version and no extra
+# features; enabled only by `local-qualification` on this target.
+gtk = { version = "=0.18.2", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 libc = "0.2"
 sha2 = "0.10"
+# The reviewed qualification async tests use `#[tokio::test(start_paused = true)]`;
+# `test-util` supplies the paused clock. Test-only, matching the documented
+# offline research launcher's dev-dependency edge.
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 local-dev = []
+local-qualification = [
+    "dep:base64",
+    "dep:gio",
+    "dep:gtk",
+    "dep:httparse",
+    "dep:qualification-attempt",
+    "dep:qualification-token-profile",
+    "dep:ring",
+    "dep:subtle",
+    "dep:zeroize",
+    # Qualification-only Tokio edges for the loopback bridge that will drive
+    # the reviewed async transports; the default build keeps its narrower set.
+    "tokio/io-util",
+    "tokio/net",
+    "tokio/rt",
+]
 bundled-runtime = ["dep:libc", "dep:sha2"]

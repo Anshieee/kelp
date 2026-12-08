@@ -1,0 +1,18 @@
+[package]
+name = "qualification-attempt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone offline single-use OIDC authorization-attempt proof for the local qualification callback (research slice, not product code)"
+
+# Pinned to the exact versions already present in the product
+# desktop/src-tauri/Cargo.lock and in the local offline crate cache.
+[dependencies]
+base64 = "=0.22.1"
+ring = "=0.17.14"
+subtle = "=2.6.1"
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+
+[lib]
+name = "qualification_attempt"
+path = "src/lib.rs"

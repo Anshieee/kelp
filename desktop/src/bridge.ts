@@ -39,6 +39,25 @@ export function parseBackendMode(value: unknown): BackendMode | null {
   return value === "hosted" || value === "local" ? value : null;
 }
 
+declare const hostedGenerationBrand: unique symbol;
+export type HostedGeneration = string & { readonly [hostedGenerationBrand]: true };
+
+export function parseHostedGeneration(value: unknown): HostedGeneration | null {
+  return typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value) &&
+    (value.length < 20 || value <= "18446744073709551615") ? value as HostedGeneration : null;
+}
+
+export function parseHostedGenerationReceipt(value: unknown, signIn = false): HostedGeneration | null {
+  if (typeof value !== "object" || !value || Array.isArray(value)) return null;
+  const receipt = value as Record<string, unknown>;
+  if (Object.keys(receipt).length !== (signIn ? 2 : 1) || !Object.hasOwn(receipt, "generation") ||
+      (signIn && (!Object.hasOwn(receipt, "ok") || receipt.ok !== true))) return null;
+  return parseHostedGeneration(receipt.generation);
+}
+
+const generationArg = (expectedGeneration?: HostedGeneration) =>
+  expectedGeneration === undefined ? {} : { expectedGeneration };
+
 /**
  * The Hosted sign-out receipt. Rust invalidates its local session and drains
  * every stream before it makes one best-effort `DELETE /api/auth/session`, so
@@ -155,6 +174,7 @@ export interface Snapshot {
 
 export interface ChatEvent {
   threadId: string;
+  sessionGeneration?: unknown;
   id: string | null;
   event: string | null;
   data: Record<string, unknown>;
@@ -162,6 +182,7 @@ export interface ChatEvent {
 
 export interface StreamState {
   threadId: string;
+  sessionGeneration?: unknown;
   state: "open" | "closed" | "error";
   message?: string;
   status?: number;
@@ -178,21 +199,23 @@ export const bridge = {
   // local URL/port and any credential stay inside the Rust sidecar.
   backendMode: () => call<unknown>("bridge_backend"),
 
+  hostedSessionGeneration: () => call<unknown>("bridge_hosted_session_generation"),
+
   serverUrl: () => call<string>("bridge_server_url"),
 
   signIn: (bearer: string, deviceLabel: string) =>
-    call<{ ok: boolean }>("bridge_sign_in", { bearer, deviceLabel }),
+    call<unknown>("bridge_sign_in", { bearer, deviceLabel }),
 
   signOut: () => call<unknown>("bridge_sign_out"),
 
-  api: <T>(method: string, path: string, body?: unknown) =>
-    call<T>("bridge_api", { method, path, body }),
+  api: <T>(method: string, path: string, body?: unknown, generation?: HostedGeneration) =>
+    call<T>("bridge_api", { method, path, body, ...generationArg(generation) }),
 
-  openStream: (threadId: string, after: number) =>
-    call<void>("bridge_open_stream", { threadId, after }),
+  openStream: (threadId: string, after: number, generation?: HostedGeneration) =>
+    call<void>("bridge_open_stream", { threadId, after, ...generationArg(generation) }),
 
-  closeStream: (threadId: string) =>
-    call<void>("bridge_close_stream", { threadId }),
+  closeStream: (threadId: string, generation?: HostedGeneration) =>
+    call<void>("bridge_close_stream", { threadId, ...generationArg(generation) }),
 };
 
 /** Concatenate the text blocks of a message. Tool and attachment blocks are
@@ -204,36 +227,38 @@ export function messageText(message: Message): string {
     .join("");
 }
 
-export async function listThreads(limit = 50): Promise<Thread[]> {
+export async function listThreads(limit = 50, generation?: HostedGeneration): Promise<Thread[]> {
   const data = await bridge.api<{ threads: Thread[] }>(
     "GET",
     `/api/threads?limit=${limit}`,
+    undefined, generation,
   );
   return data.threads ?? [];
 }
 
-export function createThread(title?: string): Promise<{ thread: Thread }> {
-  return bridge.api("POST", "/api/threads", title ? { title } : {});
+export function createThread(title?: string, generation?: HostedGeneration): Promise<{ thread: Thread }> {
+  return bridge.api("POST", "/api/threads", title ? { title } : {}, generation);
 }
 
-export function getThread(threadId: string): Promise<Snapshot> {
-  return bridge.api("GET", `/api/threads/${threadId}`);
+export function getThread(threadId: string, generation?: HostedGeneration): Promise<Snapshot> {
+  return bridge.api("GET", `/api/threads/${threadId}`, undefined, generation);
 }
 
-export function sendTurn(threadId: string, text: string, clientTurnId: string) {
+export function sendTurn(threadId: string, text: string, clientTurnId: string, generation?: HostedGeneration) {
   return bridge.api<{ turn_id: string }>(
     "POST",
     `/api/threads/${threadId}/turns`,
     { client_turn_id: clientTurnId, text },
+    generation,
   );
 }
 
-export function stopTurn(turnId: string) {
-  return bridge.api("POST", `/api/turns/${turnId}/stop`);
+export function stopTurn(turnId: string, generation?: HostedGeneration) {
+  return bridge.api("POST", `/api/turns/${turnId}/stop`, undefined, generation);
 }
 
-export function retryTurn(turnId: string) {
-  return bridge.api<{ turn_id: string }>("POST", `/api/turns/${turnId}/retry`);
+export function retryTurn(turnId: string, generation?: HostedGeneration) {
+  return bridge.api<{ turn_id: string }>("POST", `/api/turns/${turnId}/retry`, undefined, generation);
 }
 
 /** One-tap decision. Server enforces single-use, TTL, and idempotent replay. */
@@ -241,9 +266,10 @@ export function decideApproval(
   approvalId: string,
   decision: "approve" | "deny",
   note?: string,
+  generation?: HostedGeneration,
 ) {
   return bridge.api("POST", `/api/approvals/${approvalId}/decision`, {
     decision,
     ...(note ? { note } : {}),
-  });
+  }, generation);
 }

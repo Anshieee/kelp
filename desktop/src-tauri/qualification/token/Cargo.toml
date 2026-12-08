@@ -1,0 +1,20 @@
+[package]
+name = "qualification-token-profile"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone offline RS256 verifier for the local qualification token profile (research slice, not product code)"
+
+# Pinned to the exact versions already present in the product
+# desktop/src-tauri/Cargo.lock and in the local offline crate cache.
+[dependencies]
+base64 = "=0.22.1"
+ring = "=0.17.14"
+serde = { version = "=1.0.229", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+subtle = { version = "=2.6.1", default-features = false }
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+
+[lib]
+name = "qualification_token_profile"
+path = "src/lib.rs"

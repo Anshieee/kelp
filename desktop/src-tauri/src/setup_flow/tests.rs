@@ -875,6 +875,208 @@ fn save_failure_after_a_successful_start_drops_the_guarded_session_and_returns_s
     assert_eq!(state_bytes(&config), None);
 }
 
+// ---------------------------------------------------------------------------
+// Guarded prepare/save/arm ordering
+// ---------------------------------------------------------------------------
+
+/// The observed ordering of one `run_guarded` decision.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Verify,
+    Prepare,
+    Gate,
+    Arm,
+}
+
+#[test]
+fn first_marker_write_happens_after_the_gate_and_before_arm() {
+    let temp = TempDir::new("guarded order");
+    let config = temp.config();
+    let events = RefCell::new(Vec::new());
+    let drops = Rc::new(Cell::new(0));
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_A);
+
+    let outcome = flow.run_guarded(
+        SetupAction::ChooseLocal,
+        || {
+            events.borrow_mut().push(Step::Verify);
+            Ok(PathBuf::from(VERIFIED))
+        },
+        |runtime| {
+            events.borrow_mut().push(Step::Prepare);
+            assert_eq!(runtime, PathBuf::from(VERIFIED));
+            Ok(Guarded {
+                drops: Rc::clone(&drops),
+            })
+        },
+        |_prepared| {
+            events.borrow_mut().push(Step::Gate);
+            assert_eq!(
+                state_bytes(&config),
+                None,
+                "the marker must not exist before the authorization gate"
+            );
+            Ok(())
+        },
+        |prepared| {
+            events.borrow_mut().push(Step::Arm);
+            assert!(
+                state_bytes(&config).is_some(),
+                "the marker must be written before arm"
+            );
+            Ok(prepared)
+        },
+    );
+
+    assert!(matches!(outcome, SetupOutcome::Local(_)));
+    assert_eq!(
+        *events.borrow(),
+        [Step::Verify, Step::Prepare, Step::Gate, Step::Arm]
+    );
+    assert_eq!(drops.get(), 0, "the armed value must be returned");
+    drop(outcome);
+    assert_eq!(drops.get(), 1);
+    drop(flow);
+    assert_eq!(
+        read_saved(&config),
+        Some(SavedLocal {
+            manifest_sha256: DIGEST_A.to_string()
+        })
+    );
+}
+
+#[test]
+fn gate_refusal_writes_no_marker_and_never_arms() {
+    let temp = TempDir::new("guarded gate refusal");
+    let config = temp.config();
+    let drops = Rc::new(Cell::new(0));
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_A);
+
+    let outcome = flow.run_guarded(
+        SetupAction::ChooseLocal,
+        || Ok(PathBuf::from(VERIFIED)),
+        |_| -> Result<Guarded, SetupStatus> {
+            Ok(Guarded {
+                drops: Rc::clone(&drops),
+            })
+        },
+        |_: &Guarded| -> Result<(), SetupStatus> { Err(SetupStatus::StartFailed) },
+        |_| -> Result<Guarded, SetupStatus> { panic!("a refused gate must never arm") },
+    );
+
+    assert_status(outcome, SetupStatus::StartFailed);
+    assert_eq!(drops.get(), 1, "the prepared value must be dropped unarmed");
+    assert_eq!(state_bytes(&config), None);
+}
+
+#[test]
+fn save_failure_never_arms_and_drops_the_prepared_value() {
+    let temp = TempDir::new("guarded save failure");
+    let config = temp.config();
+    break_saves(&config);
+    let drops = Rc::new(Cell::new(0));
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_A);
+
+    let outcome = flow.run_guarded(
+        SetupAction::ChooseLocal,
+        || Ok(PathBuf::from(VERIFIED)),
+        |_| {
+            Ok(Guarded {
+                drops: Rc::clone(&drops),
+            })
+        },
+        |_| Ok(()),
+        |_| -> Result<Guarded, SetupStatus> { panic!("a failed save must never arm") },
+    );
+
+    assert_status(outcome, SetupStatus::SaveFailed);
+    assert_eq!(
+        drops.get(),
+        1,
+        "the prepared value must be dropped before any bridge exists"
+    );
+    assert_eq!(state_bytes(&config), None);
+}
+
+#[test]
+fn arm_failure_returns_the_bounded_status_and_drops_the_prepared_value() {
+    let temp = TempDir::new("guarded arm failure");
+    let config = temp.config();
+    let drops = Rc::new(Cell::new(0));
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_A);
+
+    let outcome = flow.run_guarded(
+        SetupAction::ChooseLocal,
+        || Ok(PathBuf::from(VERIFIED)),
+        |_| -> Result<Guarded, SetupStatus> {
+            Ok(Guarded {
+                drops: Rc::clone(&drops),
+            })
+        },
+        |_: &Guarded| -> Result<(), SetupStatus> { Ok(()) },
+        |_| -> Result<Guarded, SetupStatus> { Err(SetupStatus::StartFailed) },
+    );
+
+    assert_status(outcome, SetupStatus::StartFailed);
+    assert_eq!(
+        drops.get(),
+        1,
+        "arm failure must consume the prepared value, not leak it"
+    );
+    // The first marker write is intentionally durable before arm: a later
+    // Retry reads it as intent and runs a fresh guarded start.
+    drop(flow);
+    assert_eq!(
+        read_saved(&config),
+        Some(SavedLocal {
+            manifest_sha256: DIGEST_A.to_string()
+        })
+    );
+}
+
+#[test]
+fn an_already_saved_matching_marker_skips_the_gate_and_the_rewrite() {
+    let temp = TempDir::new("guarded saved");
+    let config = temp.config();
+    remember(&config, DIGEST_B);
+    let before = state_bytes(&config);
+    let inode = state_inode(&config);
+    let events = RefCell::new(Vec::new());
+    let drops = Rc::new(Cell::new(0));
+    let mut flow = SetupFlow::new(config.clone(), DIGEST_B);
+
+    let outcome = flow.run_guarded(
+        SetupAction::Inspect,
+        || Ok(PathBuf::from(VERIFIED)),
+        |_| {
+            events.borrow_mut().push(Step::Prepare);
+            Ok(Guarded {
+                drops: Rc::clone(&drops),
+            })
+        },
+        |_| -> Result<(), SetupStatus> {
+            panic!("a saved marker must not invoke the first-write gate")
+        },
+        |prepared| {
+            events.borrow_mut().push(Step::Arm);
+            Ok(prepared)
+        },
+    );
+
+    assert!(matches!(outcome, SetupOutcome::Local(_)));
+    assert_eq!(*events.borrow(), [Step::Prepare, Step::Arm]);
+    assert_eq!(drops.get(), 0);
+    drop(outcome);
+    assert_eq!(drops.get(), 1);
+    drop(flow);
+    assert_eq!(state_bytes(&config), before);
+    assert_eq!(
+        state_inode(&config),
+        inode,
+        "a saved matching marker must never be rewritten by a guarded run"
+    );
+}
+
 #[test]
 fn status_serializes_to_the_documented_snake_case_wire_values() {
     let cases = [

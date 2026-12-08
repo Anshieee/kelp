@@ -12,13 +12,13 @@
 //! Two locks are shared by every path: the Hosted committed-session lock
 //! (`HostedBridge::session`) and the stream registry
 //! (`StreamRegistry::current`). They are always taken in that order — session
-//! first, registry second — and neither is held across an `.await`. The auth
-//! epoch lives inside the guarded session, so claiming an attempt, publishing
-//! one, and signing out are all ordered by that one lock. Pairing the committed
-//! client snapshot with stream registration under the session lock is what
-//! makes a sign-in or sign-out transition total: a registration that started
-//! before the transition is drained by it, and a registration that starts
-//! afterwards observes the new committed identity and is not cancelled.
+//! first, registry second — and neither is held across an `.await`. The
+//! sign-in attempt epoch orders competing publications. A separate committed
+//! generation changes only when sign-in or sign-out swaps the client and
+//! drains the stream registry. A Hosted WebView presents that generation on
+//! each REST/open/close invoke, and the native session lock orders validation
+//! and admission against transitions. A stale WebView cannot use the new
+//! client or replace or cancel a stream registered under the new generation.
 //!
 //! The bearer is used once, in `bridge_sign_in`. Nothing else carries it.
 
@@ -187,11 +187,28 @@ impl ApiError {
         }
     }
 
+    fn hosted_generation_required() -> Self {
+        Self {
+            status: 400,
+            code: "hosted_generation_required".into(),
+            message: "A hosted session generation is required.".into(),
+            retryable: false,
+        }
+    }
+
+    fn hosted_session_changed() -> Self {
+        Self {
+            status: 409,
+            code: "hosted_session_changed".into(),
+            message: "The hosted session changed.".into(),
+            retryable: false,
+        }
+    }
+
     /// The native session cannot be read, advanced, or replaced: its lock is
-    /// poisoned, or the replacement client for a transition could not be
-    /// built. Nothing was swapped, drained, or sent: this is a refusal, never
-    /// a receipt. Fixed text; no lock, builder, or panic detail, and neither
-    /// cause can be recovered in this process, so it is not retryable.
+    /// poisoned, a counter is exhausted, or a replacement client could not
+    /// be built. Fixed local refusal, never a receipt: the identity was not
+    /// swapped and no remote revocation was sent.
     fn hosted_session_unavailable() -> Self {
         Self {
             status: 500,
@@ -201,7 +218,7 @@ impl ApiError {
         }
     }
 
-    /// The stream registry cannot accept a registration because its lock is
+    /// The stream registry cannot admit an open or close because its lock is
     /// poisoned. A fixed local refusal raised before a request is built or a
     /// task is spawned — never a transport error, and not retryable: the
     /// registry stays poisoned for the life of the process.
@@ -209,7 +226,7 @@ impl ApiError {
         Self {
             status: 500,
             code: "stream_registry_unavailable".into(),
-            message: "The desktop could not open a live stream.".into(),
+            message: "The desktop could not reach its live streams.".into(),
             retryable: false,
         }
     }
@@ -316,6 +333,33 @@ fn is_id_segment(segment: &str) -> bool {
         && segment
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The optional invoke argument preserves Local's wire contract. Hosted uses
+/// `Value` so wrong JSON types also get the same structured native refusal.
+fn parse_expected_generation(value: Option<&Value>) -> Result<u64, ApiError> {
+    let text = value
+        .and_then(Value::as_str)
+        .ok_or_else(ApiError::hosted_generation_required)?;
+    if text.is_empty()
+        || text.len() > 20
+        || (text.len() > 1 && text.starts_with('0'))
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ApiError::hosted_generation_required());
+    }
+    text.parse()
+        .map_err(|_| ApiError::hosted_generation_required())
+}
+
+const HOSTED_SESSION_CHANGED_EVENT: &str = "bridge-hosted-session-changed";
+
+fn generation_payload(generation: u64) -> Value {
+    json!({ "generation": generation.to_string() })
+}
+
+fn sign_in_payload(generation: u64) -> Value {
+    json!({ "ok": true, "generation": generation.to_string() })
 }
 
 /// Percent-encode a path segment per RFC 3986, leaving unreserved bytes alone.
@@ -461,15 +505,18 @@ fn validate_sign_in_response(
 /// receive the server's 401. `csrf` is `Some` only after a fully validated
 /// sign-in; it is the exact readable cookie value the jar accepted.
 ///
-/// `epoch` is the monotonic auth epoch. It is part of this guarded value — not
-/// a sibling atomic — so every read and every advance is ordered by the same
-/// lock as the client/CSRF swap. A sign-in completion can only observe a stale
-/// epoch while it holds the lock that would perform its swap, and a sign-out
-/// advances the epoch and clears the identity in one critical section.
+/// `epoch` is the monotonic sign-in attempt epoch. Every read and advance is
+/// ordered by the same lock as the client/CSRF swap. A sign-in completion can
+/// only observe a stale epoch while it holds the lock that would perform its
+/// swap, and a sign-out advances the epoch and clears the identity in one
+/// critical section.
+/// `generation` changes only with a committed client swap and stream drain;
+/// renderers use it to present the identity under which they chose an action.
 struct HostedSession {
     client: reqwest::Client,
     csrf: Option<String>,
     epoch: u64,
+    generation: u64,
 }
 
 /// The hosted backend's mutable session state. Kept intact for the default
@@ -502,6 +549,17 @@ enum Backend {
 struct StreamRegistration {
     generation: u64,
     cancel: tokio::sync::watch::Sender<bool>,
+}
+
+/// An admitted Hosted stream. Session generation is wire metadata, separate
+/// from the registry token that guards ownership of the thread subscription.
+#[derive(Debug)]
+struct HostedStream {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    registration: u64,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    session_generation: u64,
 }
 
 /// Generation-checked stream ownership shared by the Hosted and Local
@@ -596,13 +654,16 @@ impl StreamRegistry {
     }
 
     /// Signal the current stream without removing it: its own terminal path
-    /// emits `closed` and cleans up.
-    fn cancel_current(&self, thread_id: &str) {
-        if let Ok(current) = self.current.lock() {
-            if let Some(entry) = current.get(thread_id) {
-                let _ = entry.cancel.send(true);
-            }
+    /// emits `closed` and cleans up. Returns false only if the registry is
+    /// poisoned; a close of a missing thread is an ordinary no-op.
+    fn cancel_current(&self, thread_id: &str) -> bool {
+        let Ok(current) = self.current.lock() else {
+            return false;
+        };
+        if let Some(entry) = current.get(thread_id) {
+            let _ = entry.cancel.send(true);
         }
+        true
     }
 
     /// Shutdown path: drain everything and cancel. Drained receivers no longer
@@ -675,6 +736,7 @@ impl HostedBridge {
                 client: Self::client(),
                 csrf: None,
                 epoch: 0,
+                generation: 0,
             }),
         }
     }
@@ -687,6 +749,7 @@ impl HostedBridge {
                 client: Self::client(),
                 csrf: None,
                 epoch: 0,
+                generation: 0,
             }),
         }
     }
@@ -731,6 +794,27 @@ impl HostedBridge {
             .ok_or_else(ApiError::hosted_unconfigured)
     }
 
+    fn lock_session(&self) -> Result<std::sync::MutexGuard<'_, HostedSession>, ApiError> {
+        self.session
+            .lock()
+            .map_err(|_| ApiError::hosted_session_unavailable())
+    }
+
+    fn generation(&self) -> Result<u64, ApiError> {
+        Ok(self.lock_session()?.generation)
+    }
+
+    fn session_for_generation(
+        &self,
+        expected: u64,
+    ) -> Result<std::sync::MutexGuard<'_, HostedSession>, ApiError> {
+        let session = self.lock_session()?;
+        if session.generation != expected {
+            return Err(ApiError::hosted_session_changed());
+        }
+        Ok(session)
+    }
+
     /// Snapshot the committed request identity. Cloning a `reqwest::Client`
     /// shares its jar; holding the lock only for the clone keeps a slow
     /// request from blocking a concurrent sign-in or sign-out.
@@ -740,16 +824,13 @@ impl HostedBridge {
     /// unsigned client that would silently hit the server without its session.
     /// A healthy but unsigned bridge still returns `(client, None)`, which is
     /// the unchanged "no CSRF header" behaviour.
-    fn snapshot(&self) -> Result<(reqwest::Client, Option<String>), ApiError> {
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| ApiError::hosted_session_unavailable())?;
+    fn snapshot(&self, expected: u64) -> Result<(reqwest::Client, Option<String>), ApiError> {
+        let session = self.session_for_generation(expected)?;
         Ok((session.client.clone(), session.csrf.clone()))
     }
 
-    /// Snapshot the committed client and register this thread's stream in one
-    /// critical section.
+    /// Check renderer authority, snapshot the committed client and register
+    /// this thread's stream in one critical section.
     ///
     /// Lock order is Hosted session then stream registry — the same order used
     /// by [`Self::commit_session`] and [`Self::take_session_for_sign_out`].
@@ -760,35 +841,50 @@ impl HostedBridge {
     /// the new committed identity). No lock is held across an `.await`; the
     /// caller spawns the request after this returns.
     ///
-    /// Both refusals are fixed and local, raised before the command spawns a
-    /// task or builds a URL: a poisoned session lock is `session_unavailable`,
-    /// and a poisoned registry (Hosted has no closed flag, so `start` can only
-    /// refuse for that reason) is `stream_registry_unavailable`. Neither is a
-    /// transport error and neither is retryable.
+    /// A stale or poisoned session is refused before building a URL or
+    /// touching the registry. An unusable registry refuses before spawning a
+    /// task or constructing a request.
     fn register_stream(
         &self,
         streams: &StreamRegistry,
         thread_id: &str,
-    ) -> Result<
-        (
-            reqwest::Client,
-            Option<String>,
-            u64,
-            tokio::sync::watch::Receiver<bool>,
-        ),
-        ApiError,
-    > {
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| ApiError::hosted_session_unavailable())?;
-        let client = session.client.clone();
-        let csrf = session.csrf.clone();
-        let started = streams.start(thread_id, None);
-        drop(session);
-        let (generation, cancel) =
-            started.ok_or_else(ApiError::hosted_stream_registry_unavailable)?;
-        Ok((client, csrf, generation, cancel))
+        after: u64,
+        expected: u64,
+    ) -> Result<HostedStream, ApiError> {
+        let session = self.session_for_generation(expected)?;
+        let url = self
+            .origin()?
+            .url_for(&format!(
+                "/api/threads/{}/stream?after={}",
+                encode_path_segment(thread_id),
+                after
+            ))
+            .ok_or_else(ApiError::hosted_unconfigured)?;
+        let (registration, cancel_rx) = streams
+            .start(thread_id, None)
+            .ok_or_else(ApiError::hosted_stream_registry_unavailable)?;
+        Ok(HostedStream {
+            client: session.client.clone(),
+            url,
+            registration,
+            cancel_rx,
+            session_generation: session.generation,
+        })
+    }
+
+    fn close_stream(
+        &self,
+        streams: &StreamRegistry,
+        thread_id: &str,
+        expected: u64,
+    ) -> Result<(), ApiError> {
+        // Keep the session guard through cancellation, in session→registry
+        // order. A close admitted by the old session cannot signal a new one.
+        let _session = self.session_for_generation(expected)?;
+        if !streams.cancel_current(thread_id) {
+            return Err(ApiError::hosted_stream_registry_unavailable());
+        }
+        Ok(())
     }
 
     /// Start a sign-in attempt and return its epoch.
@@ -798,11 +894,14 @@ impl HostedBridge {
     /// lock. A poisoned session lock cannot produce a usable epoch: the
     /// returned error is a fixed refusal, and the caller sends no request.
     fn begin_attempt(&self) -> Result<u64, ApiError> {
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| ApiError::hosted_session_unavailable())?;
-        session.epoch = session.epoch.wrapping_add(1);
+        let mut session = self.lock_session()?;
+        if session.generation == u64::MAX {
+            return Err(ApiError::hosted_session_unavailable());
+        }
+        session.epoch = session
+            .epoch
+            .checked_add(1)
+            .ok_or_else(ApiError::hosted_session_unavailable)?;
         Ok(session.epoch)
     }
 
@@ -827,15 +926,20 @@ impl HostedBridge {
         attempt: u64,
         client: reqwest::Client,
         csrf: String,
-    ) -> Result<(), CommitError> {
+    ) -> Result<u64, CommitError> {
         let mut session = self.session.lock().map_err(|_| CommitError::Unavailable)?;
         if session.epoch != attempt {
             return Err(CommitError::Stale);
         }
+        let generation = session
+            .generation
+            .checked_add(1)
+            .ok_or(CommitError::Unavailable)?;
         session.client = client;
         session.csrf = Some(csrf);
+        session.generation = generation;
         streams.cancel_all();
-        Ok(())
+        Ok(generation)
     }
 
     /// Validate one sign-in completion against its candidate jar and publish
@@ -853,7 +957,7 @@ impl HostedBridge {
         app_url: &reqwest::Url,
         status: u16,
         value: &Value,
-    ) -> Result<(), ApiError> {
+    ) -> Result<u64, ApiError> {
         let (_session, csrf) = accepted_session_cookies(jar, sign_in_url, app_url)?;
         validate_sign_in_response(status, value, &csrf)?;
         self.commit_session(streams, attempt, client, csrf)
@@ -884,19 +988,22 @@ impl HostedBridge {
     fn take_session_for_sign_out(
         &self,
         streams: &StreamRegistry,
-    ) -> Result<Option<(reqwest::Client, String)>, ApiError> {
+    ) -> Result<ClearedHostedSession, ClearError> {
         // Build the replacement client before the critical section: a builder
         // failure is then a fixed refusal taken without holding the lock (and
         // without a panic under it), and the lock is only held for the swap and
         // drain.
-        let fresh = Self::try_client_with_jar(Arc::new(Jar::default()))?;
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| ApiError::hosted_session_unavailable())?;
-        // Advance before the transition so a completion that is still in
-        // flight can never publish into the slot this call is about to clear.
-        session.epoch = session.epoch.wrapping_add(1);
+        let fresh = Self::try_client_with_jar(Arc::new(Jar::default()))
+            .map_err(|_| ClearError::Unavailable)?;
+        let mut session = self.lock_session().map_err(|_| ClearError::Unavailable)?;
+        // Check both counters before changing either or draining anything.
+        let epoch = session.epoch.checked_add(1).ok_or(ClearError::Exhausted)?;
+        let generation = session
+            .generation
+            .checked_add(1)
+            .ok_or(ClearError::Exhausted)?;
+        session.epoch = epoch;
+        session.generation = generation;
         // Replace the jar even when the slot already looks unsigned: the
         // sign-out contract is that no client from before this call survives,
         // and the fresh client is what a later sign-in replaces atomically.
@@ -906,7 +1013,10 @@ impl HostedBridge {
         // either completed before this point (and is cancelled) or blocks until
         // the fresh client is visible.
         streams.cancel_all();
-        Ok(csrf.map(|csrf| (client, csrf)))
+        Ok(ClearedHostedSession {
+            generation,
+            revocation: csrf.map(|csrf| (client, csrf)),
+        })
     }
 }
 
@@ -916,8 +1026,23 @@ impl HostedBridge {
 enum CommitError {
     /// A newer attempt or a sign-out advanced the guarded epoch first.
     Stale,
-    /// The session lock is poisoned, so the epoch could not even be read.
+    /// The session lock is poisoned or the committed generation is exhausted.
     Unavailable,
+}
+
+#[derive(Debug)]
+enum ClearError {
+    /// The existing best-effort drain still applies if native state cannot
+    /// be reached or a replacement client cannot be built.
+    Unavailable,
+    /// Refuse without touching the existing identity or streams.
+    Exhausted,
+}
+
+#[derive(Debug)]
+struct ClearedHostedSession {
+    generation: u64,
+    revocation: Option<(reqwest::Client, String)>,
 }
 
 impl Bridge {
@@ -998,11 +1123,14 @@ impl Bridge {
         }
     }
 
-    fn cancel_stream(&self, thread_id: &str) {
-        // Signal the current owner without deleting its registration: the
-        // task's own terminal path emits `closed` and removes only its
-        // generation.
-        self.streams.cancel_current(thread_id);
+    fn hosted_session_generation(&self) -> Result<Value, ApiError> {
+        let hosted = self.hosted().ok_or_else(|| ApiError {
+            status: 400,
+            code: "local_hosted_session_generation_unavailable".into(),
+            message: "Local mode does not use a hosted session generation.".into(),
+            retryable: false,
+        })?;
+        hosted.generation().map(generation_payload)
     }
 
     /// Cancel every live stream. Used on sign-out and on `RunEvent::Exit`;
@@ -1017,24 +1145,20 @@ impl Bridge {
     /// every stream, and hand back the previous snapshot for a best-effort
     /// remote revocation.
     ///
-    /// Any refusal from the transition (a poisoned session lock, or a
-    /// replacement client that could not be built) means no swap, no CSRF
-    /// clear, and no drain happened, and the only honest outcome is an error.
-    /// The stream registry is then drained anyway, outside the failed lock and
-    /// on this task, so the tasks that were bound to the un-clearable session
-    /// stop emitting even though the identity survives. Taking only the
-    /// registry lock cannot invert the session-then-registry order, because no
-    /// session guard exists on the failed path.
+    /// Refusals never return a snapshot or a receipt. On the existing
+    /// poisoned-lock/builder refusal path, stop old streams best-effort without
+    /// claiming a swap. Exhaustion refuses the transition without any change.
     fn take_hosted_session_for_sign_out(
         &self,
         hosted: &HostedBridge,
-    ) -> Result<Option<(reqwest::Client, String)>, ApiError> {
+    ) -> Result<ClearedHostedSession, ApiError> {
         match hosted.take_session_for_sign_out(&self.streams) {
             Ok(snapshot) => Ok(snapshot),
-            Err(error) => {
+            Err(ClearError::Unavailable) => {
                 self.cancel_all_streams();
-                Err(error)
+                Err(ApiError::hosted_session_unavailable())
             }
+            Err(ClearError::Exhausted) => Err(ApiError::hosted_session_unavailable()),
         }
     }
 
@@ -1252,12 +1376,14 @@ impl Bridge {
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
+        expected_generation: u64,
     ) -> Result<Value, ApiError> {
         let hosted = self.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
+        // A matching generation admits a snapshot of exactly this client and
+        // CSRF half. A subsequent transition cannot make this request switch
+        // identities; there is no replay on the newly committed client.
+        let (client, csrf) = hosted.snapshot(expected_generation)?;
         let origin = hosted.origin()?;
-        // Refused here, before a URL or request exists: a poisoned session lock
-        // must never be downgraded to an unsigned ordinary request.
-        let (client, csrf) = hosted.snapshot()?;
         let (status, value) = self
             .hosted_exchange(app, origin, &client, csrf.as_deref(), method, path, body)
             .await?;
@@ -1343,13 +1469,27 @@ fn finish_stream(
     handle: &tauri::AppHandle,
     thread_id: &str,
     generation: u64,
+    session_generation: Option<u64>,
 ) {
     streams.finish_if_current(thread_id, generation, || {
         let _ = handle.emit(
             "chat-stream-state",
-            json!({ "threadId": thread_id, "state": "closed" }),
+            stream_payload(
+                json!({ "threadId": thread_id, "state": "closed" }),
+                session_generation,
+            ),
         );
     });
+}
+
+/// Add only native Hosted session metadata; the SSE body stays nested under
+/// `data` and cannot supply or overwrite the outer generation. Local
+/// emissions retain their existing JSON shape.
+fn stream_payload(mut value: Value, session_generation: Option<u64>) -> Value {
+    if let Some(generation) = session_generation {
+        value["sessionGeneration"] = Value::String(generation.to_string());
+    }
+    value
 }
 
 #[cfg(all(
@@ -1454,7 +1594,7 @@ impl Bridge {
             let response = match transport.open_stream(&id, after, &mut cancel_rx).await {
                 Ok(response) => response,
                 Err(LocalTransportError::Cancelled) => {
-                    finish_stream(&streams, &handle, &id, generation);
+                    finish_stream(&streams, &handle, &id, generation, None);
                     return;
                 }
                 Err(_) => {
@@ -1469,7 +1609,7 @@ impl Bridge {
                             "message": "The local sidecar did not answer the live stream.",
                         }),
                     );
-                    finish_stream(&streams, &handle, &id, generation);
+                    finish_stream(&streams, &handle, &id, generation, None);
                     return;
                 }
             };
@@ -1488,7 +1628,7 @@ impl Bridge {
                         "message": "The local sidecar rejected the desktop owner credential.",
                     }),
                 );
-                finish_stream(&streams, &handle, &id, generation);
+                finish_stream(&streams, &handle, &id, generation, None);
                 return;
             }
             if !response.status().is_success() {
@@ -1504,7 +1644,7 @@ impl Bridge {
                         "message": "The local sidecar refused the live stream.",
                     }),
                 );
-                finish_stream(&streams, &handle, &id, generation);
+                finish_stream(&streams, &handle, &id, generation, None);
                 return;
             }
 
@@ -1524,20 +1664,19 @@ impl Bridge {
                     _ = cancel_rx.changed() => break,
                     chunk = body.next() => match chunk {
                         Some(Ok(bytes)) => {
-                            buffer.push_str(&String::from_utf8_lossy(&bytes));
-                            // Frames end with a blank line. Drain every
-                            // complete frame first; only the leftover
-                            // incomplete frame is bounded. The hosted path
-                            // keeps its own limits; this bound is Local-only.
-                            while let Some(index) = buffer.find("\n\n") {
-                                let frame: String = buffer.drain(..index + 2).collect();
-                                if let Some(event) = frame_event(&id, &frame) {
-                                    streams.emit_if_current(&id, generation, || {
-                                        let _ = handle.emit("chat-event", event);
-                                    });
-                                }
-                            }
-                            if buffer.len() > LOCAL_STREAM_FRAME_LIMIT {
+                            let oversized = feed_local_stream(
+                                &mut buffer,
+                                &bytes,
+                                LOCAL_STREAM_FRAME_LIMIT,
+                                |frame| {
+                                    if let Some(event) = frame_event(&id, frame) {
+                                        streams.emit_if_current(&id, generation, || {
+                                            let _ = handle.emit("chat-event", event);
+                                        });
+                                    }
+                                },
+                            );
+                            if oversized {
                                 emit_stream_state(
                                     &streams,
                                     &handle,
@@ -1571,7 +1710,7 @@ impl Bridge {
                 }
             }
 
-            finish_stream(&streams, &handle, &id, generation);
+            finish_stream(&streams, &handle, &id, generation, None);
         });
 
         Ok(())
@@ -1587,6 +1726,13 @@ pub fn bridge_server_url(bridge: State<'_, Bridge>) -> String {
 #[tauri::command]
 pub fn bridge_backend(bridge: State<'_, Bridge>) -> String {
     bridge.backend_name().to_string()
+}
+
+/// Read current committed metadata only. The transition event is merely a
+/// hint to re-read here; every Hosted action is still checked by native IPC.
+#[tauri::command]
+pub fn bridge_hosted_session_generation(bridge: State<'_, Bridge>) -> Result<Value, ApiError> {
+    bridge.hosted_session_generation()
 }
 
 #[tauri::command]
@@ -1669,7 +1815,7 @@ pub async fn bridge_sign_in(
     // Only a valid 2xx envelope, valid jar-backed cookies on both the sign-in
     // and app routes, and a matching body CSRF may replace the committed
     // session.
-    hosted.publish_sign_in(
+    let generation = hosted.publish_sign_in(
         &bridge.streams,
         attempt,
         client,
@@ -1680,7 +1826,8 @@ pub async fn bridge_sign_in(
         &value,
     )?;
 
-    Ok(value)
+    let _ = app.emit(HOSTED_SESSION_CHANGED_EVENT, generation_payload(generation));
+    Ok(sign_in_payload(generation))
 }
 
 #[tauri::command]
@@ -1711,7 +1858,13 @@ pub async fn bridge_sign_out(
     // the command rejects: there is no receipt for a sign-out that did not
     // happen, and no request is attempted. The renderer treats an IPC rejection
     // as "could not confirm", never as a completed local logout.
-    let snapshot = bridge.take_hosted_session_for_sign_out(hosted)?;
+    let ClearedHostedSession {
+        generation,
+        revocation: snapshot,
+    } = bridge.take_hosted_session_for_sign_out(hosted)?;
+    // The hint identifies this exact local clear, regardless of when a later
+    // sign-in commits or the old session's remote DELETE finishes.
+    let _ = app.emit(HOSTED_SESSION_CHANGED_EVENT, generation_payload(generation));
     let had_session = snapshot.is_some();
 
     let remote = match snapshot {
@@ -1753,7 +1906,13 @@ pub async fn bridge_api(
     method: String,
     path: String,
     body: Option<Value>,
+    expected_generation: Option<Value>,
 ) -> Result<Value, ApiError> {
+    let expected = if bridge.is_local() {
+        None
+    } else {
+        Some(parse_expected_generation(expected_generation.as_ref())?)
+    };
     let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
         .map_err(|_| ApiError::transport("Unsupported method"))?;
     if method != reqwest::Method::GET
@@ -1762,7 +1921,12 @@ pub async fn bridge_api(
     {
         return Err(ApiError::transport("Unsupported method"));
     }
-    if bridge.is_local() {
+    if let Some(expected) = expected {
+        check_api_route(&method, &path)?;
+        bridge
+            .hosted_request(&app, method, &path, body, expected)
+            .await
+    } else {
         // Local has no approval surface. Refuse a decision explicitly rather
         // than smuggling it into the LocalTransport allowlist.
         #[cfg(all(
@@ -1777,18 +1941,16 @@ pub async fn bridge_api(
             target_os = "linux"
         ))]
         {
-            return bridge.local_request(method, &path, body).await;
+            bridge.local_request(method, &path, body).await
         }
         #[cfg(not(all(
             any(test, feature = "local-dev", feature = "bundled-runtime"),
             target_os = "linux"
         )))]
         {
-            return Err(ApiError::transport("Unsupported bridge request"));
+            Err(ApiError::transport("Unsupported bridge request"))
         }
     }
-    check_api_route(&method, &path)?;
-    bridge.hosted_request(&app, method, &path, body).await
 }
 
 /// Open one SSE subscription. Frames arrive as `chat-event`.
@@ -1798,11 +1960,17 @@ pub async fn bridge_open_stream(
     bridge: State<'_, Bridge>,
     thread_id: String,
     after: u64,
+    expected_generation: Option<Value>,
 ) -> Result<(), ApiError> {
+    let expected = if bridge.is_local() {
+        None
+    } else {
+        Some(parse_expected_generation(expected_generation.as_ref())?)
+    };
     if !is_id_segment(&thread_id) {
         return Err(ApiError::transport("Unsupported bridge request"));
     }
-    if bridge.is_local() {
+    let Some(expected) = expected else {
         #[cfg(all(
             any(test, feature = "local-dev", feature = "bundled-runtime"),
             target_os = "linux"
@@ -1817,16 +1985,8 @@ pub async fn bridge_open_stream(
         {
             return Err(ApiError::transport("Unsupported bridge request"));
         }
-    }
+    };
     let hosted = bridge.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
-    let origin = hosted.origin()?;
-    let url = origin
-        .url_for(&format!(
-            "/api/threads/{}/stream?after={}",
-            encode_path_segment(&thread_id),
-            after
-        ))
-        .ok_or_else(ApiError::hosted_unconfigured)?;
     let streams = Arc::clone(&bridge.streams);
 
     // Snapshot the committed client and register this stream in one critical
@@ -1838,13 +1998,36 @@ pub async fn bridge_open_stream(
     //
     // A refused identity or registry is a fixed local error, propagated before
     // the task below is spawned or any request is built — never `transport`.
-    let (client, _csrf, generation, mut cancel_rx) =
-        hosted.register_stream(&streams, &thread_id)?;
+    let HostedStream {
+        client,
+        url,
+        registration,
+        mut cancel_rx,
+        session_generation,
+    } = hosted.register_stream(&streams, &thread_id, after, expected)?;
 
     let handle = app.clone();
     let id = thread_id;
 
     tauri::async_runtime::spawn(async move {
+        let state = |value| {
+            emit_stream_state(
+                &streams,
+                &handle,
+                &id,
+                registration,
+                stream_payload(value, Some(session_generation)),
+            );
+        };
+        let finish = || {
+            finish_stream(
+                &streams,
+                &handle,
+                &id,
+                registration,
+                Some(session_generation),
+            )
+        };
         let deadline = Instant::now() + hosted::STREAM_HEADER_TIMEOUT;
         let request = client.get(url).header("Accept", "text/event-stream").send();
 
@@ -1852,65 +2035,41 @@ pub async fn bridge_open_stream(
         // only after a success response actually arrives.
         let response = match race_stream_headers(&mut cancel_rx, deadline, request).await {
             StreamHeaders::Cancelled => {
-                finish_stream(&streams, &handle, &id, generation);
+                finish();
                 return;
             }
             StreamHeaders::TimedOut => {
-                emit_stream_state(
-                    &streams,
-                    &handle,
-                    &id,
-                    generation,
-                    json!({
-                        "threadId": &id,
-                        "state": "error",
-                        "message": "The server took too long to open the live stream.",
-                    }),
-                );
-                finish_stream(&streams, &handle, &id, generation);
+                state(json!({
+                    "threadId": &id,
+                    "state": "error",
+                    "message": "The server took too long to open the live stream.",
+                }));
+                finish();
                 return;
             }
             StreamHeaders::Ready(Err(_)) => {
-                emit_stream_state(
-                    &streams,
-                    &handle,
-                    &id,
-                    generation,
-                    json!({
-                        "threadId": &id,
-                        "state": "error",
-                        "message": "The server did not answer the live stream.",
-                    }),
-                );
-                finish_stream(&streams, &handle, &id, generation);
+                state(json!({
+                    "threadId": &id,
+                    "state": "error",
+                    "message": "The server did not answer the live stream.",
+                }));
+                finish();
                 return;
             }
             StreamHeaders::Ready(Ok(response)) => response,
         };
 
         if !response.status().is_success() {
-            emit_stream_state(
-                &streams,
-                &handle,
-                &id,
-                generation,
-                json!({
-                    "threadId": &id,
-                    "state": "error",
-                    "status": response.status().as_u16(),
-                }),
-            );
-            finish_stream(&streams, &handle, &id, generation);
+            state(json!({
+                "threadId": &id,
+                "state": "error",
+                "status": response.status().as_u16(),
+            }));
+            finish();
             return;
         }
 
-        emit_stream_state(
-            &streams,
-            &handle,
-            &id,
-            generation,
-            json!({ "threadId": &id, "state": "open" }),
-        );
+        state(json!({ "threadId": &id, "state": "open" }));
 
         let mut body = response.bytes_stream();
         // Bytes are framed before decoding: a chunk may split a delimiter or
@@ -1927,39 +2086,30 @@ pub async fn bridge_open_stream(
                         Ok(complete) => {
                             for frame in complete {
                                 if let Some(event) = frame_event(&id, &frame) {
-                                    streams.emit_if_current(&id, generation, || {
-                                        let _ = handle.emit("chat-event", event);
+                                    streams.emit_if_current(&id, registration, || {
+                                        let _ = handle.emit(
+                                            "chat-event",
+                                            stream_payload(event, Some(session_generation)),
+                                        );
                                     });
                                 }
                             }
                         }
                         Err(_) => {
-                            emit_stream_state(
-                                &streams,
-                                &handle,
-                                &id,
-                                generation,
-                                json!({
-                                    "threadId": &id,
-                                    "state": "error",
-                                    "message": "The live stream sent a frame the desktop could not read.",
-                                }),
-                            );
+                            state(json!({
+                                "threadId": &id,
+                                "state": "error",
+                                "message": "The live stream sent a frame the desktop could not read.",
+                            }));
                             break;
                         }
                     },
                     Some(Err(_)) => {
-                        emit_stream_state(
-                            &streams,
-                            &handle,
-                            &id,
-                            generation,
-                            json!({
-                                "threadId": &id,
-                                "state": "error",
-                                "message": "The live stream stopped.",
-                            }),
-                        );
+                        state(json!({
+                            "threadId": &id,
+                            "state": "error",
+                            "message": "The live stream stopped.",
+                        }));
                         break;
                     }
                     None => break,
@@ -1967,23 +2117,76 @@ pub async fn bridge_open_stream(
             }
         }
 
-        finish_stream(&streams, &handle, &id, generation);
+        finish();
     });
 
     Ok(())
 }
 
 #[tauri::command]
-pub fn bridge_close_stream(bridge: State<'_, Bridge>, thread_id: String) {
+pub fn bridge_close_stream(
+    bridge: State<'_, Bridge>,
+    thread_id: String,
+    expected_generation: Option<Value>,
+) -> Result<(), ApiError> {
     if bridge.is_local() {
         #[cfg(all(
             any(test, feature = "local-dev", feature = "bundled-runtime"),
             target_os = "linux"
         ))]
         bridge.close_local_stream(&thread_id);
-        return;
+        return Ok(());
     }
-    bridge.cancel_stream(&thread_id);
+    let expected = parse_expected_generation(expected_generation.as_ref())?;
+    let hosted = bridge.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
+    hosted.close_stream(&bridge.streams, &thread_id, expected)
+}
+
+/// Feed one Local SSE chunk. Frames end with a blank line, so drain every
+/// complete frame and report whether the incomplete leftover exceeds `limit`.
+/// The hosted path keeps its own limits; this bound is Local-only.
+fn feed_local_stream(
+    buffer: &mut String,
+    bytes: &[u8],
+    limit: usize,
+    mut on_frame: impl FnMut(&str),
+) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut rest = text.as_ref();
+    while !rest.is_empty() {
+        // A complete frame is drained as soon as its blank line arrives, so
+        // it never counts against the incomplete-frame bound.
+        if let Some(index) = rest.find("\n\n") {
+            buffer.push_str(&rest[..index + 2]);
+            rest = &rest[index + 2..];
+            while let Some(index) = buffer.find("\n\n") {
+                let frame: String = buffer.drain(..index + 2).collect();
+                on_frame(&frame);
+            }
+            continue;
+        }
+        let room = limit.saturating_add(1).saturating_sub(buffer.len());
+        if room == 0 {
+            return true;
+        }
+        let mut take = rest.len().min(room);
+        while !rest.is_char_boundary(take) {
+            take -= 1;
+        }
+        if take == 0 {
+            return true;
+        }
+        buffer.push_str(&rest[..take]);
+        rest = &rest[take..];
+        while let Some(index) = buffer.find("\n\n") {
+            let frame: String = buffer.drain(..index + 2).collect();
+            on_frame(&frame);
+        }
+        if buffer.len() > limit {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse one SSE frame into the shared `chat-event` payload. Callers emit the

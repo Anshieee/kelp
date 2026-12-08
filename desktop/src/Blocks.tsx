@@ -22,6 +22,10 @@ const APPROVAL_STATUS: Record<string, string> = {
   consumed: "Approved",
 };
 
+function statusLabel(labels: Record<string, string>, status: string): string {
+  return Object.hasOwn(labels, status) ? labels[status] : status;
+}
+
 /** What a computer card needs from the app: the one viewer, plus the anchors
  *  and the two callbacks. Passed down rather than read from context so the
  *  transcript stays a pure function of its props. */
@@ -38,7 +42,7 @@ export interface ComputerCardHost {
 }
 
 function ToolRow({ block, computer }: { block: ToolBlock; computer?: ComputerCardHost }) {
-  const status = TOOL_STATUS[block.status] ?? block.status;
+  const status = statusLabel(TOOL_STATUS, block.status);
   const failed = block.status === "failed" || block.status === "blocked";
   // One card per session: `anchors` holds the first call that mentioned each
   // session, so a turn that drives the same screen three times grows one card.
@@ -152,7 +156,7 @@ function ApprovalCard({
           </>
         ) : (
           <Typography variant="caption" color="text.secondary">
-            {APPROVAL_STATUS[approval.status] ?? approval.status}
+            {statusLabel(APPROVAL_STATUS, approval.status)}
           </Typography>
         )}
       </Stack>

@@ -87,6 +87,7 @@ fn desktop_commands_are_refused_from_the_setup_window() {
         "debug_computer_card",
         "bridge_server_url",
         "bridge_backend",
+        "bridge_hosted_session_generation",
         "bridge_sign_in",
         "bridge_sign_out",
         "bridge_api",
@@ -421,11 +422,18 @@ fn production_admission_refuses_before_validating_the_local_data_root() {
 ///
 /// Ignored by default because the stage is external. The exact invocation fails
 /// closed when the variable is absent, relative, or does not match the
-/// compiled pin; it never silently skips.
+/// compiled pin; it never silently skips. It is also excluded from the private
+/// `local-qualification` build: that opt-in deliberately routes an explicit
+/// Local choice to sign-in instead of the unconfigured admission seam.
 #[test]
 #[ignore = "requires KELP_TEST_BUNDLED_RUNTIME_DIR=<read-only extracted resource root>"]
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
 fn verified_desktop_local_action_uses_production_admission() {
-    fn expect_status(outcome: SetupOutcome<LocalSession>, context: &str) -> SetupStatus {
+    fn expect_status(outcome: SetupOutcome<GuardedLocal>, context: &str) -> SetupStatus {
         match outcome {
             SetupOutcome::Status(status) => status,
             SetupOutcome::Local(_) => panic!("{context} unexpectedly started a Local session"),
@@ -558,6 +566,567 @@ fn verified_desktop_local_action_uses_production_admission() {
         SetupStatus::ModelAccessUnavailable
     );
     assert_no_marker_or_data("Retry after Hosted decision");
+}
+
+#[test]
+fn exit_code_keeps_the_first_nonzero_request() {
+    let state = empty_state(true);
+    assert_eq!(state.exit_code(), 0);
+    state.record_exit_code(0);
+    assert_eq!(state.exit_code(), 0, "a zero request is not preserved");
+    state.record_exit_code(1);
+    assert_eq!(state.exit_code(), 1);
+    state.record_exit_code(0);
+    assert_eq!(
+        state.exit_code(),
+        1,
+        "a later zero quit must not mask the earlier failure"
+    );
+    state.record_exit_code(2);
+    assert_eq!(
+        state.exit_code(),
+        1,
+        "the first nonzero request stays authoritative"
+    );
+}
+
+#[test]
+fn activation_rollback_only_leaves_the_activating_phase() {
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+    assert!(abort_activation_on(&state.phase));
+    assert_eq!(
+        state.lifecycle(),
+        Lifecycle::Setup,
+        "a scheduling/publication failure may return to Setup"
+    );
+    assert!(!abort_activation_on(&state.phase), "no rollback from Setup");
+    assert!(state.action_permitted());
+
+    assert!(state.try_begin_activation());
+    assert!(state.commit_quit());
+    assert!(
+        !abort_activation_on(&state.phase),
+        "a committed Quit is terminal and is never reopened"
+    );
+    assert_eq!(state.lifecycle(), Lifecycle::Quit);
+}
+
+#[test]
+fn a_rejected_worker_spawn_keeps_the_lease_until_the_failure_is_published() {
+    let gate = ActionGate::default();
+    let lease = gate.try_acquire().expect("first lease");
+    let slot = lease_slot(lease);
+
+    // Simulate a thread-spawn rejection: the closure never ran, so the lease is
+    // still owned by the slot and must be recovered before status publication.
+    let recovered = take_lease(&slot).expect("the untouched lease is returned");
+    assert!(
+        gate.try_acquire().is_none(),
+        "the recovered lease still holds the action gate"
+    );
+    drop(recovered);
+    assert!(
+        gate.try_acquire().is_some(),
+        "releasing after the failure status frees the gate"
+    );
+}
+
+#[test]
+fn a_poisoned_lease_slot_still_returns_lease_custody() {
+    let gate = ActionGate::default();
+    let lease = gate.try_acquire().expect("first lease");
+    let slot = Arc::new(lease_slot(lease));
+    let poisoned = Arc::clone(&slot);
+    let _ = std::thread::spawn(move || {
+        let _held = poisoned.lock().expect("slot guard");
+        panic!("poison lease slot");
+    })
+    .join();
+    assert!(slot.is_poisoned());
+
+    let recovered = take_lease(&slot).expect("poison recovery must preserve the lease");
+    assert!(
+        gate.try_acquire().is_none(),
+        "the recovered lease still holds the action gate"
+    );
+    drop(recovered);
+    assert!(
+        gate.try_acquire().is_some(),
+        "dropping the recovered lease frees the gate"
+    );
+}
+
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+fn a_rejected_registered_spawn_publishes_failure_before_releasing_the_owner() {
+    let state = empty_state(true);
+    let registration = state.qualification.register_worker();
+    let slot = registration_slot(registration);
+
+    // Simulate a thread-spawn rejection: the closure never ran, so the
+    // registration is still owned by the slot and must be recovered before the
+    // failure status is published and the owner count is released.
+    let mut registration =
+        take_registration(&slot).expect("the untouched registration is returned");
+    assert!(
+        state.qualification.owner_outstanding(),
+        "the owner must stay registered until the failure is published"
+    );
+    state.set_status(SetupStatus::StartFailed);
+    registration.release();
+    assert!(!state.qualification.owner_outstanding());
+    assert_eq!(state.status(), SetupStatus::StartFailed);
+}
+
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+fn a_poisoned_registration_slot_still_returns_owner_custody() {
+    let state = empty_state(true);
+    let registration = state.qualification.register_worker();
+    let slot = Arc::new(registration_slot(registration));
+    let poisoned = Arc::clone(&slot);
+    let _ = std::thread::spawn(move || {
+        let _held = poisoned.lock().expect("slot guard");
+        panic!("poison registration slot");
+    })
+    .join();
+    assert!(slot.is_poisoned());
+    assert!(state.qualification.owner_outstanding());
+
+    let mut registration =
+        take_registration(&slot).expect("poison recovery must preserve the registration");
+    registration.release();
+    assert!(!state.qualification.owner_outstanding());
+}
+
+#[test]
+fn app_commands_are_gated_on_the_active_phase() {
+    let state = empty_state(true);
+    assert!(!state.activated());
+    assert!(state.try_begin_activation());
+    assert!(
+        !state.activated(),
+        "the publication transition must not expose the app surface"
+    );
+    assert!(state.try_mark_active());
+    assert!(state.activated());
+    assert!(state.commit_quit());
+    assert!(
+        !state.activated(),
+        "a lost activation never publishes the app surface"
+    );
+}
+
+/// View-mutating commands need the private readiness flag in addition to
+/// `Active`; transport/bridge IPC keeps its existing `Active` gate. This is the
+/// actual predicate the invoke handler uses, including the `open_main` window
+/// rebuild path that can construct a *visible* main when the label is absent.
+#[test]
+fn view_commands_require_publication_readiness_but_transport_ipc_does_not() {
+    for command in [
+        "toggle_overlay",
+        "resize_overlay",
+        "open_main",
+        "debug_computer_card",
+    ] {
+        assert!(
+            is_view_command(command),
+            "{command} can touch the app surface"
+        );
+        assert!(!app_command_permitted(command, true, false));
+        assert!(!app_command_permitted(command, false, true));
+        assert!(app_command_permitted(command, true, true));
+        // Routing is phase-free and unchanged: the readiness check is an
+        // admission predicate, not a second command surface.
+        assert_eq!(route_command(command, "main"), Route::App);
+        assert_eq!(route_command(command, SETUP_LABEL), Route::Deny);
+    }
+
+    for command in [
+        "bridge_backend",
+        "bridge_server_url",
+        "bridge_hosted_session_generation",
+        "bridge_sign_in",
+        "bridge_sign_out",
+        "bridge_api",
+        "bridge_open_stream",
+        "bridge_close_stream",
+    ] {
+        assert!(!is_view_command(command));
+        assert!(
+            app_command_permitted(command, true, false),
+            "{command} must keep its existing Active gate before the surface is shown"
+        );
+        assert!(
+            !app_command_permitted(command, false, false),
+            "{command} must still be denied before Active"
+        );
+    }
+}
+
+/// Readiness is published exactly once, after every configured window show
+/// returned. A Quit or a failed publication leaves it unset, so a stale invoke
+/// queued before publication cannot show, focus, resize, or rebuild a window.
+#[test]
+fn surface_readiness_is_set_only_after_a_successful_show() {
+    let state = empty_state(true);
+    assert!(!state.surface_ready(), "startup is not a published surface");
+    assert!(state.try_begin_activation());
+
+    let shown = std::cell::Cell::new(false);
+    let publication = publish_app_surface(
+        &state,
+        || {
+            assert!(!state.surface_ready(), "build precedes readiness");
+            Ok(())
+        },
+        |_| {
+            assert!(!state.surface_ready(), "effects precede readiness");
+            Ok(())
+        },
+        |_| {
+            assert!(!state.surface_ready(), "show precedes readiness");
+            shown.set(true);
+        },
+        |_| {},
+    );
+
+    assert_eq!(publication, PublishOutcome::Published);
+    assert!(shown.get());
+    assert!(state.surface_ready());
+    assert!(app_command_permitted(
+        "open_main",
+        state.activated(),
+        state.surface_ready()
+    ));
+
+    // Quit detected during the hidden build: no show, no readiness.
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+    let publication = publish_app_surface(
+        &state,
+        || {
+            assert!(state.commit_quit());
+            Ok(())
+        },
+        |_| panic!("effects must not run after a detected Quit"),
+        |_| panic!("a quitting publication must not show a window"),
+        |_| {},
+    );
+    assert_eq!(publication, PublishOutcome::Quit);
+    assert!(!state.surface_ready());
+    assert!(!app_command_permitted(
+        "open_main",
+        state.activated(),
+        state.surface_ready()
+    ));
+
+    // Effect failure: the surface is destroyed and readiness stays closed.
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+    let publication = publish_app_surface(
+        &state,
+        || Ok(()),
+        |_| Err(()),
+        |_| panic!("a failed publication must not show a window"),
+        |_| {},
+    );
+    assert_eq!(publication, PublishOutcome::Failed);
+    assert!(!state.surface_ready());
+    assert!(!app_command_permitted(
+        "open_main",
+        state.activated(),
+        state.surface_ready()
+    ));
+}
+
+/// The production seam that builds configured app windows must observe the
+/// `Active` phase before it is called. This simulates the earliest possible
+/// app load/IPC: the probe runs exactly where `create_app_windows_hidden` runs
+/// in `publish_app_surface`, so a reordering that builds first fails here.
+#[test]
+fn publication_commits_active_before_building_any_app_window() {
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+
+    let built = std::cell::Cell::new(false);
+    let publication = publish_app_surface(
+        &state,
+        || {
+            assert!(
+                state.activated(),
+                "an app window was built while Route::App was still gated"
+            );
+            built.set(true);
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| {},
+        |_| {},
+    );
+
+    assert!(built.get());
+    assert_eq!(publication, PublishOutcome::Published);
+    assert!(state.activated());
+}
+
+#[test]
+fn publication_after_quit_builds_nothing() {
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+    assert!(state.commit_quit());
+
+    let built = std::cell::Cell::new(false);
+    let shown = std::cell::Cell::new(false);
+    let publication = publish_app_surface(
+        &state,
+        || {
+            built.set(true);
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| shown.set(true),
+        |_| {},
+    );
+
+    assert_eq!(publication, PublishOutcome::Quit);
+    assert!(!built.get(), "no app window may be built after Quit");
+    assert!(!shown.get(), "no app window may be shown after Quit");
+    assert!(!state.activated());
+}
+
+/// A terminal effect failure must route the built surface through the cleanup
+/// closure, never show it, commit Quit, publish the bounded failure status, and
+/// record the first nonzero exit code before the caller exits. The injected
+/// drop probe proves the cleanup closure ran exactly once; it does not assert
+/// native GTK window destruction.
+#[test]
+fn a_terminal_publication_failure_invokes_cleanup_and_commits_quit() {
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let shown = std::cell::Cell::new(false);
+    let publication = publish_app_surface(
+        &state,
+        || Ok(DropProbe(Arc::clone(&drops))),
+        |_| Err(()),
+        |_| shown.set(true),
+        drop,
+    );
+
+    assert_eq!(publication, PublishOutcome::Failed);
+    assert!(!shown.get(), "a failed publication must not show a window");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "built window must be freed"
+    );
+    assert_eq!(state.lifecycle(), Lifecycle::Quit, "setup cannot reopen");
+    assert_eq!(state.status(), SetupStatus::StartFailed);
+    assert_eq!(
+        state.exit_code(),
+        1,
+        "terminal failure records its nonzero code before the caller exits"
+    );
+}
+
+#[test]
+fn an_earlier_nonzero_exit_code_survives_a_terminal_publication_failure() {
+    let state = empty_state(true);
+    state.record_exit_code(7);
+    assert!(state.try_begin_activation());
+
+    let publication = publish_app_surface(
+        &state,
+        || Ok(DropProbe(Arc::new(AtomicUsize::new(0)))),
+        |_| Err(()),
+        |_| panic!("a failed publication must not show a window"),
+        drop,
+    );
+
+    assert_eq!(publication, PublishOutcome::Failed);
+    assert_eq!(
+        state.exit_code(),
+        7,
+        "the first nonzero request stays authoritative"
+    );
+}
+
+/// A Quit that lands during hidden construction must be detected before any
+/// effects run: the built surface is handed to the cleanup closure, it is
+/// never shown, the phase stays terminal `Quit`, and no later activation can
+/// reopen Setup. The drop probe covers the closure routing, not native window
+/// destruction.
+#[test]
+fn publication_detects_quit_during_build_and_cleans_up_without_showing() {
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let effects = std::cell::Cell::new(false);
+    let shown = std::cell::Cell::new(false);
+    let publication = publish_app_surface(
+        &state,
+        || {
+            assert!(state.activated(), "the build seam is the Active phase");
+            assert!(
+                state.commit_quit(),
+                "simulate Quit committing during hidden construction"
+            );
+            Ok(DropProbe(Arc::clone(&drops)))
+        },
+        |_| {
+            effects.set(true);
+            Ok(())
+        },
+        |_| shown.set(true),
+        drop,
+    );
+
+    assert_eq!(publication, PublishOutcome::Quit);
+    assert!(!effects.get(), "effects must not run after a detected Quit");
+    assert!(!shown.get(), "no window may be shown after a detected Quit");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "the cleanup closure must receive the built surface"
+    );
+    assert_eq!(state.lifecycle(), Lifecycle::Quit);
+    assert!(!state.action_permitted(), "Setup must not reopen");
+    assert!(!state.try_begin_activation(), "no new generation can start");
+}
+
+/// A Quit that lands during effect installation is checked again immediately
+/// before show: the built surface is handed to cleanup and never becomes
+/// visible. The drop probe covers the closure routing, not native window
+/// destruction.
+#[test]
+fn publication_detects_quit_during_effects_and_cleans_up_before_showing() {
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let effects = std::cell::Cell::new(false);
+    let shown = std::cell::Cell::new(false);
+    let publication = publish_app_surface(
+        &state,
+        || Ok(DropProbe(Arc::clone(&drops))),
+        |_| {
+            effects.set(true);
+            assert!(
+                state.commit_quit(),
+                "simulate Quit committing during effects"
+            );
+            Ok(())
+        },
+        |_| shown.set(true),
+        drop,
+    );
+
+    assert_eq!(publication, PublishOutcome::Quit);
+    assert!(effects.get(), "the effect seam ran before the quit check");
+    assert!(
+        !shown.get(),
+        "no window may be shown after a Quit detected at the pre-show check"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(state.lifecycle(), Lifecycle::Quit);
+    assert!(!state.action_permitted(), "Setup must not reopen");
+}
+
+/// The production completion functions keep their `ActionLease` while the
+/// publication decision and all cleanup run. The helper must never release the
+/// gate itself.
+#[test]
+fn publication_keeps_the_action_gate_through_decision_and_cleanup() {
+    let state = empty_state(true);
+    assert!(state.try_begin_activation());
+    let lease = state.gate.try_acquire().expect("publication lease");
+
+    let held = std::cell::Cell::new(true);
+    let still_held = || held.set(held.get() && state.gate.try_acquire().is_none());
+    let publication = publish_app_surface(
+        &state,
+        || {
+            still_held();
+            Ok(())
+        },
+        |_| {
+            still_held();
+            Ok(())
+        },
+        |_| still_held(),
+        |_| {},
+    );
+
+    assert_eq!(publication, PublishOutcome::Published);
+    assert!(held.get(), "the gate stayed leased through every step");
+    assert!(
+        state.gate.is_active(),
+        "the publication helper must not release the lease"
+    );
+    drop(lease);
+    assert!(
+        state.gate.try_acquire().is_some(),
+        "the caller releases the lease after cleanup"
+    );
+}
+
+/// Publication keeps each configured window's identity and options while
+/// forcing it hidden. The dormant overlay stays invisible; the pet's and
+/// main window's configured visibility is restored only after success.
+///
+/// These flags do not prove native keyboard focus: the effective focus after
+/// hidden creation plus `show()` is compositor/WM-owned. See the private
+/// compositor acceptance documented on `show_app_windows`; this test only
+/// pins the configured flags and the no-blanket-focus contract.
+#[test]
+fn publication_hides_configured_windows_without_changing_their_identity() {
+    let pet: WindowConfig = serde_json::from_value(json!({
+        "label": "pet",
+        "url": "pet.html",
+        "visible": true,
+        "focus": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true
+    }))
+    .expect("pet window config");
+    let overlay: WindowConfig = serde_json::from_value(json!({
+        "label": "overlay",
+        "url": "overlay.html",
+        "visible": false,
+        "focus": true
+    }))
+    .expect("overlay window config");
+
+    for original in [pet, overlay] {
+        let (hidden, originally_visible) = hidden_for_publication(&original);
+        assert!(!hidden.visible, "publication always builds hidden");
+        assert_eq!(hidden.label, original.label);
+        assert_eq!(hidden.url, original.url);
+        assert_eq!(hidden.focus, original.focus);
+        assert_eq!(hidden.always_on_top, original.always_on_top);
+        assert_eq!(hidden.skip_taskbar, original.skip_taskbar);
+        assert_eq!(originally_visible, original.visible);
+    }
+
+    // Publication must not invent a focus priority; native focus after the
+    // hidden-to-shown transition is covered only by the private compositor
+    // acceptance documented on `show_app_windows`.
+    assert!(
+        !include_str!("../setup_desktop.rs").contains(".set_focus("),
+        "publication must not blanket-focus any app window"
+    );
 }
 
 #[test]

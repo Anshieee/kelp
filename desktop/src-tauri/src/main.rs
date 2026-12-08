@@ -15,7 +15,17 @@
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod account_session;
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+// The reviewed `local_qualification::account_launch` adapter reaches the
+// descriptor-relative account storage half, so the feature-gated qualification
+// build must declare it. The test build keeps its existing declaration.
+#[cfg(all(
+    any(
+        test,
+        all(feature = "local-qualification", feature = "bundled-runtime")
+    ),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
 mod account_storage;
 mod bridge;
 #[cfg(all(
@@ -30,6 +40,13 @@ mod bundled_runtime;
     target_arch = "x86_64"
 ))]
 mod local_admission;
+#[cfg(all(
+    feature = "local-qualification",
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod local_qualification;
 mod local_runtime;
 #[cfg(all(
     any(test, feature = "local-dev", feature = "bundled-runtime"),
@@ -415,9 +432,22 @@ pub(crate) fn install_window_effects(
 pub(crate) fn backend_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri_plugin_global_shortcut::Builder::new()
         .with_handler(|app, _shortcut, event| {
-            if event.state() == ShortcutState::Pressed {
-                toggle_panel(app);
+            if event.state() != ShortcutState::Pressed {
+                return;
             }
+            // Bundled Linux registers the shortcut while the app windows are
+            // still hidden. Do not let a press map the dormant panel before
+            // the surface and its effects were published. Default and
+            // explicit `local-dev` builds keep the original handler.
+            #[cfg(all(
+                feature = "bundled-runtime",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            if !setup_desktop::view_surface_ready(app) {
+                return;
+            }
+            toggle_panel(app);
         })
         .build()
 }
@@ -507,6 +537,7 @@ fn run_hosted() {
             debug_computer_card,
             bridge::bridge_server_url,
             bridge::bridge_backend,
+            bridge::bridge_hosted_session_generation,
             bridge::bridge_sign_in,
             bridge::bridge_sign_out,
             bridge::bridge_api,
@@ -548,6 +579,7 @@ fn run_local() {
             debug_computer_card,
             bridge::bridge_server_url,
             bridge::bridge_backend,
+            bridge::bridge_hosted_session_generation,
             bridge::bridge_sign_in,
             bridge::bridge_sign_out,
             bridge::bridge_api,

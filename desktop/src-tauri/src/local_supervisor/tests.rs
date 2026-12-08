@@ -67,7 +67,8 @@ def send(payload):
 
 mode = sys.argv[1]
 state = sys.argv[2]
-config = json.loads(read_frame())
+raw_config = read_frame()
+config = json.loads(raw_config)
 nonce = config["nonce"]
 
 
@@ -142,6 +143,69 @@ elif mode == "assert-env":
         raise SystemExit(18)
     if not is_hex(secrets["KELP_SESSION_SECRET"], 64):
         raise SystemExit(19)
+    send(ready())
+    hold()
+elif mode == "assert-env-alias":
+    # The ordinary profile with the frozen qualification alias: the alias is a
+    # nonsecret provider value, but it must never select the marker.
+    allowed = {"KELP_LOCAL_STATE_DIR", "KELP_PROVIDER_BASE_URL", "KELP_PRIMARY_MODEL"}
+    if set(os.environ) - allowed - {"LC_CTYPE"}:
+        raise SystemExit(33)
+    if any(name.startswith("KELP_QUALIFICATION") for name in os.environ):
+        raise SystemExit(34)
+    if os.environ.get("KELP_PRIMARY_MODEL") != "kelp-preview-local":
+        raise SystemExit(35)
+    send(ready())
+    hold()
+elif mode == "assert-qualification-env":
+    # Only the explicit qualification launch may set the marker, and the
+    # provider credential may exist only inside the fd-0 frame: never on argv
+    # and never in the child environment.
+    allowed = {
+        "KELP_LOCAL_STATE_DIR",
+        "KELP_PROVIDER_BASE_URL",
+        "KELP_PRIMARY_MODEL",
+        "KELP_QUALIFICATION_TEXT_LIMITS",
+    }
+    if set(os.environ) - allowed - {"LC_CTYPE"}:
+        raise SystemExit(20)
+    if any(name.startswith("KELP_") and name not in allowed for name in os.environ):
+        raise SystemExit(21)
+    if os.environ.get("KELP_QUALIFICATION_TEXT_LIMITS") != "1":
+        raise SystemExit(22)
+    if os.environ.get("KELP_PRIMARY_MODEL") != "kelp-preview-local":
+        raise SystemExit(23)
+    if os.environ.get("KELP_PROVIDER_BASE_URL") != "http://127.0.0.1:43210/v1":
+        raise SystemExit(24)
+    if os.environ.get("KELP_LOCAL_STATE_DIR") != state:
+        raise SystemExit(25)
+    if os.getcwd() != state:
+        raise SystemExit(26)
+    if set(config) != {"v", "type", "nonce", "secrets"}:
+        raise SystemExit(27)
+    if type(config["v"]) is not int or config["v"] != 1 or config["type"] != "config":
+        raise SystemExit(28)
+    if set(config["secrets"]) != {
+        "KELP_AUTH_TOKEN",
+        "KELP_PROVIDER_API_KEY",
+        "KELP_CSRF_TOKEN",
+        "KELP_SESSION_SECRET",
+    }:
+        raise SystemExit(29)
+    provider = config["secrets"]["KELP_PROVIDER_API_KEY"]
+    if len(provider) != 64 or any(c not in "0123456789abcdef" for c in provider):
+        raise SystemExit(30)
+    if any(provider in value for value in os.environ.values()):
+        raise SystemExit(31)
+    if any(provider in argument for argument in sys.argv):
+        raise SystemExit(32)
+    if "KELP_QUALIFICATION_TEXT_LIMITS" in sys.argv:
+        raise SystemExit(36)
+    # The qualification frame is the exact compact v1 document with sorted
+    # keys and no trailing bytes: nothing else crosses fd 0.
+    canonical = json.dumps(config, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if raw_config != canonical:
+        raise SystemExit(37)
     send(ready())
     hold()
 elif mode == "ready-exit-nonzero":
@@ -390,6 +454,80 @@ fn assert_hex(value: &str, length: usize) {
     assert!(value
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+}
+
+/// The environment entries a `Command` will add, sorted for stable comparison.
+///
+/// `configure_environment` calls `env_clear` unconditionally, so anything the
+/// caller set beforehand must not survive into this list.
+fn explicit_environment(command: &Command) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = command
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn interpreter_arguments_are_the_frozen_fd0_entry() {
+    let command = sidecar_command(Path::new("/usr/bin/python3"));
+    assert_eq!(
+        command.get_program(),
+        std::ffi::OsStr::new("/usr/bin/python3")
+    );
+    let args: Vec<String> = command
+        .get_args()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(args, ["-I", "-B", "-m", "chat.local_serve"]);
+}
+
+#[test]
+fn ordinary_profile_exports_only_the_allowlist_even_with_the_qualification_alias() {
+    let dir = TempDir::new();
+    let mut settings = SupervisorSettings::new(Path::new("/usr/bin/python3"), dir.path(), API_KEY);
+    settings.provider_base_url = Some("http://127.0.0.1:9/v1");
+    // Identical to the frozen qualification alias: the profile is a typed
+    // argument, so this value can never select the marker.
+    settings.primary_model = Some("kelp-preview-local");
+
+    let mut command = Command::new("/usr/bin/python3");
+    // Ambient values, including an ambient marker, must be cleared.
+    command
+        .env("KELP_QUALIFICATION_TEXT_LIMITS", "1")
+        .env("KELP_PROVIDER_API_KEY", API_KEY);
+    configure_environment(&mut command, &settings, LaunchProfile::Ordinary);
+
+    let envs = explicit_environment(&command);
+    assert_eq!(
+        envs,
+        vec![
+            (
+                "KELP_LOCAL_STATE_DIR".to_owned(),
+                dir.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "KELP_PRIMARY_MODEL".to_owned(),
+                "kelp-preview-local".to_owned(),
+            ),
+            (
+                "KELP_PROVIDER_BASE_URL".to_owned(),
+                "http://127.0.0.1:9/v1".to_owned(),
+            ),
+        ]
+    );
+    assert!(!envs
+        .iter()
+        .any(|(name, _)| name.starts_with("KELP_QUALIFICATION")));
+    assert!(!envs.iter().any(|(_, value)| value == API_KEY));
 }
 
 #[test]
@@ -663,6 +801,27 @@ fn child_environment_is_cleared_except_explicit_nonsecret_values() {
 }
 
 #[test]
+fn ordinary_launch_with_the_qualification_alias_does_not_set_the_marker() {
+    let Some(fixture) = skip_if_no_fixture() else {
+        return;
+    };
+    let mut settings = fixture.settings();
+    settings.primary_model = Some("kelp-preview-local");
+    let mut command = Command::new(&fixture.python);
+    command
+        .arg(&fixture.script)
+        .arg("assert-env-alias")
+        .arg(&fixture.state);
+    match spawn_command(&settings, command) {
+        Ok(mut supervisor) => {
+            assert_eq!(supervisor.endpoint().port(), FIXTURE_PORT);
+            supervisor.shutdown().expect("clean shutdown");
+        }
+        Err(error) => panic!("alias fixture failed: {error:?}"),
+    }
+}
+
+#[test]
 fn handshake_rejects_wrong_nonce_host_and_port_shapes() {
     let Some(fixture) = skip_if_no_fixture() else {
         return;
@@ -836,6 +995,487 @@ fn spawn_failure_is_reported_without_leaking_a_child() {
         Err(error) => {
             assert_eq!(error, SupervisorError::Spawn(std::io::ErrorKind::NotFound));
         }
+    }
+}
+
+/// Qualification-profile tests.
+///
+/// Compiled only for the same private gate as [`Supervisor::spawn_qualification`];
+/// the plain test build never constructs the qualification profile.
+#[cfg(all(
+    feature = "local-qualification",
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod qualification_launch_tests {
+    use super::*;
+
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    /// Obviously fake 64-byte lowercase hex credential. It is nonsecret test
+    /// data; the production caller passes the per-launch `PreparedBridge`
+    /// credential instead.
+    const QUALIFICATION_KEY: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const QUALIFICATION_ENDPOINT: &str = "http://127.0.0.1:43210/v1";
+
+    fn qualified_settings<'a>(python: &'a Path, state: &'a Path) -> SupervisorSettings<'a> {
+        let mut settings = SupervisorSettings::new(python, state, QUALIFICATION_KEY);
+        settings.provider_base_url = Some(QUALIFICATION_ENDPOINT);
+        settings.primary_model = Some(crate::local_qualification::MODEL_ALIAS);
+        settings.handshake_timeout = Duration::from_secs(2);
+        settings.shutdown_timeout = Duration::from_millis(300);
+        settings
+    }
+
+    /// A fixed, obviously synthetic credential set for wire-shape tests. No
+    /// value here is a real secret; all four fields are lowercase hex.
+    fn synthetic_credentials() -> LocalCredentials {
+        LocalCredentials {
+            owner_token: "a".repeat(64),
+            csrf_token: "b".repeat(32),
+            session_secret: "c".repeat(64),
+        }
+    }
+
+    #[test]
+    fn qualification_config_is_one_bounded_zeroizing_v1_frame() {
+        let dir = TempDir::new();
+        let settings = qualified_settings(Path::new("/usr/bin/python3"), dir.path());
+        let credentials = synthetic_credentials();
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        let zeroizing = qualification_wire::build_config(&settings, nonce, &credentials)
+            .expect("zeroizing qualification config");
+
+        // Distinct custody type: the qualification frame is one
+        // `Zeroizing<Vec<u8>>`, not the ordinary plain `Vec<u8>`.
+        fn assert_zeroizing_vec(_: &zeroize::Zeroizing<Vec<u8>>) {}
+        assert_zeroizing_vec(&zeroizing);
+
+        // The borrowed serializer must emit byte-for-byte what the ordinary
+        // owned builder emits for the exact same settings/credentials/nonce.
+        let ordinary = build_config(&settings, nonce, &credentials).expect("ordinary config");
+        assert!(
+            zeroizing.as_slice() == ordinary.as_slice(),
+            "qualification wire bytes diverged from the frozen v1 builder"
+        );
+
+        // One bounded, preallocated buffer: capacity covers the final frame
+        // and never exceeds the protocol bound.
+        assert!(!zeroizing.is_empty());
+        assert!(zeroizing.len() <= CONFIG_MAX_BYTES);
+        assert!(zeroizing.capacity() >= zeroizing.len());
+        assert!(zeroizing.capacity() <= CONFIG_MAX_BYTES);
+
+        // The exact v1 schema and secret set survive the borrowed path.
+        let value: Value = serde_json::from_slice(zeroizing.as_slice()).expect("json");
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["type"], "config");
+        assert_eq!(value["nonce"], nonce);
+        assert_eq!(value["secrets"]["KELP_PROVIDER_API_KEY"], QUALIFICATION_KEY);
+        assert_eq!(
+            value["secrets"]["KELP_AUTH_TOKEN"],
+            credentials.owner_token()
+        );
+        assert_eq!(
+            value["secrets"]["KELP_CSRF_TOKEN"],
+            credentials.csrf_token()
+        );
+        assert_eq!(
+            value["secrets"]["KELP_SESSION_SECRET"],
+            credentials.session_secret()
+        );
+    }
+
+    #[test]
+    fn qualification_profile_selects_the_zeroizing_frame() {
+        let dir = TempDir::new();
+        let settings = qualified_settings(Path::new("/usr/bin/python3"), dir.path());
+        let credentials = synthetic_credentials();
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        let frame =
+            build_config_for_profile(&settings, nonce, &credentials, LaunchProfile::Qualification)
+                .expect("qualification profile frame");
+        match frame {
+            ConfigFrame::Qualification(bytes) => {
+                fn assert_zeroizing_vec(_: &zeroize::Zeroizing<Vec<u8>>) {}
+                assert_zeroizing_vec(&bytes);
+                let ordinary = build_config(&settings, nonce, &credentials).expect("ordinary");
+                assert!(
+                    bytes.as_slice() == ordinary.as_slice(),
+                    "selector frame diverged from the frozen v1 builder"
+                );
+            }
+            ConfigFrame::Ordinary(_) => {
+                panic!("qualification profile selected the ordinary plain Vec frame")
+            }
+        }
+    }
+
+    #[test]
+    fn qualification_config_rejects_oversize_before_writing() {
+        let dir = TempDir::new();
+        let mut settings = qualified_settings(Path::new("/usr/bin/python3"), dir.path());
+        // Synthetic filler, not a credential: it cannot fit the frame bound.
+        let oversize = "a".repeat(CONFIG_MAX_BYTES + 1);
+        settings.provider_api_key = &oversize;
+        let credentials = synthetic_credentials();
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        // Match instead of `expect_err`: a regression must not format the
+        // oversize buffer into the test output.
+        match qualification_wire::build_config(&settings, nonce, &credentials) {
+            Err(SupervisorError::ConfigTooLarge) => {}
+            Err(other) => panic!("unexpected qualification refusal: {other:?}"),
+            Ok(_) => panic!("oversize qualification frame was unexpectedly built"),
+        }
+        // The ordinary builder refuses the same oversize shape, so the bound
+        // is identical across both wire constructions.
+        match build_config(&settings, nonce, &credentials) {
+            Err(SupervisorError::ConfigTooLarge) => {}
+            Err(other) => panic!("unexpected ordinary refusal: {other:?}"),
+            Ok(_) => panic!("oversize ordinary frame was unexpectedly built"),
+        }
+    }
+
+    #[test]
+    fn qualification_marker_matches_the_python_fd0_contract() {
+        assert_eq!(
+            qualification_launch::MARKER_NAME,
+            "KELP_QUALIFICATION_TEXT_LIMITS"
+        );
+        assert_eq!(qualification_launch::MARKER_VALUE, "1");
+        assert_eq!(
+            crate::local_qualification::MODEL_ALIAS,
+            "kelp-preview-local"
+        );
+    }
+
+    #[test]
+    fn qualification_profile_adds_only_the_fixed_marker_after_clearing_ambient_values() {
+        let dir = TempDir::new();
+        let settings = qualified_settings(Path::new("/usr/bin/python3"), dir.path());
+
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .env(qualification_launch::MARKER_NAME, "0")
+            .env("KELP_PROVIDER_API_KEY", API_KEY);
+        configure_environment(&mut command, &settings, LaunchProfile::Qualification);
+
+        let envs = explicit_environment(&command);
+        assert_eq!(
+            envs,
+            vec![
+                (
+                    "KELP_LOCAL_STATE_DIR".to_owned(),
+                    dir.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "KELP_PRIMARY_MODEL".to_owned(),
+                    crate::local_qualification::MODEL_ALIAS.to_owned(),
+                ),
+                (
+                    "KELP_PROVIDER_BASE_URL".to_owned(),
+                    QUALIFICATION_ENDPOINT.to_owned(),
+                ),
+                (
+                    qualification_launch::MARKER_NAME.to_owned(),
+                    qualification_launch::MARKER_VALUE.to_owned(),
+                ),
+            ]
+        );
+        assert!(!envs.iter().any(|(_, value)| value == QUALIFICATION_KEY));
+        assert!(!envs.iter().any(|(_, value)| value == API_KEY));
+    }
+
+    #[test]
+    fn qualification_endpoint_check_is_exact_and_canonical() {
+        for accepted in [
+            "http://127.0.0.1:1/v1",
+            "http://127.0.0.1:43210/v1",
+            "http://127.0.0.1:65535/v1",
+        ] {
+            assert!(qualification_launch::is_endpoint(accepted), "{accepted}");
+        }
+        for rejected in [
+            "",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:00/v1",
+            "http://127.0.0.1:043210/v1",
+            "http://127.0.0.1:65536/v1",
+            "http://127.0.0.1:999999/v1",
+            "http://127.0.0.1:+43210/v1",
+            "http://127.0.0.1:43210/v1/",
+            "http://127.0.0.1:43210/v1\n",
+            " http://127.0.0.1:43210/v1",
+            "http://127.0.0.1:43210/v1 ",
+            "https://127.0.0.1:43210/v1",
+            "HTTP://127.0.0.1:43210/v1",
+            "http://localhost:43210/v1",
+            "http://127.0.0.1:43210",
+            "http://127.0.0.1:43210/v2",
+            "http://127.0.0.1:43210/v1/chat/completions",
+            "http://127.0.0.1:/v1",
+            "http://127.0.0.1:43210/v1::",
+        ] {
+            assert!(!qualification_launch::is_endpoint(rejected), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn qualification_credential_check_is_exact_lowercase_hex() {
+        for accepted in [
+            QUALIFICATION_KEY,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(qualification_launch::is_credential(accepted));
+        }
+        let rejected = [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            format!("{}g", "a".repeat(63)),
+            format!(" {}", "a".repeat(63)),
+            format!("{}\n", "a".repeat(64)),
+        ];
+        for value in rejected {
+            assert!(!qualification_launch::is_credential(&value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn unacceptable_qualification_settings_are_refused_before_state_or_spawn() {
+        let dir = TempDir::new();
+        let python = dir.path().join("missing-python");
+        let state = dir.path().join("state");
+
+        // Owned values must outlive the borrowed settings in `variants`.
+        let uppercase_key = "A".repeat(64);
+        let short_key = "a".repeat(63);
+        let long_key = "a".repeat(65);
+
+        let mut variants: Vec<SupervisorSettings<'_>> = Vec::new();
+
+        let mut wrong_alias = qualified_settings(&python, &state);
+        wrong_alias.primary_model = Some("Kelp-Preview-Local");
+        variants.push(wrong_alias);
+
+        let mut absent_alias = qualified_settings(&python, &state);
+        absent_alias.primary_model = None;
+        variants.push(absent_alias);
+
+        let mut padded_alias = qualified_settings(&python, &state);
+        padded_alias.primary_model = Some("kelp-preview-local ");
+        variants.push(padded_alias);
+
+        for endpoint in [
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:043210/v1",
+            "http://127.0.0.1:65536/v1",
+            "http://127.0.0.1:43210/v1 ",
+            "https://127.0.0.1:43210/v1",
+            "http://127.0.0.1:43210",
+        ] {
+            let mut settings = qualified_settings(&python, &state);
+            settings.provider_base_url = Some(endpoint);
+            variants.push(settings);
+        }
+
+        let mut absent_endpoint = qualified_settings(&python, &state);
+        absent_endpoint.provider_base_url = None;
+        variants.push(absent_endpoint);
+
+        for key in [
+            uppercase_key.as_str(),
+            short_key.as_str(),
+            long_key.as_str(),
+            "",
+        ] {
+            let mut settings = qualified_settings(&python, &state);
+            settings.provider_api_key = key;
+            variants.push(settings);
+        }
+
+        assert_eq!(variants.len(), 3 + 6 + 1 + 4);
+        for settings in &variants {
+            match Supervisor::spawn_qualification(settings) {
+                Ok(_) => panic!("unacceptable qualification settings reached readiness"),
+                Err(error) => {
+                    assert!(
+                        matches!(error, SupervisorError::InvalidSettings(_)),
+                        "unexpected error: {error:?}"
+                    );
+                    let rendered = format!("{error:?} {error}");
+                    if !settings.provider_api_key.is_empty() {
+                        assert!(!rendered.contains(settings.provider_api_key));
+                    }
+                    if let Some(endpoint) = settings.provider_base_url {
+                        assert!(!rendered.contains(endpoint));
+                    }
+                }
+            }
+            assert!(
+                !state.exists(),
+                "refusal created the state directory before the spawn step"
+            );
+        }
+    }
+
+    #[test]
+    fn acceptable_qualification_settings_reach_the_spawn_step() {
+        let dir = TempDir::new();
+        let python = dir.path().join("missing-python");
+        let state = dir.path().join("state");
+        // Qualification never creates the state root: precreate the private
+        // leaf so the only remaining failure is the missing interpreter.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .expect("precreate private qualification state");
+        let settings = qualified_settings(&python, &state);
+        match Supervisor::spawn_qualification(&settings) {
+            Ok(_) => panic!("missing interpreter unexpectedly spawned"),
+            Err(error) => assert_eq!(error, SupervisorError::Spawn(std::io::ErrorKind::NotFound)),
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(&state).expect("stat").mode() & 0o7777,
+            0o700,
+            "spawn attempt must not change the precreated leaf"
+        );
+    }
+
+    #[test]
+    fn qualification_missing_state_is_refused_without_creation() {
+        let dir = TempDir::new();
+        let python = dir.path().join("missing-python");
+        let state = dir.path().join("state");
+        let settings = qualified_settings(&python, &state);
+        let before = std::fs::read_dir(dir.path())
+            .expect("read temp dir")
+            .count();
+
+        let error = Supervisor::spawn_qualification(&settings)
+            .err()
+            .expect("missing state must be refused");
+        assert!(
+            matches!(error, SupervisorError::InvalidSettings(_)),
+            "unexpected error: {error:?}"
+        );
+        assert!(!state.exists(), "refusal created the state directory");
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .expect("read temp dir")
+                .count(),
+            before,
+            "refusal mutated the temp directory"
+        );
+    }
+
+    #[test]
+    fn qualification_wrong_state_shape_is_refused_without_mutation() {
+        let dir = TempDir::new();
+        let python = dir.path().join("missing-python");
+
+        // A public directory is refused exactly as-is, never chmodded.
+        let public = dir.path().join("public");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&public)
+            .expect("create public leaf");
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755))
+            .expect("make leaf public");
+        let public_settings = qualified_settings(&python, &public);
+        let error = Supervisor::spawn_qualification(&public_settings)
+            .err()
+            .expect("public state must be refused");
+        assert!(
+            matches!(error, SupervisorError::InvalidSettings(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&public).expect("stat").mode() & 0o7777,
+            0o755,
+            "qualification must not repair an existing public leaf"
+        );
+
+        // A regular file with the exact 0700 bits is still not a directory.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"not a directory").expect("write file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700))
+            .expect("make file private");
+        let file_settings = qualified_settings(&python, &file);
+        let error = Supervisor::spawn_qualification(&file_settings)
+            .err()
+            .expect("regular-file state must be refused");
+        assert!(
+            matches!(error, SupervisorError::InvalidSettings(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("read file"),
+            b"not a directory",
+            "qualification must not rewrite a regular file"
+        );
+
+        // A symlink is refused without following it, even when its target is
+        // a valid private directory.
+        let target = dir.path().join("target");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .expect("create symlink target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("create state symlink");
+        let link_settings = qualified_settings(&python, &link);
+        let error = Supervisor::spawn_qualification(&link_settings)
+            .err()
+            .expect("symlink state must be refused");
+        assert!(
+            matches!(error, SupervisorError::InvalidSettings(_)),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).expect("readlink"),
+            target,
+            "qualification must not retarget the symlink"
+        );
+    }
+
+    #[test]
+    fn qualification_fixture_sees_the_marker_and_no_secret_on_argv_or_env() {
+        let Some(fixture) = skip_if_no_fixture() else {
+            return;
+        };
+        // Qualification requires the already descriptor-checked private leaf;
+        // precreate exactly what the admitted `ReadyLaunch` would hand over.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&fixture.state)
+            .expect("precreate private qualification state");
+        let settings = qualified_settings(&fixture.python, &fixture.state);
+        let mut command = Command::new(&fixture.python);
+        command
+            .arg(&fixture.script)
+            .arg("assert-qualification-env")
+            .arg(&fixture.state);
+        let mut supervisor =
+            match spawn_command_with_profile(&settings, command, LaunchProfile::Qualification) {
+                Ok(supervisor) => supervisor,
+                Err(error) => panic!("qualification fixture failed: {error:?}"),
+            };
+        assert_eq!(supervisor.endpoint().port(), FIXTURE_PORT);
+        let pid = child_pid(&supervisor);
+        supervisor.shutdown().expect("clean shutdown");
+        let outcome = supervisor.shutdown_outcome().expect("shutdown outcome");
+        assert!(outcome.clean_exit());
+        assert!(!outcome.forced());
+        assert!(!process_exists(pid));
     }
 }
 

@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -296,3 +297,95 @@ def test_authority_callback_base_exception_is_not_swallowed(tmp_path: Path) -> N
             next(frames)
     finally:
         store.close()
+
+
+def _interpose_events_after(
+    store: ChatStore, action: Callable[[], None]
+) -> None:
+    """Run ``action`` once inside an empty ``events_after`` read.
+
+    The read has already observed the log at ``after`` when ``action`` runs, so
+    appending and publishing here reproduces the real window between the
+    tailer's store read and its condition wait without sleeping.
+    """
+
+    real = store.events_after
+    fired = {"done": False}
+
+    def wrapper(thread_id: str, after: int = 0, *, limit: int = 500) -> list:
+        events = real(thread_id, after, limit=limit)
+        if not events and not fired["done"]:
+            fired["done"] = True
+            action()
+        return events
+
+    store.events_after = wrapper  # type: ignore[method-assign]
+
+
+def test_publish_after_empty_read_is_not_lost_to_the_wait(tmp_path: Path) -> None:
+    """A commit+publish between the read and the wait must not sit until the heartbeat."""
+
+    store, bus, thread_id = make_store(tmp_path)
+
+    def commit_after_empty() -> None:
+        store.append_event(thread_id, "token_delta", {"text": "raced"})
+        bus.publish(thread_id)
+
+    _interpose_events_after(store, commit_after_empty)
+    try:
+        frames = list(
+            sse_frames(
+                store, bus, thread_id, heartbeat=0.2, idle=10.0, max_events=1
+            )
+        )
+        assert len(frames) == 1
+        assert frames[0].startswith("id:")
+        assert _event(frames[0])["text"] == "raced"
+    finally:
+        store.close()
+
+
+def test_close_wakes_a_waiter_that_sampled_before_the_close() -> None:
+    bus = EventBus()
+    entry, generation = bus.watch("ses_close")
+    bus.close("ses_close")
+    # The close happened after the sample and before the wait: the predicate,
+    # not the missed notification, must release the waiter.
+    assert bus.wait_for_change(entry, generation, 0.2) is True
+    assert bus.is_closed("ses_close") is True
+
+
+def test_forget_retires_the_sampled_entry_without_aba() -> None:
+    bus = EventBus()
+    entry, generation = bus.watch("ses_forget")
+    bus.publish("ses_forget")
+    bus.forget("ses_forget")
+    # A waiter still holding the retired entry is released immediately instead
+    # of sleeping; a later stream gets a fresh entry and open state.
+    assert bus.wait_for_change(entry, generation, 0.2) is True
+    fresh, fresh_generation = bus.watch("ses_forget")
+    assert fresh is not entry
+    assert fresh_generation == 0
+    assert bus.is_closed("ses_forget") is False
+
+
+def test_bus_wait_preserves_timeout_semantics() -> None:
+    bus = EventBus()
+    assert bus.wait("ses_wait", 0.02) is False
+
+
+def test_bus_wait_samples_through_watch_so_a_racing_publish_is_not_lost() -> None:
+    """``wait`` must take its generation sample from ``watch``, not a split lookup."""
+
+    bus = EventBus()
+    real_watch = bus.watch
+
+    def watch_then_publish(thread_id: str) -> tuple[object, int]:
+        entry, generation = real_watch(thread_id)
+        bus.publish(thread_id)
+        return entry, generation
+
+    bus.watch = watch_then_publish  # type: ignore[method-assign]
+    # The publish lands after the sample but before the wait: the generation
+    # predicate, not the missed notification, releases the waiter.
+    assert bus.wait("ses_wait_sample", 0.2) is True

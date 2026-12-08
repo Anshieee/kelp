@@ -12,6 +12,31 @@
 //! process environment is cleared and rebuilt from a fixed nonsecret allowlist
 //! plus the required local state root.
 //!
+//! The ordinary profile serializes one plain `Vec<u8>` from serde-owned
+//! values. The qualification profile instead borrows the exact v1 keys,
+//! secrets, and nonce into one bounded, preallocated
+//! [`zeroize::Zeroizing<Vec<u8>>`] so no owned plaintext intermediate exists
+//! and the frame is wiped when its local drops after the handshake, on success
+//! or error. This is a custody/ownership property only: it is not a claim
+//! about kernel, C, or Python copies, core dumps, or swap.
+//!
+//! One additional profile exists behind the private `local-qualification`
+//! opt-in (Linux x86-64 and `bundled-runtime` together): the gated
+//! `Supervisor::spawn_qualification` keeps the same `env_clear`, the same
+//! `-I -B -m chat.local_serve` arguments, the same fd-0 JSON v1 frame, and the
+//! same bounded shutdown, and adds exactly one fixed, nonsecret marker
+//! (`KELP_QUALIFICATION_TEXT_LIMITS=1`) that the Python fd-0 entry reads from
+//! its own environment. That profile refuses, before any state directory or
+//! child exists, unless its settings already carry the frozen model alias, the
+//! canonical literal loopback endpoint, and a 64-byte lowercase hex provider
+//! credential. Those are structural restrictions on the launch shape, not
+//! evidence of entitlement, and the marker is never inferred from the alias or
+//! forwarded from the supervisor's ambient environment. Unlike the ordinary
+//! profile, the qualification profile never creates or repairs the state root:
+//! the caller supplies the already descriptor-checked private leaf, and a
+//! missing, non-directory, wrong-owner, or non-`0700` leaf is refused without
+//! mutation.
+//!
 //! The module is compiled only for Linux tests in this stage; no desktop
 //! entrypoint is bound to it.
 
@@ -28,6 +53,18 @@ use std::time::{Duration, Instant};
 
 use serde::de::{self, Visitor};
 use serde::Deserialize;
+// The ordinary owned builder (and its serde test projection) is compiled out
+// of the non-test qualification binary; the qualification frame borrows its
+// values directly instead.
+#[cfg(any(
+    test,
+    not(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))
+))]
 use serde_json::{Map, Value};
 
 /// Frozen protocol version carried by both frame types.
@@ -47,11 +84,60 @@ const LOOPBACK_HOST: &str = "127.0.0.1";
 /// Owner-only mode for a state root the supervisor creates. Existing roots
 /// must already have exactly this mode; the supervisor never chmods them.
 const STATE_DIR_MODE: u32 = 0o700;
+/// The frozen fd-0 entrypoint arguments. Both launch profiles use exactly this
+/// list; the qualification profile changes only the environment marker.
+const SIDECAR_ARGS: [&str; 4] = ["-I", "-B", "-m", "chat.local_serve"];
+
+/// Which launch profile a supervisor spawn uses.
+///
+/// This is a module-private typed argument, never a public settings field, and
+/// it is never inferred from the provider alias, the endpoint, or the ambient
+/// environment. Callers select the ordinary profile through
+/// [`Supervisor::spawn`] and the qualification profile only through the gated
+/// `Supervisor::spawn_qualification`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchProfile {
+    /// The ordinary Local sidecar: exactly the nonsecret allowlist.
+    ///
+    /// The non-test qualification-only binary compiles out every constructor
+    /// for this variant; the typed value is kept only because a match on it is
+    /// part of the shared profile helpers.
+    #[allow(dead_code)]
+    Ordinary,
+    /// The explicit qualification variant: the allowlist plus one fixed,
+    /// nonsecret marker.
+    #[cfg(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    Qualification,
+}
+
+impl LaunchProfile {
+    /// The single nonsecret marker this profile may add, if any.
+    fn qualification_marker(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Ordinary => None,
+            #[cfg(all(
+                feature = "local-qualification",
+                feature = "bundled-runtime",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            Self::Qualification => Some((
+                qualification_launch::MARKER_NAME,
+                qualification_launch::MARKER_VALUE,
+            )),
+        }
+    }
+}
 
 /// Everything the supervisor needs to launch and configure one sidecar.
 ///
 /// Deliberately not `Debug`: it holds credentials. Secrets travel only in the
-/// config frame produced by [`build_config`].
+/// one fd-0 config frame.
 pub struct SupervisorSettings<'a> {
     /// Trusted absolute interpreter path.
     pub python: &'a Path,
@@ -316,14 +402,23 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// Launch the production command and complete the v1 handshake.
+    ///
+    /// Present for the default, `local-dev`, ordinary bundled, and all test
+    /// builds. The non-test qualification-only binary has no ordinary launch;
+    /// see the fixed refusal in the cfg'd companion impl below.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(test)
+    )))]
     pub fn spawn(settings: &SupervisorSettings<'_>) -> Result<Self, SupervisorError> {
-        validate_settings(settings)?;
-        // Never canonicalize the interpreter: a virtualenv launcher is
-        // commonly a symlink, and resolving it would drop the venv's
-        // `sys.prefix`, making `-I -m chat.local_serve` miss the wheel.
-        let mut command = Command::new(settings.python);
-        command.args(["-I", "-B", "-m", "chat.local_serve"]);
-        spawn_command(settings, command)
+        spawn_command_with_profile(
+            settings,
+            sidecar_command(settings.python),
+            LaunchProfile::Ordinary,
+        )
     }
 
     pub fn endpoint(&self) -> LocalEndpoint {
@@ -348,10 +443,90 @@ impl Supervisor {
     }
 }
 
+/// Non-test qualification-only gate: the ordinary launch is not available.
+///
+/// `local_runtime::start_with_settings` still type-checks in this feature build
+/// even though no live path reaches it (the bundled non-test branch refuses
+/// before spawning and the `local-dev` entrypoint is not compiled). Removing
+/// this associated function outright would therefore fail the crate build on
+/// that frozen call site, so the exact cfg keeps a fixed, pre-validation
+/// refusal instead of an ordinary launch. It returns before settings
+/// validation, state-root inspection, entropy, or any child spawn.
+#[cfg(all(
+    feature = "local-qualification",
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(test)
+))]
+impl Supervisor {
+    #[allow(dead_code)]
+    pub fn spawn(_settings: &SupervisorSettings<'_>) -> Result<Self, SupervisorError> {
+        Err(SupervisorError::InvalidSettings(
+            "ordinary launch is not compiled into the qualification build",
+        ))
+    }
+}
+
 impl Drop for Supervisor {
     fn drop(&mut self) {
         let _ = self.guard.terminate();
     }
+}
+
+/// The explicit qualification launch variant.
+///
+/// Compiled only for Linux x86-64 with both `bundled-runtime` and the private
+/// `local-qualification` opt-in, exactly like the frozen qualification module
+/// it reads its alias from. Ordinary [`Supervisor::spawn`] never selects this
+/// profile, and nothing here is inferred from an alias or an ambient variable.
+#[cfg(all(
+    feature = "local-qualification",
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl Supervisor {
+    /// Launch the qualification-only sidecar variant and complete the v1
+    /// handshake.
+    ///
+    /// The settings must already carry the exact frozen
+    /// [`crate::local_qualification::MODEL_ALIAS`], the canonical literal
+    /// endpoint `http://127.0.0.1:<nonzero port>/v1`, and a 64-byte lowercase
+    /// hex provider credential. The future sole caller copies those exact
+    /// values from the same `PreparedBridge` launch. These checks are
+    /// structural and restrict-only: they bound the launch shape, and they are
+    /// not proof of eligibility, entitlement, or a live grant.
+    ///
+    /// Refusal is the fixed, content-free [`SupervisorError::InvalidSettings`]
+    /// and happens before the state directory is inspected or any child is
+    /// spawned. The state root must already exist as a real directory owned by
+    /// the effective UID with exactly `0700` permissions; the qualification
+    /// profile never creates, chmods, or repairs it. The leaf is then opened
+    /// with no-follow directory flags and compared with its `lstat` identity
+    /// immediately before the spawn. On success the environment is cleared
+    /// exactly as for the ordinary profile and gains only the fixed nonsecret
+    /// `KELP_QUALIFICATION_TEXT_LIMITS=1` marker; the provider credential still
+    /// travels only inside the fd-0 config frame, never on argv or in the
+    /// environment.
+    pub fn spawn_qualification(settings: &SupervisorSettings<'_>) -> Result<Self, SupervisorError> {
+        spawn_command_with_profile(
+            settings,
+            sidecar_command(settings.python),
+            LaunchProfile::Qualification,
+        )
+    }
+}
+
+/// Build the frozen fd-0 entry command for one interpreter.
+///
+/// Never canonicalize the interpreter: a virtualenv launcher is commonly a
+/// symlink, and resolving it would drop the venv's `sys.prefix`, making
+/// `-I -m chat.local_serve` miss the wheel.
+fn sidecar_command(python: &Path) -> Command {
+    let mut command = Command::new(python);
+    command.args(SIDECAR_ARGS);
+    command
 }
 
 struct ChildGuard {
@@ -511,6 +686,29 @@ fn prepare_state_dir(path: &Path) -> Result<(), SupervisorError> {
     ensure_private_state_dir(&metadata)
 }
 
+/// Select the state-root policy for one launch profile.
+///
+/// The ordinary profile keeps byte-for-byte the existing resolve/create helper.
+/// The qualification profile never calls it: the already descriptor-checked
+/// leaf must be present and private before the supervisor may hand it to the
+/// child, and a missing or changed leaf is a fixed refusal.
+fn prepare_state_dir_for_profile(
+    path: &Path,
+    profile: LaunchProfile,
+) -> Result<(), SupervisorError> {
+    #[cfg(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    if profile == LaunchProfile::Qualification {
+        return qualification_launch::prepare_existing_state_dir(path);
+    }
+    let _ = profile;
+    prepare_state_dir(path)
+}
+
 fn nearest_existing_ancestor(path: &Path) -> Result<PathBuf, SupervisorError> {
     let mut candidate = path.parent();
     while let Some(ancestor) = candidate {
@@ -567,6 +765,170 @@ fn validate_secret(value: &str) -> Result<(), SupervisorError> {
     Ok(())
 }
 
+/// Qualification-only launch literals and structural restrictions.
+///
+/// Compiled only for Linux x86-64 with both `bundled-runtime` and the private
+/// `local-qualification` opt-in. The module reads no environment, performs no
+/// I/O, and holds no secret: it only compares caller-supplied settings against
+/// fixed shapes, so the qualification profile cannot be selected implicitly or
+/// launched with a broader alias, endpoint, or credential than the exact one a
+/// future bridge launch supplies.
+#[cfg(all(
+    feature = "local-qualification",
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod qualification_launch {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    use super::{SupervisorError, SupervisorSettings, STATE_DIR_MODE};
+
+    /// Permission and special bits compared for an exact private mode.
+    const MODE_MASK: u32 = 0o7777;
+
+    /// Nonsecret marker the Python fd-0 entry reads from its own process
+    /// environment. It is set only by the explicitly selected qualification
+    /// profile, after `env_clear`.
+    pub(super) const MARKER_NAME: &str = "KELP_QUALIFICATION_TEXT_LIMITS";
+    /// The only marker value the Python fd-0 entry accepts as an opt-in.
+    pub(super) const MARKER_VALUE: &str = "1";
+
+    /// Exact frozen endpoint prefix.
+    const ENDPOINT_PREFIX: &str = "http://127.0.0.1:";
+    /// Exact frozen endpoint path.
+    const ENDPOINT_SUFFIX: &str = "/v1";
+    /// Exact provider credential length in bytes.
+    const CREDENTIAL_HEX_BYTES: usize = 64;
+
+    /// Restrict-only structural checks for the qualification profile.
+    ///
+    /// All three settings must match exactly; nothing is trimmed, normalized,
+    /// or lower-cased. Every refusal is a fixed, content-free
+    /// [`SupervisorError::InvalidSettings`] that never echoes a caller value.
+    pub(super) fn validate(settings: &SupervisorSettings<'_>) -> Result<(), SupervisorError> {
+        if settings.primary_model != Some(crate::local_qualification::MODEL_ALIAS) {
+            return Err(SupervisorError::InvalidSettings(
+                "qualification launch requires the frozen model alias",
+            ));
+        }
+        match settings.provider_base_url {
+            Some(endpoint) if is_endpoint(endpoint) => {}
+            _ => {
+                return Err(SupervisorError::InvalidSettings(
+                    "qualification launch requires the frozen loopback endpoint",
+                ))
+            }
+        }
+        if !is_credential(settings.provider_api_key) {
+            return Err(SupervisorError::InvalidSettings(
+                "qualification launch requires a 64-byte lowercase hex credential",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exactly `http://127.0.0.1:<nonzero canonical u16>/v1`.
+    ///
+    /// Canonical means plain ASCII decimal with no leading zero, no sign, no
+    /// whitespace, no scheme or authority variant, and no trailing bytes.
+    pub(super) fn is_endpoint(value: &str) -> bool {
+        let Some(port) = value
+            .strip_prefix(ENDPOINT_PREFIX)
+            .and_then(|rest| rest.strip_suffix(ENDPOINT_SUFFIX))
+        else {
+            return false;
+        };
+        is_canonical_port(port)
+    }
+
+    fn is_canonical_port(port: &str) -> bool {
+        if port.is_empty() || port.len() > 5 || port.starts_with('0') {
+            return false;
+        }
+        if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        matches!(port.parse::<u16>(), Ok(port) if port != 0)
+    }
+
+    /// Exactly 64 lowercase hexadecimal bytes.
+    pub(super) fn is_credential(value: &str) -> bool {
+        value.len() == CREDENTIAL_HEX_BYTES
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+
+    /// Require the qualification state leaf to already exist as a private,
+    /// current-user-owned real directory.
+    ///
+    /// This is deliberately not [`super::prepare_state_dir`]: it never creates,
+    /// chmods, or repairs anything, and it never adopts a missing path. The
+    /// caller passes the path returned immediately before handoff by the
+    /// descriptor-pinned `ReadyLaunch`; the leaf must still be present. After
+    /// an `lstat` shape check, the leaf is opened with `O_DIRECTORY |
+    /// O_NOFOLLOW | O_CLOEXEC` and the opened identity is compared with the
+    /// `lstat` identity, so a final-component symlink or substitution is
+    /// refused. Only the path string crosses to the child; this is not an
+    /// atomic handoff and makes no same-UID confinement claim.
+    pub(super) fn prepare_existing_state_dir(path: &Path) -> Result<(), SupervisorError> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SupervisorError::InvalidSettings(
+                    "qualification state directory must already exist",
+                ))
+            }
+            Err(error) => return Err(SupervisorError::Io(error.kind())),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(SupervisorError::InvalidSettings(
+                "qualification state directory must not be a symlink",
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(SupervisorError::InvalidSettings(
+                "qualification state directory must be a directory",
+            ));
+        }
+        if metadata.mode() & MODE_MASK != STATE_DIR_MODE {
+            return Err(SupervisorError::InvalidSettings(
+                "qualification state directory must already have private 0700 permissions",
+            ));
+        }
+        // `geteuid` is safe: libc exposes the process effective UID without
+        // touching any pointer or process state.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(SupervisorError::InvalidSettings(
+                "qualification state directory must be owned by the current user",
+            ));
+        }
+
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|error| SupervisorError::Io(error.kind()))?;
+        let opened = opened
+            .metadata()
+            .map_err(|error| SupervisorError::Io(error.kind()))?;
+        if !opened.is_dir()
+            || opened.dev() != metadata.dev()
+            || opened.ino() != metadata.ino()
+            || opened.uid() != metadata.uid()
+            || opened.mode() & MODE_MASK != metadata.mode() & MODE_MASK
+        {
+            return Err(SupervisorError::InvalidSettings(
+                "qualification state directory changed while it was validated",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn random_nonce() -> Result<String, SupervisorError> {
     random_hex::<16>()
 }
@@ -585,6 +947,302 @@ fn random_hex<const N: usize>() -> Result<String, SupervisorError> {
     Ok(value)
 }
 
+/// Qualification-only borrowed v1 frame serialization.
+///
+/// Compiled only for the private qualification gate. The serializer walks the
+/// exact v1 keys, the borrowed provider/owner/CSRF/session secrets, and the
+/// nonce directly into one preallocated [`zeroize::Zeroizing<Vec<u8>>`]; no
+/// `serde_json::Value`, owned `String`, or intermediate plaintext buffer is
+/// created. The bound is computed from the borrowed strings before any byte is
+/// written, and the writer enforces it on each append, so the buffer cannot
+/// grow past [`CONFIG_MAX_BYTES`] and cannot reallocate while plaintext is
+/// live.
+///
+/// This proves ownership/wipe-on-drop for this one Rust buffer only. The child
+/// socket, kernel copies, the Python parser, core dumps, and swap are outside
+/// this claim.
+#[cfg(all(
+    feature = "local-qualification",
+    feature = "bundled-runtime",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod qualification_wire {
+    use std::io::{self, Write};
+
+    use serde::ser::{Serialize, SerializeMap, Serializer};
+    use zeroize::Zeroizing;
+
+    use super::{
+        LocalCredentials, SupervisorError, SupervisorSettings, CONFIG_MAX_BYTES, PROTOCOL_VERSION,
+    };
+
+    const AUTH_TOKEN_KEY: &str = "KELP_AUTH_TOKEN";
+    const PROVIDER_API_KEY_KEY: &str = "KELP_PROVIDER_API_KEY";
+    const CSRF_TOKEN_KEY: &str = "KELP_CSRF_TOKEN";
+    const SESSION_SECRET_KEY: &str = "KELP_SESSION_SECRET";
+
+    /// Exact structural bytes for this key order, excluding the ten quote
+    /// bytes that surround the five string values:
+    /// `{"nonce":…,"secrets":{…},"type":"config","v":1}`.
+    const WIRE_STRUCTURAL_BYTES: usize = 130;
+
+    /// Wraps the one zeroizing output buffer and refuses any append that would
+    /// exceed its precomputed bound.
+    struct BoundedFrame {
+        buffer: Zeroizing<Vec<u8>>,
+        limit: usize,
+    }
+
+    impl BoundedFrame {
+        fn with_capacity(limit: usize) -> Self {
+            Self {
+                buffer: Zeroizing::new(Vec::with_capacity(limit)),
+                limit,
+            }
+        }
+
+        fn into_inner(self) -> Zeroizing<Vec<u8>> {
+            self.buffer
+        }
+    }
+
+    fn bound_error() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, "config frame bound")
+    }
+
+    impl Write for BoundedFrame {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let end = self
+                .buffer
+                .len()
+                .checked_add(data.len())
+                .ok_or_else(bound_error)?;
+            if end > self.limit {
+                return Err(bound_error());
+            }
+            // `with_capacity(limit)` and `end <= limit` mean this append
+            // cannot reallocate while the plaintext is live.
+            self.buffer.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct WireSecrets<'a> {
+        credentials: &'a LocalCredentials,
+        provider_api_key: &'a str,
+    }
+
+    impl Serialize for WireSecrets<'_> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            // Insertion order is the BTreeMap order used by the ordinary
+            // owned builder, so both paths emit byte-identical JSON.
+            let mut secrets = serializer.serialize_map(Some(4))?;
+            secrets.serialize_entry(AUTH_TOKEN_KEY, self.credentials.owner_token())?;
+            secrets.serialize_entry(CSRF_TOKEN_KEY, self.credentials.csrf_token())?;
+            secrets.serialize_entry(PROVIDER_API_KEY_KEY, self.provider_api_key)?;
+            secrets.serialize_entry(SESSION_SECRET_KEY, self.credentials.session_secret())?;
+            secrets.end()
+        }
+    }
+
+    struct WireConfig<'a> {
+        nonce: &'a str,
+        credentials: &'a LocalCredentials,
+        provider_api_key: &'a str,
+    }
+
+    impl Serialize for WireConfig<'_> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            let mut root = serializer.serialize_map(Some(4))?;
+            root.serialize_entry("nonce", self.nonce)?;
+            root.serialize_entry(
+                "secrets",
+                &WireSecrets {
+                    credentials: self.credentials,
+                    provider_api_key: self.provider_api_key,
+                },
+            )?;
+            root.serialize_entry("type", "config")?;
+            root.serialize_entry("v", &PROTOCOL_VERSION)?;
+            root.end()
+        }
+    }
+
+    /// Conservative upper bound for any escape expansion, checked before the
+    /// output allocation exists.
+    fn wire_upper_bound(parts: &[&str]) -> Result<usize, SupervisorError> {
+        let mut total = WIRE_STRUCTURAL_BYTES;
+        for part in parts {
+            let escaped = part
+                .len()
+                .checked_mul(6)
+                .ok_or(SupervisorError::ConfigTooLarge)?;
+            total = total
+                .checked_add(escaped)
+                .and_then(|value| value.checked_add(2))
+                .ok_or(SupervisorError::ConfigTooLarge)?;
+        }
+        if total > CONFIG_MAX_BYTES {
+            return Err(SupervisorError::ConfigTooLarge);
+        }
+        Ok(total)
+    }
+
+    /// Build the exact fd-0 v1 frame into one bounded zeroizing buffer.
+    pub(super) fn build_config(
+        settings: &SupervisorSettings<'_>,
+        nonce: &str,
+        credentials: &LocalCredentials,
+    ) -> Result<Zeroizing<Vec<u8>>, SupervisorError> {
+        let parts = [
+            nonce,
+            credentials.owner_token(),
+            settings.provider_api_key,
+            credentials.csrf_token(),
+            credentials.session_secret(),
+        ];
+        let bound = wire_upper_bound(&parts)?;
+
+        let mut writer = BoundedFrame::with_capacity(bound);
+        serde_json::to_writer(
+            &mut writer,
+            &WireConfig {
+                nonce,
+                credentials,
+                provider_api_key: settings.provider_api_key,
+            },
+        )
+        .map_err(|_| SupervisorError::ConfigTooLarge)?;
+
+        let bytes = writer.into_inner();
+        if bytes.is_empty() || bytes.len() > CONFIG_MAX_BYTES {
+            return Err(SupervisorError::ConfigTooLarge);
+        }
+        Ok(bytes)
+    }
+}
+
+/// One fd-0 config frame selected explicitly by launch profile.
+enum ConfigFrame {
+    /// Ordinary owned serde frame; unchanged from the pre-qualification path.
+    #[cfg(any(
+        test,
+        not(all(
+            feature = "local-qualification",
+            feature = "bundled-runtime",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))
+    ))]
+    Ordinary(Vec<u8>),
+    /// One bounded zeroizing qualification frame.
+    #[cfg(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    Qualification(zeroize::Zeroizing<Vec<u8>>),
+}
+
+impl ConfigFrame {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            #[cfg(any(
+                test,
+                not(all(
+                    feature = "local-qualification",
+                    feature = "bundled-runtime",
+                    target_os = "linux",
+                    target_arch = "x86_64"
+                ))
+            ))]
+            Self::Ordinary(bytes) => bytes,
+            #[cfg(all(
+                feature = "local-qualification",
+                feature = "bundled-runtime",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            Self::Qualification(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+/// Select the frozen ordinary builder or the qualification-only zeroizing
+/// builder. The profile is a typed argument set by the caller; nothing here
+/// infers it from an alias or the ambient environment.
+fn build_config_for_profile(
+    settings: &SupervisorSettings<'_>,
+    nonce: &str,
+    credentials: &LocalCredentials,
+    profile: LaunchProfile,
+) -> Result<ConfigFrame, SupervisorError> {
+    #[cfg(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    if profile == LaunchProfile::Qualification {
+        return Ok(ConfigFrame::Qualification(
+            qualification_wire::build_config(settings, nonce, credentials)?,
+        ));
+    }
+
+    #[cfg(any(
+        test,
+        not(all(
+            feature = "local-qualification",
+            feature = "bundled-runtime",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))
+    ))]
+    {
+        let _ = profile;
+        Ok(ConfigFrame::Ordinary(build_config(
+            settings,
+            nonce,
+            credentials,
+        )?))
+    }
+
+    #[cfg(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(test)
+    ))]
+    {
+        let _ = profile;
+        Err(SupervisorError::InvalidSettings(
+            "ordinary config is not compiled into the qualification build",
+        ))
+    }
+}
+
+#[cfg(any(
+    test,
+    not(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))
+))]
 fn build_config(
     settings: &SupervisorSettings<'_>,
     nonce: &str,
@@ -622,40 +1280,61 @@ fn build_config(
     Ok(bytes)
 }
 
+/// Ordinary spawn entry used by the default supervisor and fixture tests.
+///
+/// Compiled out of the non-test qualification-only binary together with the
+/// ordinary builder and `Supervisor::spawn`.
+#[cfg(any(
+    test,
+    not(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))
+))]
 fn spawn_command(
     settings: &SupervisorSettings<'_>,
+    command: Command,
+) -> Result<Supervisor, SupervisorError> {
+    spawn_command_with_profile(settings, command, LaunchProfile::Ordinary)
+}
+
+fn spawn_command_with_profile(
+    settings: &SupervisorSettings<'_>,
     mut command: Command,
+    profile: LaunchProfile,
 ) -> Result<Supervisor, SupervisorError> {
     validate_settings(settings)?;
-    prepare_state_dir(settings.state_dir)?;
+    // Profile restrictions run before the state root is resolved or created
+    // and before any child exists, so a rejected launch mutates nothing.
+    #[cfg(all(
+        feature = "local-qualification",
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        if profile == LaunchProfile::Qualification {
+            qualification_launch::validate(settings)?;
+        }
+    }
+    prepare_state_dir_for_profile(settings.state_dir, profile)?;
     let credentials = LocalCredentials::generate()?;
     let nonce = random_nonce()?;
-    let config = build_config(settings, &nonce, &credentials)?;
+    // The qualification profile explicitly selects the borrowed, bounded
+    // zeroizing buffer; the ordinary path keeps the unchanged owned builder.
+    let config = build_config_for_profile(settings, &nonce, &credentials, profile)?;
 
     let (parent, child_end) =
         UnixStream::pair().map_err(|error| SupervisorError::Io(error.kind()))?;
 
+    configure_environment(&mut command, settings, profile);
     command
-        .env_clear()
-        .env("KELP_LOCAL_STATE_DIR", settings.state_dir)
         .stdin(Stdio::from(OwnedFd::from(child_end)))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .current_dir(settings.state_dir);
-    if let Some(value) = settings
-        .provider_base_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        command.env("KELP_PROVIDER_BASE_URL", value);
-    }
-    if let Some(value) = settings
-        .primary_model
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        command.env("KELP_PRIMARY_MODEL", value);
-    }
 
     let child = command
         .spawn()
@@ -671,12 +1350,49 @@ fn spawn_command(
         shutdown_timeout: settings.shutdown_timeout,
         last_shutdown: None,
     };
-    let endpoint = guard.handshake(&config, &nonce, settings.handshake_timeout)?;
+    // The frame (and, for qualification, its zeroizing buffer) stays alive
+    // across the handshake and is wiped by `Drop` on this success path too.
+    let endpoint = guard.handshake(config.as_bytes(), &nonce, settings.handshake_timeout)?;
     Ok(Supervisor {
         guard,
         endpoint,
         credentials,
     })
+}
+
+/// Clear the inherited environment and rebuild it from the fixed nonsecret
+/// allowlist for the selected profile.
+///
+/// `env_clear` is unconditional and first, so no ambient variable - including
+/// an ambient qualification marker - is ever forwarded. The qualification
+/// profile appends exactly one fixed marker after the allowlist; the ordinary
+/// profile appends nothing, even when its provider alias equals the frozen
+/// qualification alias. Frame secrets never appear here.
+fn configure_environment(
+    command: &mut Command,
+    settings: &SupervisorSettings<'_>,
+    profile: LaunchProfile,
+) {
+    command
+        .env_clear()
+        .env("KELP_LOCAL_STATE_DIR", settings.state_dir);
+    if let Some(value) = settings
+        .provider_base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        command.env("KELP_PROVIDER_BASE_URL", value);
+    }
+    if let Some(value) = settings
+        .primary_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        command.env("KELP_PRIMARY_MODEL", value);
+    }
+    if let Some((name, value)) = profile.qualification_marker() {
+        command.env(name, value);
+    }
 }
 
 fn exchange(

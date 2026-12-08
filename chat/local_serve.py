@@ -45,6 +45,11 @@ from .local_channel import (
 
 __all__ = ["main"]
 
+#: Private, non-secret qualifier handshake. Only this FD-0-controlled process
+#: reads it, and only from its own environment; it is never composed into the
+#: server mapping, the config frame, a kernel setting, or a log line.
+_QUALIFICATION_TEXT_LIMITS_ENV = "KELP_QUALIFICATION_TEXT_LIMITS"
+
 #: Bound on one watcher poll and on joining the watcher thread.
 _WATCH_POLL_SECONDS = 0.1
 _WATCH_JOIN_SECONDS = 2.0
@@ -250,6 +255,24 @@ class _Status:
         return True
 
 
+def _qualification_history_limits() -> bool:
+    """Read the private qualifier marker from this process's own environment.
+
+    Only the FD-0-controlled Local entrypoint calls this, after the
+    authenticated config frame has been parsed and before any server state is
+    built. A missing marker keeps the ordinary behavior; the literal ``"1"``
+    opts in. Any other present value is a fixed refusal, and the raw value is
+    never echoed, logged, or copied into the composed server mapping.
+    """
+
+    raw = os.environ.get(_QUALIFICATION_TEXT_LIMITS_ENV)
+    if raw is None:
+        return False
+    if raw == "1":
+        return True
+    raise ProtocolError("invalid_config")
+
+
 def _run(channel: socket.socket) -> int:
     # Import only after the bootstrap has consumed and blinded fd 0.
     try:
@@ -279,6 +302,17 @@ def _run(channel: socket.socket) -> int:
         )
         config = parse_config(payload)
         status.nonce = config.nonce
+
+        # The qualifier marker is a private process-environment handshake. It
+        # is read only here, after the config frame authenticated the channel
+        # and before any server state is built, and it never enters the
+        # composed mapping below.
+        try:
+            qualification_history_limits = _qualification_history_limits()
+        except ProtocolError:
+            status.error("invalid_config")
+            return 2
+
         environ = compose_environ(os.environ, config)
 
         active = _Watcher(channel, stop)
@@ -320,12 +354,20 @@ def _run(channel: socket.socket) -> int:
                 stop.set()
 
         try:
+            # Forward the opt-in only when it is actually set: ``False`` is the
+            # historical composition call shape used by the server seam and
+            # the build default, so an ordinary boot stays byte-for-byte the
+            # same call. A malformed marker never reaches here.
+            serve_options: dict[str, Any] = {}
+            if qualification_history_limits:
+                serve_options["qualification_history_limits"] = True
             result = serve(
                 server_config,
                 environ=environ,
                 local_only=True,
                 on_listening=on_listening,
                 stop_event=stop,
+                **serve_options,
             )
         except ServerError:
             status.error("invalid_config")

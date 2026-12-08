@@ -23,7 +23,7 @@ import StopRoundedIcon from "@mui/icons-material/StopRounded";
 
 import { MessageBody, MessagePlaceholder } from "./Blocks";
 import { type Message } from "./bridge";
-import { useChat } from "./useChat";
+import { useChat, useChatDraft } from "./useChat";
 import { hideOverlay, onOverlayFocus, openFullApp, resizeOverlay } from "./tauri";
 
 // The window is exactly this wide in both states; only the height changes.
@@ -34,10 +34,9 @@ const EXPANDED = { width: WIDTH, height: 440 };
 export default function OverlayPanel() {
   const chat = useChat();
   const [expanded, setExpanded] = useState(false);
-  const [draft, setDraft] = useState("");
+  const { draft, setDraft, submitDraft } = useChatDraft(chat);
   const [screenNote, setScreenNote] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const resumed = useRef(false);
 
   const hosted = chat.mode === "hosted";
   const ready = chat.phase === "ready";
@@ -55,7 +54,7 @@ export default function OverlayPanel() {
   // Approvals are hosted-only. Passing the callback on Local/unknown would put
   // actionable Approve/Deny buttons on a stale card even though the bridge
   // refuses the decision.
-  const decide = hosted ? chat.decide : undefined;
+  const decide = hosted && !chat.actionsBlocked && !chat.lifecyclePending ? chat.decide : undefined;
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -71,20 +70,19 @@ export default function OverlayPanel() {
       onOverlayFocus((focused) => {
         if (!focused) return;
         setExpanded(false);
-        void chat.startSession();
+        void chat.recoverOnFocus({ resumeHosted: true });
       }),
-    [chat.startSession],
+    [chat.recoverOnFocus],
   );
 
   // Continue the most recent conversation so history is there when the panel
   // opens. A brand-new thread is only created once the user actually sends.
   useEffect(() => {
-    if (!ready || resumed.current) return;
+    if (!ready || chat.actionsBlocked || chat.activeId || chat.creating) return;
     const latest = chat.threads[0];
     if (!latest) return;
-    resumed.current = true;
     void chat.openThread(latest.id);
-  }, [ready, chat.threads, chat.openThread]);
+  }, [ready, chat.actionsBlocked, chat.activeId, chat.creating, chat.threads, chat.openThread]);
 
   function collapse() {
     setExpanded(false);
@@ -117,16 +115,14 @@ export default function OverlayPanel() {
     void resizeOverlay(EXPANDED.width, EXPANDED.height);
   }
 
-  async function send() {
-    const trimmed = draft.trim();
-    if (!trimmed || !ready) return;
-    if (!expanded) expand();
-    setDraft("");
-    if (!chat.activeId) await chat.newChat();
-    await chat.send(trimmed);
-  }
+  const canSend = ready && !chat.actionsBlocked && Boolean(draft.trim()) && !chat.busy && !chat.dispatchPending &&
+    Boolean(chat.sendTarget || chat.emptyCreateTarget);
 
-  const canSend = ready && Boolean(draft.trim()) && !chat.busy;
+  function send() {
+    if (!canSend || (!chat.sendTarget && !chat.isCurrentEmptyTarget(chat.emptyCreateTarget))) return;
+    if (!expanded) expand();
+    void submitDraft(chat.sendTarget, chat.emptyCreateTarget);
+  }
 
   return (
     <Box
@@ -159,7 +155,7 @@ export default function OverlayPanel() {
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
-              if (canSend) void send();
+              send();
             }
           }}
           placeholder={placeholder}
@@ -195,10 +191,20 @@ export default function OverlayPanel() {
             <OpenInFullRoundedIcon fontSize="small" />
           )}
         </IconButton>
-        {chat.busy ? (
+        {chat.lifecyclePending && !expanded && (
+          <Button
+            size="small"
+            onClick={() => void chat.recover()}
+            sx={{ minWidth: 0, px: 1, flexShrink: 0 }}
+          >
+            Retry
+          </Button>
+        )}
+        {chat.busy && !chat.lifecyclePending ? (
           <IconButton
             size="small"
             aria-label="Stop"
+            disabled={chat.actionsBlocked}
             onClick={() => void chat.stop()}
             sx={{ background: "rgba(25,24,23,0.08)" }}
           >
@@ -208,7 +214,7 @@ export default function OverlayPanel() {
           <IconButton
             size="small"
             aria-label="Send"
-            onClick={() => void send()}
+            onClick={send}
             disabled={!canSend}
             sx={{
               background: "primary.main",
@@ -272,6 +278,16 @@ export default function OverlayPanel() {
                     ? "Sign in from the full app to chat here."
                     : chat.failure?.message ?? "Kelp is unavailable right now."}
               </Typography>
+              {chat.phase === "error" && (
+                <Button
+                  size="small"
+                  variant="outlined"
+                  sx={{ mb: 1 }}
+                  onClick={() => void chat.recover()}
+                >
+                  Retry
+                </Button>
+              )}
               <Button
                 size="small"
                 variant="contained"
@@ -283,6 +299,22 @@ export default function OverlayPanel() {
             </Stack>
           ) : (
             <Box sx={{ flex: 1, minHeight: 0, overflowY: "auto", px: 2, py: 1.5 }}>
+              {chat.lifecyclePending && !chat.failure && (
+                <Stack direction="row" alignItems="center" spacing={1} sx={{ mb: 1 }}>
+                  <Typography variant="body2" color="text.secondary">
+                    Waiting for the live turn to catch up.
+                  </Typography>
+                  <Button size="small" onClick={() => void chat.recover()}>Retry</Button>
+                </Stack>
+              )}
+              {(chat.failure || (!chat.lifecyclePending && chat.needsReconnect)) && (
+                <Stack direction="row" alignItems="center" spacing={1}>
+                  <Typography variant="body2" color="error">
+                    {chat.failure?.message ?? "The live stream dropped."}
+                  </Typography>
+                  <Button size="small" onClick={() => void chat.recover()}>Retry</Button>
+                </Stack>
+              )}
               {chat.messages.length === 0 ? (
                 <Typography variant="body2" color="text.secondary">
                   Ask anything — I'll pick it up from wherever we left off.

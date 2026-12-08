@@ -733,6 +733,7 @@ def build_app(
     provider: Any | None = None,
     environ: Mapping[str, str] | None = None,
     local_only: bool = False,
+    qualification_history_limits: bool = False,
 ) -> Application:
     """Build the full runtime and run boot recovery exactly once.
 
@@ -742,7 +743,20 @@ def build_app(
     payments, or credential broker. ``ChatAPI`` also receives that same mapping
     so no capacity, session, or limiter default falls back to ``os.environ``.
     The default path is the unchanged hosted runtime.
+
+    ``qualification_history_limits`` is an explicit private-adaptor opt-in for
+    the sealed Local composition. It is never read from ``environ`` or the
+    process environment here, and a Hosted boot refuses it before any
+    directory, lock, or provider exists.
     """
+
+    if qualification_history_limits and not local_only:
+        # The marker belongs to the dedicated Local launch adapter only. Refuse
+        # before ``ensure_directories``, the database lock, or provider setup.
+        raise ConfigError(
+            "invalid_config",
+            "qualification_history_limits requires the sealed Local runtime.",
+        )
 
     if local_only:
         if environ is None:
@@ -884,6 +898,9 @@ def build_app(
             entitlements=(
                 StaticEntitlementStore.from_env(source) if local_only else None
             ),
+            # Explicit private-adaptor opt-in only; never derived from the
+            # model alias, ambient environment, or the composed mapping.
+            qualification_history_limits=qualification_history_limits,
         )
         # Publish persisted spend before the first scrape: the gauge is derived
         # from the records on disk, so a restart shows the real total.
@@ -1145,6 +1162,7 @@ def serve(
     provider: Any | None = None,
     environ: Mapping[str, str] | None = None,
     local_only: bool = False,
+    qualification_history_limits: bool = False,
     on_listening: Callable[[str, int, Any], None] | None = None,
     stop_event: threading.Event | None = None,
 ) -> int:
@@ -1157,13 +1175,21 @@ def serve(
     another thread; the server loop observes it between requests.
     ``local_only`` selects the sealed Local application profile and the L1
     loopback adapter; the default is the unchanged hosted runtime.
+    ``qualification_history_limits`` is the explicit private qualifier opt-in
+    forwarded to ``build_app``; this function never reads the marker from the
+    environment. ``False`` is the historical composition call shape and is
+    therefore omitted when forwarding.
     """
 
+    build_options: dict[str, Any] = {}
+    if qualification_history_limits:
+        build_options["qualification_history_limits"] = True
     app = build_app(
         config,
         provider=provider,
         environ=environ,
         local_only=local_only,
+        **build_options,
     )
     try:
         server = make_server(

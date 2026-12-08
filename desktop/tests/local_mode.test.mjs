@@ -108,13 +108,38 @@ function Probe({ hook }) {
  */
 function installInvoke(handlers) {
   const calls = [];
+  let hosted = false;
+  let generation = 1n;
+  let authAttempt = 0;
   globalThis.__KELP_INVOKE__ = async (command, args) => {
     calls.push({ command, args });
+    if (command === "bridge_hosted_session_generation") {
+      assert.equal(hosted, true, "only confirmed Hosted mode queries generation");
+      return { generation: String(generation) };
+    }
+    if (/^bridge_(?:api|open_stream|close_stream)$/.test(command)) {
+      if (!hosted) {
+        assert.equal(Object.hasOwn(args, "expectedGeneration"), false, "Local IPC is untagged");
+      } else if (args.expectedGeneration !== String(generation)) {
+        throw { status: 409, code: "hosted_session_changed", message: "The hosted session changed.", retryable: false };
+      }
+    }
     const handler = handlers[command];
     if (handler === undefined) {
       throw { status: 0, code: "unexpected_command", message: `unexpected ${command}`, retryable: false };
     }
-    return typeof handler === "function" ? handler(args, calls) : handler;
+    if (command === "bridge_sign_out") {
+      authAttempt++;
+      generation++;
+    }
+    const attempt = command === "bridge_sign_in" ? ++authAttempt : null;
+    const result = typeof handler === "function" ? await handler(args, calls) : handler;
+    if (command === "bridge_backend") hosted = result === "hosted";
+    if (command === "bridge_sign_in" && result?.ok === true) {
+      if (attempt !== authAttempt) throw { status: 409, code: "sign_in_superseded", retryable: false };
+      return { ok: true, generation: String(++generation) };
+    }
+    return result;
   };
   return calls;
 }
@@ -202,8 +227,8 @@ describe("useChat mode gating", () => {
     // The explicit mode lookup is the very first IPC call; nothing chat-shaped
     // runs before it.
     assert.deepEqual(
-      calls.map((call) => call.command).slice(0, 2),
-      ["bridge_backend", "bridge_api"],
+      calls.map((call) => call.command).slice(0, 3),
+      ["bridge_backend", "bridge_hosted_session_generation", "bridge_api"],
     );
 
     const signedIn = await callHook(() => handle.hook.current.signIn("owner-bearer"));
@@ -374,7 +399,7 @@ describe("useChat mode gating", () => {
     // with no confirmed mode every chat action is a no-op, not a guess.
     await callHook(() => handle.hook.current.openThread("t1"));
     await callHook(() => handle.hook.current.newChat());
-    await callHook(() => handle.hook.current.send("hello"));
+    assert.equal(await callHook(() => handle.hook.current.send(null, "hello")), "blocked");
     await callHook(() => handle.hook.current.stop());
     await callHook(() => handle.hook.current.retry());
     await callHook(() => handle.hook.current.decide("a1", "approve"));
@@ -878,7 +903,7 @@ describe("useChat hosted sign-out receipts", () => {
 
   it("hosted: a chat action that fails after logout cannot replace the fixed warning", async () => {
     const sendGate = deferred();
-    const { handle } = await readyHook({
+    const { handle, calls } = await readyHook({
       bridge_api: (args) => {
         const key = `${args.method} ${String(args.path).split("?")[0]}`;
         if (key === "GET /api/threads") return { threads: [THREAD] };
@@ -893,11 +918,15 @@ describe("useChat hosted sign-out receipts", () => {
       bridge_sign_out: { ok: true, revoked: 0, revocation: "unconfirmed" },
     });
 
-    await callHook(() => handle.hook.current.openThread("t1"));
+    const target = await callHook(() => handle.hook.current.openThread("t1"));
+    assert.ok(target, "the original session obtained a ready target");
     let sending;
     await TestRenderer.act(async () => {
-      sending = handle.hook.current.send("hello");
+      sending = handle.hook.current.send(target, "hello");
     });
+    assert.equal(calls.filter(({ command, args }) =>
+      command === "bridge_api" && args.method === "POST" && args.path === "/api/threads/t1/turns"
+    ).length, 1, "the stale failure is from a POST actually started before sign-out");
     assert.equal(await callHook(() => handle.hook.current.signOut()), true);
 
     sendGate.reject({
@@ -906,7 +935,7 @@ describe("useChat hosted sign-out receipts", () => {
       message: "The turn did not start.",
       retryable: true,
     });
-    await callHook(() => sending);
+    assert.equal(await callHook(() => sending), "failed");
     await flush();
     // A failure from the old session must not close the sign-in dialog or
     // displace the receipt's fixed warning.
@@ -1043,6 +1072,94 @@ describe("App mounts the hosted-only surfaces behind the mode", () => {
   });
 });
 
+describe("New chat exposes an exact accessible name", () => {
+  const root = new URL("..", import.meta.url);
+  const read = (rel) => readFileSync(new URL(rel, root), "utf8");
+
+  it("labels the primary New chat Button, not any other control", () => {
+    const app = read("src/App.tsx");
+    // Collect complete JSX blocks for actual MUI <Button> elements (not
+    // IconButton) so an attribute added to some unrelated control cannot
+    // satisfy this contract. The primary New chat control is the single
+    // Button that both invokes chat.newChat() and renders the visible copy.
+    const buttons = [];
+    let cursor = 0;
+    for (;;) {
+      const start = app.indexOf("<Button", cursor);
+      if (start === -1) break;
+      const close = app.indexOf("</Button>", start);
+      assert.notEqual(close, -1, "every <Button> closes");
+      buttons.push(app.slice(start, close + "</Button>".length));
+      cursor = close + "</Button>".length;
+    }
+    const newChat = buttons.filter(
+      (block) => block.includes("chat.newChat()") && />\s*New chat\s*</.test(block),
+    );
+    assert.equal(newChat.length, 1, "one Button owns the handler and the visible copy");
+
+    const [block] = newChat;
+    assert.match(
+      block,
+      /aria-label="New chat"/,
+      "the primary New chat Button has an explicit accessible name",
+    );
+    // The accessible name, visible copy, add icon, click handler, and
+    // readiness/auth gates all belong to the same control.
+    assert.match(block, /startIcon=\{<AddRoundedIcon \/>\}/);
+    assert.match(block, /onClick=\{\(\) => void chat\.newChat\(\)\}/);
+    assert.match(block, /disabled=\{chat\.phase !== "ready" \|\| chat\.actionsBlocked\}/);
+    assert.match(block, />\s*New chat\s*</);
+  });
+});
+
+describe("Sidebar thread rows do not duplicate the New chat landmark", () => {
+  const root = new URL("..", import.meta.url);
+  const read = (rel) => readFileSync(new URL(rel, root), "utf8");
+
+  // The sealed `journey_ready_composer/landmark_ambiguous` diagnostic proves
+  // more than one eligible exact "New chat" landmark exists. The primary
+  // Button above already owns that exact accessible name, so a persisted
+  // thread literally titled "New chat" must not add a second one. Only that
+  // exact title gets a distinct "Open New chat" name; ordinary rows keep the
+  // thread title as their accessible name (the later `_chat_journey`
+  // first-prompt history reopen locates rows by that exact title text).
+  it("overrides only the exact New chat title on the mapped thread row", () => {
+    const app = read("src/App.tsx");
+
+    // Isolate the actual row inside group.threads.map, not the primary
+    // Button or any unrelated control.
+    const mapStart = app.indexOf("group.threads.map((thread) => (");
+    assert.notEqual(mapStart, -1, "the sidebar maps group.threads");
+    const start = app.indexOf("<ListItemButton", mapStart);
+    assert.notEqual(start, -1, "the mapped row is a ListItemButton");
+    const close = app.indexOf("</ListItemButton>", start);
+    assert.notEqual(close, -1, "the mapped row closes");
+    const row = app.slice(start, close + "</ListItemButton>".length);
+
+    // The visible title, selection, and open handler stay on the same row.
+    assert.match(row, /key=\{thread\.id\}/);
+    assert.match(row, /selected=\{thread\.id === chat\.activeId\}/);
+    assert.match(row, /onClick=\{\(\) => void chat\.openThread\(thread\.id\)\}/);
+    assert.match(row, /primary=\{thread\.title \|\| "Untitled"\}/);
+
+    // Exactly one aria-label, and it is the exact-title conditional:
+    // "Open New chat" only for title === "New chat"; every other title keeps
+    // its natural accessible name via undefined (no blanket prefix).
+    assert.equal(
+      row.split("aria-label").length - 1,
+      1,
+      "the row has exactly one aria-label",
+    );
+    assert.match(
+      row,
+      /aria-label=\{thread\.title === "New chat" \? "Open New chat" : undefined\}/,
+      "only the exact New chat title gets the disambiguated name",
+    );
+    assert.doesNotMatch(row, /aria-label="New chat"/);
+    assert.doesNotMatch(row, /"Open "|\+\s*thread\.title|`Open \$\{/);
+  });
+});
+
 describe("Overlay and transcript keep hosted auth/approval actions behind the mode", () => {
   const root = new URL("..", import.meta.url);
   const read = (rel) => readFileSync(new URL(rel, root), "utf8");
@@ -1079,7 +1196,7 @@ describe("Overlay and transcript keep hosted auth/approval actions behind the mo
 
   it("OverlayPanel: approval decisions are only wired on hosted", () => {
     const overlay = read("src/OverlayPanel.tsx");
-    assert.match(overlay, /const decide = hosted \? chat\.decide : undefined;/);
+    assert.match(overlay, /const decide = hosted && !chat\.actionsBlocked && !chat\.lifecyclePending \? chat\.decide : undefined;/);
     assert.match(overlay, /onDecide=\{decide\}/);
     assert.match(
       overlay,
@@ -1089,7 +1206,7 @@ describe("Overlay and transcript keep hosted auth/approval actions behind the mo
 
   it("App: the transcript receives no decision handler outside hosted", () => {
     const app = read("src/App.tsx");
-    assert.match(app, /onDecide=\{hosted \? chat\.decide : undefined\}/);
+    assert.match(app, /onDecide=\{hosted && !chat\.actionsBlocked && !chat\.lifecyclePending \? chat\.decide : undefined\}/);
     assert.match(
       app,
       /onDecide\?: \(id: string, decision: "approve" \| "deny"\) => void;/,
@@ -1101,7 +1218,8 @@ describe("Overlay and transcript keep hosted auth/approval actions behind the mo
     assert.match(blocks, /\{pending && onDecide \? \(/);
     // The read-only status caption remains the fallback for every other state,
     // including a stale pending card in a Local transcript.
-    assert.match(blocks, /APPROVAL_STATUS\[approval\.status\] \?\? approval\.status/);
+    assert.match(blocks, /statusLabel\(APPROVAL_STATUS, approval\.status\)/);
+    assert.match(blocks, /Object\.hasOwn\(labels, status\) \? labels\[status\] : status/);
     assert.doesNotMatch(blocks, /onDecide\?\.\(/, "no no-op buttons behind an optional call");
   });
 });

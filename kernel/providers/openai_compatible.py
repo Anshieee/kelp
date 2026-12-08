@@ -332,6 +332,35 @@ def _wire_message(names: _ToolNames, message: Mapping[str, Any]) -> dict[str, An
     return wired
 
 
+def completion_payload(
+    request: ChatRequest, names: _ToolNames | None = None
+) -> dict[str, Any]:
+    """The exact JSON object this client posts for ``request``.
+
+    The shape is part of the wire contract (model, messages, stream,
+    ``include_usage``, temperature, optional ``max_tokens`` and tools). It is
+    factored out so a caller that must bound the raw request bytes can measure
+    what the client will actually send instead of duplicating this composition.
+    Pass the same ``names`` registry the stream will use for event restoration;
+    a fresh one is sufficient when the request has no tools.
+    """
+
+    names = names or _ToolNames()
+    payload: dict[str, Any] = {
+        "model": request.model,
+        "messages": [_wire_message(names, message) for message in request.messages],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "temperature": request.temperature,
+    }
+    if request.max_tokens is not None:
+        payload["max_tokens"] = max(1, int(request.max_tokens))
+    if request.tools:
+        payload["tools"] = [_wire_tool(names, tool) for tool in request.tools]
+        payload["tool_choice"] = "auto"
+    return payload
+
+
 @dataclass
 class _CallAccumulator:
     call_id: str = ""
@@ -665,24 +694,12 @@ class OpenAICompatibleClient:
             "Accept-Encoding": "identity",
         }
         names = _ToolNames()
-        payload: dict[str, Any] = {
-            "model": request.model,
-            "messages": [
-                _wire_message(names, message) for message in request.messages
-            ],
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "temperature": request.temperature,
-        }
-        if request.max_tokens is not None:
-            payload["max_tokens"] = max(1, int(request.max_tokens))
-        if request.tools:
-            payload["tools"] = [_wire_tool(names, tool) for tool in request.tools]
-            payload["tool_choice"] = "auto"
+        payload = completion_payload(request, names)
 
         url = endpoint.completions_url
         # KEL-22: one ledger row per call. Counts only — the payload itself
-        # (the transcript) never touches the ledger.
+        # (the transcript) never touches the ledger. This historical accounting
+        # encoding is intentionally not the transport's encoder.
         request_bytes = len(
             json.dumps(
                 payload, ensure_ascii=False, separators=(",", ":"), default=str

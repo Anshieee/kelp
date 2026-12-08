@@ -596,6 +596,235 @@ fn hosted_sign_in_acceptance_requires_2xx_ok_session_and_matching_csrf() {
 }
 
 #[test]
+fn hosted_generation_is_canonical_and_malformed_values_have_one_local_error() {
+    let maximum = json!("18446744073709551615");
+    assert_eq!(parse_expected_generation(Some(&maximum)).unwrap(), u64::MAX);
+    assert_eq!(parse_expected_generation(Some(&json!("0"))).unwrap(), 0);
+
+    for bad in [
+        None,
+        Some(json!(null)),
+        Some(json!(0)),
+        Some(json!(false)),
+        Some(json!({"generation": "0"})),
+        Some(json!(["0"])),
+        Some(json!("")),
+        Some(json!("00")),
+        Some(json!("+0")),
+        Some(json!("-0")),
+        Some(json!(" 0")),
+        Some(json!("0\n")),
+        Some(json!("1e2")),
+        Some(json!("１")),
+        Some(json!("18446744073709551616")),
+    ] {
+        let error = parse_expected_generation(bad.as_ref()).expect_err("noncanonical generation");
+        assert_eq!(error.code, "hosted_generation_required");
+        assert_eq!(error.status, 400);
+        assert!(!error.retryable);
+    }
+}
+
+#[test]
+fn hosted_transition_orders_rest_capture_registration_and_close_against_old_authority() {
+    for clear in [false, true] {
+        let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
+        let hosted = bridge.hosted().unwrap();
+        assert_eq!(
+            bridge.hosted_session_generation().unwrap(),
+            json!({"generation": "0"})
+        );
+        publish(hosted, &bridge.streams, "csrf-old");
+        assert_eq!(
+            bridge.hosted_session_generation().unwrap(),
+            json!({"generation": "1"})
+        );
+
+        // Force old-first admission on all three command paths.
+        let (old_client, old_csrf) = hosted.snapshot(1).unwrap();
+        let old = hosted
+            .register_stream(&bridge.streams, "thread_1", 0, 1)
+            .unwrap();
+        let old_closed = hosted
+            .register_stream(&bridge.streams, "thread_2", 0, 1)
+            .unwrap();
+        hosted.close_stream(&bridge.streams, "thread_2", 1).unwrap();
+        assert_eq!(old.session_generation, 1);
+        assert!(!*old.cancel_rx.borrow());
+        assert!(*old_closed.cancel_rx.borrow());
+
+        if clear {
+            let cleared = bridge.take_hosted_session_for_sign_out(hosted).unwrap();
+            assert_eq!(cleared.generation, 2);
+            assert_eq!(cleared.revocation.unwrap().1, "csrf-old");
+        } else {
+            publish(hosted, &bridge.streams, "csrf-new");
+        }
+        assert_eq!(old_csrf.as_deref(), Some("csrf-old"));
+        assert!(old_client
+            .get("https://kelp.example.com/api/threads")
+            .build()
+            .is_ok());
+        assert!(*old.cancel_rx.borrow());
+        assert!(!bridge.streams.is_current("thread_1", old.registration));
+        assert_eq!(
+            bridge.hosted_session_generation().unwrap(),
+            json!({"generation": "2"})
+        );
+
+        // Force new-first admission: stale invokes cannot even replace or
+        // cancel a later registration using the exact same thread id.
+        let expected_csrf = if clear { None } else { Some("csrf-new") };
+        assert_eq!(hosted.snapshot(2).unwrap().1.as_deref(), expected_csrf);
+        let new = hosted
+            .register_stream(&bridge.streams, "thread_1", 0, 2)
+            .unwrap();
+        assert_eq!(new.session_generation, 2);
+        let next_token = bridge.streams.next_generation.load(Ordering::SeqCst);
+        for error in [
+            hosted
+                .snapshot(1)
+                .err()
+                .expect("stale REST capture returned a client"),
+            hosted
+                .register_stream(&bridge.streams, "thread_1", 0, 1)
+                .err()
+                .expect("stale open admitted a stream"),
+            hosted
+                .close_stream(&bridge.streams, "thread_1", 1)
+                .expect_err("stale close was admitted"),
+        ] {
+            assert_eq!(error.code, "hosted_session_changed");
+            assert_eq!(error.status, 409);
+            assert!(!error.retryable);
+        }
+        assert_eq!(
+            bridge.streams.next_generation.load(Ordering::SeqCst),
+            next_token
+        );
+        assert!(bridge.streams.is_current("thread_1", new.registration));
+        assert!(!*new.cancel_rx.borrow());
+        hosted.close_stream(&bridge.streams, "thread_1", 2).unwrap();
+        assert!(*new.cancel_rx.borrow());
+    }
+}
+
+#[test]
+fn committed_generation_exhaustion_refuses_publish_and_clear_without_partial_mutation() {
+    let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
+    let hosted = bridge.hosted().unwrap();
+    publish(hosted, &bridge.streams, "csrf-old");
+    let attempt = begin_epoch(hosted);
+    hosted.session.lock().unwrap().generation = u64::MAX;
+    let old = hosted
+        .register_stream(&bridge.streams, "thread_1", 0, u64::MAX)
+        .unwrap();
+    assert_eq!(
+        bridge.hosted_session_generation().unwrap(),
+        json!({"generation": "18446744073709551615"})
+    );
+
+    assert_eq!(
+        hosted.begin_attempt().unwrap_err().code,
+        "session_unavailable"
+    );
+    assert_eq!(
+        hosted.commit_session(
+            &bridge.streams,
+            attempt,
+            HostedBridge::client(),
+            "csrf-new".into()
+        ),
+        Err(CommitError::Unavailable),
+    );
+    let error = bridge.take_hosted_session_for_sign_out(hosted).unwrap_err();
+    assert_eq!(error.code, "session_unavailable");
+    assert_eq!(guarded_epoch(hosted), attempt);
+    assert_eq!(
+        hosted.snapshot(u64::MAX).unwrap().1.as_deref(),
+        Some("csrf-old")
+    );
+    assert!(bridge.streams.is_current("thread_1", old.registration));
+    assert!(!*old.cancel_rx.borrow());
+}
+
+#[test]
+fn unsigned_hosted_clear_advances_generation_and_drains_without_a_revocation_snapshot() {
+    let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
+    let hosted = bridge.hosted().unwrap();
+    let old = hosted
+        .register_stream(&bridge.streams, "thread_1", 0, 0)
+        .unwrap();
+    let cleared = bridge.take_hosted_session_for_sign_out(hosted).unwrap();
+    assert!(cleared.revocation.is_none());
+    assert_eq!(cleared.generation, 1);
+    assert_eq!(
+        bridge.hosted_session_generation().unwrap(),
+        json!({"generation": "1"})
+    );
+    assert_eq!(
+        hosted.snapshot(0).unwrap_err().code,
+        "hosted_session_changed"
+    );
+    assert!(hosted.snapshot(1).unwrap().1.is_none());
+    assert!(*old.cancel_rx.borrow());
+}
+
+#[test]
+fn hosted_wire_metadata_is_exact_and_local_stream_shapes_are_unchanged() {
+    assert_eq!(generation_payload(23), json!({"generation": "23"}));
+    assert_eq!(sign_in_payload(23), json!({"ok": true, "generation": "23"}));
+
+    let raw = frame_event(
+        "t1",
+        "id: 5\nevent: chunk\ndata: {\"sessionGeneration\":\"not authority\"}\n\n",
+    )
+    .unwrap();
+    assert_eq!(
+        stream_payload(raw.clone(), Some(23)),
+        json!({"threadId": "t1", "id": "5", "event": "chunk", "data": {"sessionGeneration":"not authority"}, "sessionGeneration": "23"}),
+    );
+    assert_eq!(
+        stream_payload(raw, None),
+        json!({"threadId": "t1", "id": "5", "event": "chunk", "data": {"sessionGeneration":"not authority"}}),
+    );
+    for state in ["open", "error", "closed"] {
+        assert_eq!(
+            stream_payload(json!({"threadId": "t1", "state": state}), Some(23)),
+            json!({"threadId": "t1", "state": state, "sessionGeneration": "23"}),
+        );
+        assert_eq!(
+            stream_payload(json!({"threadId": "t1", "state": state}), None),
+            json!({"threadId": "t1", "state": state}),
+        );
+    }
+    let local = Bridge::local(dummy_transport(), Arc::new(AtomicBool::new(false)));
+    let error = local.hosted_session_generation().unwrap_err();
+    assert_eq!(error.code, "local_hosted_session_generation_unavailable");
+    assert!(!error.retryable);
+}
+
+#[test]
+fn exhausted_attempt_epoch_refuses_clear_without_draining_or_revoking() {
+    let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
+    let hosted = bridge.hosted().expect("hosted backend");
+    publish(hosted, &bridge.streams, "csrf-old");
+    let old = hosted
+        .register_stream(&bridge.streams, "thread_1", 0, 1)
+        .expect("registration");
+    hosted.session.lock().expect("session lock").epoch = u64::MAX;
+
+    let error = bridge
+        .take_hosted_session_for_sign_out(hosted)
+        .expect_err("an exhausted transition must not hand out a revocation snapshot");
+    assert_eq!(error.code, "session_unavailable");
+    assert_eq!(guarded_epoch(hosted), u64::MAX);
+    assert_eq!(snapshot_csrf(hosted).as_deref(), Some("csrf-old"));
+    assert!(bridge.streams.is_current("thread_1", old.registration));
+    assert!(!*old.cancel_rx.borrow());
+}
+
+#[test]
 fn hosted_sign_in_epochs_prevent_late_resurrection() {
     let bridge = HostedBridge::from_configured(Some("https://kelp.example.com".to_string()));
     let streams = StreamRegistry::new();
@@ -614,7 +843,7 @@ fn hosted_sign_in_epochs_prevent_late_resurrection() {
     );
     assert_eq!(
         bridge.commit_session(&streams, second, client.clone(), "new".into()),
-        Ok(())
+        Ok(1)
     );
     assert_eq!(snapshot_csrf(&bridge).as_deref(), Some("new"));
     assert!(
@@ -628,6 +857,7 @@ fn hosted_sign_in_epochs_prevent_late_resurrection() {
     let (old_client, old_csrf) = bridge
         .take_session_for_sign_out(&streams)
         .expect("sign-out")
+        .revocation
         .expect("signed-in snapshot");
     assert_eq!(old_csrf, "new");
     assert!(snapshot_csrf(&bridge).is_none());
@@ -645,7 +875,7 @@ fn hosted_sign_in_epochs_prevent_late_resurrection() {
     let newer = begin_epoch(&bridge);
     assert_eq!(
         bridge.commit_session(&streams, newer, old_client, "newer".into()),
-        Ok(())
+        Ok(3)
     );
     assert_eq!(snapshot_csrf(&bridge).as_deref(), Some("newer"));
 }
@@ -660,9 +890,10 @@ fn hosted_sign_in_publication_preserves_the_previous_session_on_failure() {
     let first = begin_epoch(&bridge);
     assert_eq!(
         bridge.commit_session(&streams, first, HostedBridge::client(), "old".into()),
-        Ok(())
+        Ok(1)
     );
     assert_eq!(snapshot_csrf(&bridge).as_deref(), Some("old"));
+    let old = bridge.register_stream(&streams, "thread_1", 0, 1).unwrap();
 
     // A candidate jar can hold perfectly good cookies while the body disagrees.
     // The publication step must reject it and leave the old session in place.
@@ -747,8 +978,11 @@ fn hosted_sign_in_publication_preserves_the_previous_session_on_failure() {
     assert_eq!(snapshot_csrf(&bridge).as_deref(), Some("old"));
 
     // The current epoch publishes the same candidate.
+    assert_eq!(bridge.generation().unwrap(), 1);
+    assert!(streams.is_current("thread_1", old.registration));
+    assert!(!*old.cancel_rx.borrow());
     let current = begin_epoch(&bridge);
-    assert!(bridge
+    let generation = bridge
         .publish_sign_in(
             &streams,
             current,
@@ -757,10 +991,15 @@ fn hosted_sign_in_publication_preserves_the_previous_session_on_failure() {
             &url,
             &app_url,
             201,
-            &body
+            &body,
         )
-        .is_ok());
+        .unwrap();
+    assert_eq!(
+        sign_in_payload(generation),
+        json!({"ok": true, "generation": "2"})
+    );
     assert_eq!(snapshot_csrf(&bridge).as_deref(), Some("csrf-0123456789"));
+    assert!(*old.cancel_rx.borrow());
 }
 
 #[test]
@@ -847,7 +1086,8 @@ fn publish(bridge: &HostedBridge, streams: &StreamRegistry, csrf: &str) {
 /// committed identity through this, so the snapshot's local refusal has one
 /// explicit escape hatch in tests only.
 fn snapshot_csrf(bridge: &HostedBridge) -> Option<String> {
-    bridge.snapshot().expect("healthy session lock").1
+    let generation = bridge.generation().expect("healthy session lock");
+    bridge.snapshot(generation).expect("committed identity").1
 }
 
 /// The epoch stored inside the guarded session, read under the same lock every
@@ -862,38 +1102,36 @@ fn hosted_sign_out_drains_old_streams_before_a_fresh_registration() {
     let (bridge, streams) = hosted_bridge_with_streams();
     publish(&bridge, &streams, "csrf-old");
 
-    let (_client, csrf, generation, receiver) = bridge
-        .register_stream(&streams, "thread_1")
+    let old = bridge
+        .register_stream(&streams, "thread_1", 0, 1)
         .expect("registration");
-    assert_eq!(csrf.as_deref(), Some("csrf-old"));
-    assert!(streams.is_current("thread_1", generation));
+    assert_eq!(old.session_generation, 1);
+    assert!(streams.is_current("thread_1", old.registration));
 
     let snapshot = bridge
         .take_session_for_sign_out(&streams)
         .expect("sign-out")
+        .revocation
         .expect("committed session");
     assert_eq!(snapshot.1, "csrf-old");
     assert!(
-        *receiver.borrow(),
+        *old.cancel_rx.borrow(),
         "sign-out must cancel the stream registered under the old session"
     );
     assert!(
-        !streams.is_current("thread_1", generation),
+        !streams.is_current("thread_1", old.registration),
         "the old session's registration survived the sign-out drain"
     );
 
     // A stream opened after the transition binds to the fresh unsigned client
     // and must not be cancelled by the drain that already happened.
-    let (_client, csrf, fresh_generation, fresh_receiver) = bridge
-        .register_stream(&streams, "thread_1")
+    let fresh = bridge
+        .register_stream(&streams, "thread_1", 0, 2)
         .expect("registration");
+    assert_eq!(fresh.session_generation, 2);
+    assert!(streams.is_current("thread_1", fresh.registration));
     assert!(
-        csrf.is_none(),
-        "post-sign-out registration reused the old CSRF"
-    );
-    assert!(streams.is_current("thread_1", fresh_generation));
-    assert!(
-        !*fresh_receiver.borrow(),
+        !*fresh.cancel_rx.borrow(),
         "a stream opened after the sign-out was cancelled by it"
     );
 }
@@ -903,24 +1141,24 @@ fn hosted_sign_in_commit_drains_streams_from_the_previous_session() {
     let (bridge, streams) = hosted_bridge_with_streams();
     publish(&bridge, &streams, "csrf-old");
 
-    let (_client, csrf, generation, receiver) = bridge
-        .register_stream(&streams, "thread_1")
+    let old = bridge
+        .register_stream(&streams, "thread_1", 0, 1)
         .expect("registration");
-    assert_eq!(csrf.as_deref(), Some("csrf-old"));
+    assert_eq!(old.session_generation, 1);
 
     publish(&bridge, &streams, "csrf-new");
     assert!(
-        *receiver.borrow(),
+        *old.cancel_rx.borrow(),
         "a new sign-in must cancel streams opened with the old session"
     );
-    assert!(!streams.is_current("thread_1", generation));
+    assert!(!streams.is_current("thread_1", old.registration));
 
-    let (_client, csrf, fresh_generation, fresh_receiver) = bridge
-        .register_stream(&streams, "thread_1")
+    let fresh = bridge
+        .register_stream(&streams, "thread_1", 0, 2)
         .expect("registration");
-    assert_eq!(csrf.as_deref(), Some("csrf-new"));
-    assert!(streams.is_current("thread_1", fresh_generation));
-    assert!(!*fresh_receiver.borrow());
+    assert_eq!(fresh.session_generation, 2);
+    assert!(streams.is_current("thread_1", fresh.registration));
+    assert!(!*fresh.cancel_rx.borrow());
 }
 
 #[test]
@@ -957,32 +1195,19 @@ fn hosted_sign_out_and_registration_are_serialized() {
             );
             std::thread::spawn(move || {
                 barrier.wait();
-                bridge.register_stream(&streams, &id)
+                bridge.register_stream(&streams, &id, 0, 1)
             })
         };
 
         sign_out.join().expect("sign-out thread");
-        let (_client, csrf, generation, receiver) = register
-            .join()
-            .expect("registration thread")
-            .expect("registration");
-
-        // Either order is valid, but never "registered with the old session and
-        // still the owner". The session lock makes the pair total: a
-        // registration that saw the old CSRF was drained by the sign-out, and
-        // one that survived saw the fresh unsigned client.
-        assert!(
-            !(csrf.is_some() && streams.is_current(&id, generation)),
-            "round {round}: an old-session registration survived sign-out"
-        );
-        assert!(
-            !(csrf.is_some() && !*receiver.borrow()),
-            "round {round}: an old-session registration was not cancelled"
-        );
-        assert!(
-            !(csrf.is_none() && !streams.is_current(&id, generation)),
-            "round {round}: a post-sign-out registration was drained"
-        );
+        match register.join().expect("registration thread") {
+            Ok(old) => {
+                assert_eq!(old.session_generation, 1);
+                assert!(!streams.is_current(&id, old.registration), "round {round}");
+                assert!(*old.cancel_rx.borrow(), "round {round}");
+            }
+            Err(error) => assert_eq!(error.code, "hosted_session_changed", "round {round}"),
+        }
     }
 }
 
@@ -1019,34 +1244,23 @@ fn hosted_sign_in_and_registration_are_serialized() {
             );
             std::thread::spawn(move || {
                 barrier.wait();
-                bridge.register_stream(&streams, &id)
+                bridge.register_stream(&streams, &id, 0, 1)
             })
         };
 
         assert_eq!(
             sign_in.join().expect("sign-in thread"),
-            Ok(()),
+            Ok(2),
             "round {round}: the only attempt in this test must publish"
         );
-        let (_client, csrf, generation, receiver) = register
-            .join()
-            .expect("registration thread")
-            .expect("registration");
-
-        // A registration that saw the old CSRF must have been drained by the
-        // commit; a registration that survived must hold the new session.
-        assert!(
-            !(csrf.as_deref() == Some("csrf-old") && streams.is_current(&id, generation)),
-            "round {round}: an old-session registration survived the new sign-in"
-        );
-        assert!(
-            !(csrf.as_deref() == Some("csrf-old") && !*receiver.borrow()),
-            "round {round}: an old-session registration was not cancelled"
-        );
-        assert!(
-            !(csrf.as_deref() == Some("csrf-new") && !streams.is_current(&id, generation)),
-            "round {round}: a post-sign-in registration was drained"
-        );
+        match register.join().expect("registration thread") {
+            Ok(old) => {
+                assert_eq!(old.session_generation, 1);
+                assert!(!streams.is_current(&id, old.registration), "round {round}");
+                assert!(*old.cancel_rx.borrow(), "round {round}");
+            }
+            Err(error) => assert_eq!(error.code, "hosted_session_changed", "round {round}"),
+        }
     }
 }
 
@@ -1155,8 +1369,8 @@ fn a_poisoned_session_lock_refuses_sign_out_and_still_stops_the_streams() {
     let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
     let hosted = bridge.hosted().expect("hosted backend");
     publish(hosted, &bridge.streams, "csrf-old");
-    let (_client, _csrf, generation, receiver) = hosted
-        .register_stream(&bridge.streams, "thread_1")
+    let old = hosted
+        .register_stream(&bridge.streams, "thread_1", 0, 1)
         .expect("registration");
 
     poison_session_lock(hosted);
@@ -1182,10 +1396,10 @@ fn a_poisoned_session_lock_refuses_sign_out_and_still_stops_the_streams() {
     // Best effort: streams bound to the un-clearable session are still stopped,
     // even though the identity itself could not be swapped.
     assert!(
-        *receiver.borrow(),
+        *old.cancel_rx.borrow(),
         "the failed sign-out left the old stream running"
     );
-    assert!(!bridge.streams.is_current("thread_1", generation));
+    assert!(!bridge.streams.is_current("thread_1", old.registration));
 }
 
 #[test]
@@ -1253,12 +1467,13 @@ fn hosted_sign_out_and_a_newer_attempt_are_ordered_by_the_session_lock() {
     let (captured_client, captured_csrf) = bridge
         .take_session_for_sign_out(&streams)
         .expect("sign-out")
+        .revocation
         .expect("committed session");
     assert_eq!(captured_csrf, "csrf-old");
     assert!(snapshot_csrf(&bridge).is_none());
     // The replacement client was built before the critical section and is a
     // real, usable unsigned identity, not a placeholder.
-    let (fresh_client, fresh_csrf) = bridge.snapshot().expect("healthy session");
+    let (fresh_client, fresh_csrf) = bridge.snapshot(2).expect("healthy session");
     assert!(fresh_csrf.is_none());
     assert!(fresh_client
         .get("https://kelp.example.com/api/threads")
@@ -1266,25 +1481,22 @@ fn hosted_sign_out_and_a_newer_attempt_are_ordered_by_the_session_lock() {
         .is_ok());
     assert_eq!(
         guarded_epoch(&bridge),
-        before.wrapping_add(1),
+        before + 1,
         "the sign-out must advance the epoch inside the guarded session"
     );
 
-    // A second sign-out on the already-unsigned slot is still a clean no-op:
-    // only an unusable lock is an error.
-    assert!(
-        bridge
-            .take_session_for_sign_out(&streams)
-            .expect("second sign-out")
-            .is_none(),
-        "an unsigned slot still has a session to report"
-    );
+    // A second sign-out clears again but has no session to revoke.
+    let cleared = bridge
+        .take_session_for_sign_out(&streams)
+        .expect("second sign-out");
+    assert_eq!(cleared.generation, 3);
+    assert!(cleared.revocation.is_none());
 
     let newer = begin_epoch(&bridge);
     assert_eq!(guarded_epoch(&bridge), newer);
     assert_eq!(
         bridge.commit_session(&streams, newer, captured_client, "csrf-new".into()),
-        Ok(())
+        Ok(4)
     );
     assert_eq!(
         snapshot_csrf(&bridge).as_deref(),
@@ -1304,11 +1516,12 @@ fn hosted_sign_out_and_a_newer_attempt_are_ordered_by_the_session_lock() {
             HostedBridge::client(),
             "csrf-new".into()
         ),
-        Ok(())
+        Ok(1)
     );
     let (_client, csrf) = bridge
         .take_session_for_sign_out(&streams)
         .expect("sign-out")
+        .revocation
         .expect("committed session");
     assert_eq!(csrf, "csrf-new");
     assert!(snapshot_csrf(&bridge).is_none());
@@ -1339,7 +1552,7 @@ fn poison_registry_lock(streams: &StreamRegistry) {
 #[test]
 fn a_healthy_unsigned_snapshot_still_uses_the_committed_client() {
     let (bridge, _streams) = hosted_bridge_with_streams();
-    let (client, csrf) = bridge.snapshot().expect("healthy session lock");
+    let (client, csrf) = bridge.snapshot(0).expect("healthy session lock");
 
     // Genuinely unsigned: no CSRF half, but a usable client. The ordinary REST
     // path is unchanged — the request reaches the server and gets its 401
@@ -1365,7 +1578,7 @@ fn a_poisoned_snapshot_is_a_local_refusal_not_an_unsigned_request() {
     // local, fixed, and non-retryable — never a transport error and never a
     // request.
     let error = bridge
-        .snapshot()
+        .snapshot(1)
         .expect_err("a poisoned session lock must not yield an unsigned client");
     assert_eq!(error.code, "session_unavailable");
     assert_eq!(error.status, 500);
@@ -1374,23 +1587,65 @@ fn a_poisoned_snapshot_is_a_local_refusal_not_an_unsigned_request() {
 }
 
 #[test]
+fn hosted_metadata_and_close_fail_closed_on_poison() {
+    let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
+    let hosted = bridge.hosted().unwrap();
+    let live = hosted
+        .register_stream(&bridge.streams, "thread_1", 0, 0)
+        .unwrap();
+    poison_session_lock(hosted);
+    assert_eq!(
+        bridge.hosted_session_generation().unwrap_err().code,
+        "session_unavailable",
+    );
+    assert_eq!(
+        hosted
+            .close_stream(&bridge.streams, "thread_1", 0)
+            .unwrap_err()
+            .code,
+        "session_unavailable",
+    );
+    assert!(!*live.cancel_rx.borrow());
+
+    let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
+    let hosted = bridge.hosted().unwrap();
+    poison_registry_lock(&bridge.streams);
+    let error = hosted
+        .close_stream(&bridge.streams, "thread_1", 0)
+        .unwrap_err();
+    assert_eq!(error.code, "stream_registry_unavailable");
+    assert!(!error.retryable);
+    assert_eq!(
+        hosted
+            .close_stream(&bridge.streams, "thread_1", 1)
+            .unwrap_err()
+            .code,
+        "hosted_session_changed",
+    );
+}
+
+#[test]
 fn stream_registration_is_refused_locally_and_never_as_transport() {
     let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
     let hosted = bridge.hosted().expect("hosted backend");
     publish(hosted, &bridge.streams, "csrf-old");
 
-    // Healthy: accepted, and bound to the committed CSRF.
-    let (_client, csrf, generation, _rx) = hosted
-        .register_stream(&bridge.streams, "thread_1")
+    // Healthy: accepted, and bound to the committed session.
+    let live = hosted
+        .register_stream(&bridge.streams, "thread_1", 17, 1)
         .expect("registration");
-    assert_eq!(csrf.as_deref(), Some("csrf-old"));
-    assert!(bridge.streams.is_current("thread_1", generation));
+    assert_eq!(live.session_generation, 1);
+    assert_eq!(
+        live.url.as_str(),
+        "https://kelp.example.com/api/threads/thread_1/stream?after=17",
+    );
+    assert!(bridge.streams.is_current("thread_1", live.registration));
 
     // Poisoned session lock: the stream open is refused before any task is
     // spawned, with the same fixed session refusal as every other path.
     poison_session_lock(hosted);
     let error = hosted
-        .register_stream(&bridge.streams, "thread_2")
+        .register_stream(&bridge.streams, "thread_2", 0, 1)
         .expect_err("a poisoned session lock must refuse the stream");
     assert_eq!(error.code, "session_unavailable");
     assert!(!error.retryable);
@@ -1401,13 +1656,13 @@ fn stream_registration_is_refused_locally_and_never_as_transport() {
 fn a_poisoned_registry_refuses_stream_open_with_a_fixed_error() {
     let bridge = Bridge::hosted_with_server(Some("https://kelp.example.com"));
     let hosted = bridge.hosted().expect("hosted backend");
-    let (_client, _csrf, generation, _rx) = hosted
-        .register_stream(&bridge.streams, "thread_1")
+    let live = hosted
+        .register_stream(&bridge.streams, "thread_1", 0, 0)
         .expect("registration");
     poison_registry_lock(&bridge.streams);
 
     let error = hosted
-        .register_stream(&bridge.streams, "thread_2")
+        .register_stream(&bridge.streams, "thread_2", 0, 0)
         .expect_err("a poisoned registry must refuse the stream");
     assert_eq!(error.code, "stream_registry_unavailable");
     assert_eq!(error.status, 500);
@@ -1417,9 +1672,11 @@ fn a_poisoned_registry_refuses_stream_open_with_a_fixed_error() {
     // The registration from before the poison owns its slot but can no longer
     // emit: a poisoned registry is never used for ownership checks.
     let emitted = AtomicUsize::new(0);
-    assert!(!bridge.streams.emit_if_current("thread_1", generation, || {
-        emitted.fetch_add(1, Ordering::SeqCst);
-    }));
+    assert!(!bridge
+        .streams
+        .emit_if_current("thread_1", live.registration, || {
+            emitted.fetch_add(1, Ordering::SeqCst);
+        }));
     assert_eq!(emitted.load(Ordering::SeqCst), 0);
 }
 
@@ -1503,4 +1760,49 @@ fn hosted_sign_in_requires_the_cookies_on_app_routes_too() {
         ],
     );
     assert!(accepted_session_cookies(&api_scoped, &sign_in_url, &app_url).is_ok());
+}
+
+#[test]
+fn local_stream_feed_bounds_an_incomplete_frame() {
+    let mut buffer = String::new();
+    let chunk = vec![b'x'; LOCAL_STREAM_FRAME_LIMIT + 4096];
+    let mut frames = 0;
+    assert!(feed_local_stream(
+        &mut buffer,
+        &chunk,
+        LOCAL_STREAM_FRAME_LIMIT,
+        |_| frames += 1,
+    ));
+    assert_eq!(frames, 0);
+    assert!(
+        buffer.len() <= LOCAL_STREAM_FRAME_LIMIT + 1,
+        "retained {} bytes",
+        buffer.len()
+    );
+}
+
+#[test]
+fn local_stream_feed_drains_complete_frames() {
+    let mut buffer = String::new();
+    let mut frames = Vec::new();
+    assert!(!feed_local_stream(
+        &mut buffer,
+        b"data: one\n\ndata: two\n\n",
+        LOCAL_STREAM_FRAME_LIMIT,
+        |frame| frames.push(frame.to_string()),
+    ));
+    assert_eq!(frames, vec!["data: one\n\n", "data: two\n\n"]);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn local_stream_feed_completes_a_frame_split_across_chunks() {
+    let mut buffer = String::new();
+    let mut frames = 0;
+    assert!(!feed_local_stream(&mut buffer, b"data: split\n", 16, |_| {
+        frames += 1
+    }));
+    assert!(!feed_local_stream(&mut buffer, b"\n", 16, |_| frames += 1));
+    assert_eq!(frames, 1);
+    assert!(buffer.is_empty());
 }

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import re
 import sqlite3
 import threading
@@ -21,13 +22,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
+import httpx
+
 from kernel import (
     AgentLoop,
     CancelToken,
+    ChatRequest,
     KernelConfig,
     TurnBudget,
 )
 from kernel import events as kernel_events
+from kernel.providers.openai_compatible import completion_payload
 from kernel.text_filter import ConfiguredTextFilter
 from kernel.usage import SpendGuard, SpendState, UsageStore, state_payload
 from openshell.approvals import ApprovalStore
@@ -64,6 +69,7 @@ from .store import (
     APPROVAL_TRANSITIONS,
     LIVE_TURN_STATES,
     ChatStore,
+    SkillApprovalExecution,
     ThreadBusyError,
     iso_now,
     new_id,
@@ -108,6 +114,24 @@ _RUN_STATUS_BY_REASON = {
     "interrupted": RunStatus.INTERRUPTED,
 }
 _MAX_TEXT_CHARS = 8000
+# Qualification-only transcript bounds, measured in strict UTF-8 bytes. They
+# are enforced solely when ``ChatService`` is composed with
+# ``qualification_history_limits=True`` on the selected history plus exactly
+# one current prompt. The ordinary path keeps the existing character and store
+# byte budgets.
+_QUALIFICATION_MESSAGE_BYTES = 4096
+_QUALIFICATION_REQUEST_BYTES = 16384
+#: The sealed Local bridge/projector accepts at most 31 messages and a raw
+#: provider JSON body of at most 64 KiB (`sidecar_wire::MAX_MESSAGES` and
+#: `MAX_RAW_BYTES`). Content-byte limits alone do not bound either: JSON
+#: escaping can multiply a fitting transcript past the raw cap.
+_QUALIFICATION_MAX_MESSAGES = 31
+_QUALIFICATION_RAW_BYTES = 64 * 1024
+_QUALIFICATION_MODEL = "kelp-preview-local"
+_QUALIFICATION_MAX_TOKENS = 4096
+_QUALIFICATION_MIN_TEMPERATURE = 0.0
+_QUALIFICATION_MAX_TEMPERATURE = 2.0
+
 # The existing configured-value policy: only exact strings of at least four
 # characters are captured for redaction and the ingress predicate.
 _MIN_SECRET_VALUE_CHARS = 4
@@ -437,6 +461,7 @@ class ChatService:
         billing: BillingSink | None = None,
         scrub_values: Sequence[str] = (),
         tool_projection: ToolProjection | None = None,
+        qualification_history_limits: bool = False,
     ):
         self.store = store
         self.bus = EventBus()
@@ -496,6 +521,9 @@ class ChatService:
         )
         self._approval_ttl = float(approval_ttl_seconds)
         self._tools = list(tools)
+        # A future supervisor composition may enable this; nothing in the
+        # server, launcher, config, or model alias activates it in this slice.
+        self._qualification_history_limits = qualification_history_limits
         #: Names the model was actually offered. Anything else in a tool-call
         #: event is model-authored and is bucketed as ``unknown`` for every
         #: observability sink.
@@ -509,6 +537,10 @@ class ChatService:
         self._waiter_loops: dict[str, asyncio.AbstractEventLoop] = {}
         self._waiting_approval: dict[str, str] = {}
         self._live_blocks: dict[str, list[dict[str, Any]]] = {}
+        # Serialize token commits and approval projections through the live
+        # alias. Acquire before entering the store; never hold across an await
+        # or while emitting notifications.
+        self._projection_lock = threading.RLock()
         # Serialize Stop against the approval's final cancel-check + consume.
         # Whichever acquires this lock first defines whether execution began.
         self._approval_lock = threading.RLock()
@@ -1533,7 +1565,8 @@ class ChatService:
             approvals_denied=approvals_denied,
         )
         state.started_mono = time.monotonic()
-        self._live_blocks[state.assistant_id] = state.blocks
+        with self._projection_lock:
+            self._live_blocks[state.assistant_id] = state.blocks
         self.store.update_turn(turn_id, state="running", started_at=iso_now(self._now()))
         self._transition_run(state, RunStatus.RUNNING)
         self.store.update_message(state.user_id, status="complete")
@@ -1606,6 +1639,24 @@ class ChatService:
             # pairs, then exactly one copy of the current user text.
             messages = self._history_messages(state)
             messages.append({"role": "user", "content": text})
+            if (
+                self._qualification_history_limits
+                and not self._qualification_request_fits(messages)
+            ):
+                # The fixed error copy and ``details=None`` keep the refused
+                # text out of diagnostics. The turn settles through the same
+                # non-retryable path as the existing ingress-length refusal.
+                self._emit_error(
+                    state,
+                    "invalid_message",
+                    retryable=False,
+                    details=None,
+                    step=0,
+                )
+                self._finalize(
+                    state, "error", duration_ms=0, error_code="invalid_message"
+                )
+                return
             # ``aclosing`` makes the ``break`` below close the generator here,
             # in this task and request context, so the loop's cancelled-usage
             # record is written now instead of by the asyncgen finalizer later.
@@ -1668,7 +1719,8 @@ class ChatService:
                     error_code="provider_error",
                 )
         finally:
-            self._live_blocks.pop(state.assistant_id, None)
+            with self._projection_lock:
+                self._live_blocks.pop(state.assistant_id, None)
             self._waiting_approval.pop(turn_id, None)
             self._cancel.pop(turn_id, None)
             self._tasks.pop(turn_id, None)
@@ -1739,6 +1791,126 @@ class ChatService:
             messages.append({"role": "user", "content": pair["user_text"]})
             messages.append({"role": "assistant", "content": pair["assistant_text"]})
         return messages
+
+    def _qualification_request_fits(
+        self, messages: Sequence[Mapping[str, Any]]
+    ) -> bool:
+        """Whether this exact first provider request fits the sealed projector.
+
+        The sealed Local profile admits only a 1..=31-message, odd,
+        user-started alternating text transcript with no NUL, at most 4 KiB of
+        strict UTF-8 per content and 16 KiB in total, and a raw provider JSON
+        body of at most 64 KiB. The content bounds cannot imply the raw bound:
+        JSON escaping can expand a fitting control-heavy transcript by up to
+        six times. So the size check is made on the exact payload the provider
+        composes for the first loop step and encoded by HTTPX's public
+        ``json=`` request encoder, not on a duplicated shape or a separate
+        serializer. A constructed in-memory request is used only for its
+        content bytes; no connection is opened.
+
+        The fixed Local composer supplies the remaining projector inputs: the
+        model must be exactly ``kelp-preview-local``, the loop's first step uses
+        ``min(max_tokens_per_step, max_output_tokens)`` as an exact integer in
+        1..=4096, temperature is the actual ``ChatRequest`` default (finite and
+        in 0..=2), and tools are empty. A non-empty tool list is refused here
+        because the sealed projector admits no ``tools`` member at all. A JSON
+        encoding fault fails closed. Nothing is sliced, truncated, or dropped
+        to make the request fit; the caller refuses the turn.
+
+        For this fixed runtime the 64 KiB raw cap also covers the projector's
+        64 KiB re-encoded cap: projection keeps the same role/content strings
+        and compact separators, drops the model/stream/options members, and
+        both encoders use the same escapes for valid Python strings (C0
+        controls, quote and backslash; non-ASCII and DEL stay literal), so the
+        gateway body cannot be longer than the raw body measured here. This is
+        scoped to the fixed Local first-step payload, not a general JSON claim.
+        """
+
+        if not self._qualification_transcript_fits(messages):
+            return False
+        if self._model != _QUALIFICATION_MODEL or self._tools:
+            return False
+        try:
+            max_tokens = min(
+                self._budget.max_tokens_per_step,
+                self._budget.max_output_tokens,
+            )
+        except (TypeError, ValueError):
+            return False
+        if (
+            type(max_tokens) is not int
+            or not 1 <= max_tokens <= _QUALIFICATION_MAX_TOKENS
+        ):
+            return False
+        try:
+            request = ChatRequest(
+                model=self._model,
+                messages=messages,
+                max_tokens=max_tokens,
+            )
+            temperature = request.temperature
+            if (
+                not isinstance(temperature, (int, float))
+                or isinstance(temperature, bool)
+                or not math.isfinite(temperature)
+                or not (
+                    _QUALIFICATION_MIN_TEMPERATURE
+                    <= temperature
+                    <= _QUALIFICATION_MAX_TEMPERATURE
+                )
+            ):
+                return False
+            payload = completion_payload(request)
+            body = httpx.Request(
+                "POST", "http://127.0.0.1/", json=payload
+            ).content
+        except (TypeError, ValueError):
+            return False
+        return len(body) <= _QUALIFICATION_RAW_BYTES
+
+    @staticmethod
+    def _qualification_transcript_fits(
+        messages: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Whether the selected transcript shape and content bounds fit.
+
+        The check is exercised only under the qualification option. It runs on
+        the actual messages the loop would receive: the store's existing
+        bounded, tenant-scoped, secret-filtered suffix plus the current prompt.
+        The sealed projector requires 1..=31 messages, an odd count, exactly
+        the ``role`` and ``content`` keys, strict alternation from ``user`` to
+        ``assistant`` and back, no NUL in any content, and strict UTF-8 content
+        of at most 4 KiB each and 16 KiB in total. A lone surrogate is not a
+        valid transcript and fails closed. Oversize content is never sliced,
+        truncated, or made to fit by dropping pairs; the caller refuses instead.
+        """
+
+        count = len(messages)
+        if count == 0 or count > _QUALIFICATION_MAX_MESSAGES or count % 2 == 0:
+            return False
+        total = 0
+        for index, message in enumerate(messages):
+            if not isinstance(message, Mapping) or set(message) != {
+                "role",
+                "content",
+            }:
+                return False
+            expected_role = "user" if index % 2 == 0 else "assistant"
+            if message.get("role") != expected_role:
+                return False
+            content = message.get("content")
+            if not isinstance(content, str) or "\x00" in content:
+                return False
+            try:
+                size = len(content.encode("utf-8", "strict"))
+            except UnicodeEncodeError:
+                return False
+            if size > _QUALIFICATION_MESSAGE_BYTES:
+                return False
+            total += size
+            if total > _QUALIFICATION_REQUEST_BYTES:
+                return False
+        return True
 
     def _tenant_workspace(self, tenant_id: str) -> str | None:
         """Tool file scope for one tenant; the owner keeps the configured root.
@@ -1817,21 +1989,30 @@ class ChatService:
             return
 
         if isinstance(event, kernel_events.TokenDelta):
-            state.steps = max(state.steps, event.step)
-            self._append_text(state, event.text)
-            self._emit(
-                state.thread_id,
-                "token_delta",
-                {
-                    "turn_id": state.turn["id"],
-                    "message_id": state.assistant_id,
-                    "text": event.text,
-                    "step": event.step,
-                },
-            )
-            # Persist the read model with the event so a mid-stream reload can
-            # never skip a token between the snapshot and the resumed stream.
-            self._flush(state, force=True)
+            self.store.require_no_current_transaction()
+            with self._projection_lock:
+                blocks = state.blocks.copy()
+                text_open = self._append_text(blocks, state.text_open, event.text)
+                steps = max(state.steps, event.step)
+                # A snapshot must see the token and its projected blocks
+                # together. Only the outermost writer knows COMMIT succeeded.
+                with self.store.transaction(require_outermost=True):
+                    self.store.append_event(
+                        state.thread_id,
+                        "token_delta",
+                        {
+                            "turn_id": state.turn["id"],
+                            "message_id": state.assistant_id,
+                            "text": event.text,
+                            "step": event.step,
+                        },
+                    )
+                    self.store.update_message(state.assistant_id, blocks=blocks)
+                # Keep the live alias, but do not expose staged text on rollback.
+                state.blocks[:] = blocks
+                state.text_open = text_open
+                state.steps = steps
+            self.bus.publish(state.thread_id)
             return
 
         if isinstance(event, kernel_events.ToolCallStarted):
@@ -1995,7 +2176,7 @@ class ChatService:
 
             cards.apply_sweeps(state.blocks)
             if block.get("approval_id"):
-                self._settle_approval(state, block["approval_id"], executed=True)
+                self._settle_approval(state, block["approval_id"])
             tool_status = str(
                 block.get("status") or ("done" if event.ok else "failed")
             )
@@ -2100,14 +2281,17 @@ class ChatService:
 
     # -- blocks ------------------------------------------------------------
 
-    def _append_text(self, state: _TurnState, text: str) -> None:
+    def _append_text(
+        self, blocks: list[dict[str, Any]], text_open: bool, text: str
+    ) -> bool:
         if text == "":
-            return
-        if state.text_open and state.blocks and state.blocks[-1].get("type") == "text":
-            state.blocks[-1]["text"] = str(state.blocks[-1].get("text") or "") + text
+            return text_open
+        if text_open and blocks and blocks[-1].get("type") == "text":
+            tail = blocks[-1]
+            blocks[-1] = {**tail, "text": str(tail.get("text") or "") + text}
         else:
-            state.blocks.append({"type": "text", "text": text})
-            state.text_open = True
+            blocks.append({"type": "text", "text": text})
+        return True
 
     def _tool_block(self, state: _TurnState, call_id: str) -> dict[str, Any] | None:
         for block in state.blocks:
@@ -2375,6 +2559,7 @@ class ChatService:
     async def _request_skill_approval(
         self, state: _TurnState, request: SkillApprovalRequest
     ) -> bool:
+        self.store.require_no_current_transaction()
         approval_id = new_id("apr")
         now = self._now()
         requested_at = iso_now(now)
@@ -2476,36 +2661,36 @@ class ChatService:
             if token is not None and token.cancelled:
                 self._abandon_approval(state, approval_id)
                 return False
-            if (
-                current is not None
-                and current["status"] == "approved"
-                and current.get("arguments_digest") == request.argument_hash
-                and current.get("tool") == request.tool
-                and current.get("turn_id") == state.turn["id"]
-                and self._now()
-                < _as_aware(
-                    datetime.fromisoformat(
-                        str(current["expires_at"]).replace("Z", "+00:00")
+            if current is not None and current["status"] == "approved":
+                if (
+                    current.get("arguments_digest") != request.argument_hash
+                    or current.get("tool") != request.tool
+                    or current.get("turn_id") != state.turn["id"]
+                ):
+                    # Preserve invalidation of a card already known to be for
+                    # a different request. A later consume guard miss is not
+                    # evidence that a still-approved card should be expired.
+                    self._record_resolution(
+                        state, approval_id, "expired", executed=False,
+                        allowed_from=("approved",),
                     )
-                )
-            ):
-                # Consume atomically before the executor can enter the handler.
-                # A cancellation, expiry, replay, or mismatched request fails
-                # closed without invoking the side effect.
-                consumed, applied = self._record_resolution(
+                    return False
+                # The guarded write checks identity and expiry after all locks
+                # are acquired. Hold the approval lock across it to order Stop.
+                resolved, applied = self._record_resolution(
                     state,
                     approval_id,
                     "consumed",
                     executed=True,
                     allowed_from=("approved",),
+                    skill_execution=SkillApprovalExecution(
+                        turn_id=state.turn["id"],
+                        tool=request.tool,
+                        arguments_digest=request.argument_hash,
+                        now=self._now,
+                    ),
                 )
-                return applied and consumed.get("arguments_digest") == request.argument_hash
-            if current is not None and current["status"] == "approved":
-                self._record_resolution(
-                    state, approval_id, "expired", executed=False,
-                    allowed_from=("approved",),
-                )
-                return False
+                return applied and resolved["status"] == "consumed"
             if current is not None and current["status"] == "pending":
                 self._record_resolution(state, approval_id, "expired", executed=False)
             return False
@@ -2689,6 +2874,7 @@ class ChatService:
             raise ChatError("unknown_approval", status=404)
         status = "approved" if decision == "approve" else "denied"
         if card.get("source") == "openshell":
+            self.store.require_no_current_transaction()
             return self._decide_exec(
                 card, decision, status, actor=actor, tenant=context
             )
@@ -2836,62 +3022,70 @@ class ChatService:
         allowed_from: Sequence[str] | None = None,
         actor: str = "owner",
         tenant: TenantContext | str | None = None,
+        skill_execution: SkillApprovalExecution | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Record a status change atomically; announce it only when we won.
 
-        Losing the guarded UPDATE means another caller already moved the row,
-        so writing a second event (or a stale one) is exactly what two tabs
-        pressing Approve must not produce.
+        If the guarded write made no change, do not announce a stale decision
+        or claim the skill ran. An execution consume may instead settle expiry.
         """
 
+        self.store.require_no_current_transaction()
         context = (
             state.tenant if state is not None and tenant is None else self._ctx(tenant)
         )
         card = self.store.get_approval(
             approval_id, tenant_id=context.tenant_id
         )
-        if card is None:  # pragma: no cover - callers check first
+        if card is None:
+            if skill_execution is not None:
+                return {}, False
             raise ChatError("unknown_approval", status=404)
-        decided = decided_at or iso_now(self._now())
+        decided = (decided_at or iso_now(self._now())) if skill_execution is None else None
         source = (
             allowed_from
             if allowed_from is not None
             else APPROVAL_TRANSITIONS.get(status, ("pending",))
         )
-        updated = self.store.transition_approval(
-            approval_id,
-            status,
-            allowed_from=source,
-            decided_at=decided if status in {"approved", "denied", "expired"} else None,
-            consumed_at=decided if status == "consumed" else None,
-            tenant_id=context.tenant_id,
-        )
-        if updated is None:
-            current = (
-                self.store.get_approval(
-                    approval_id, tenant_id=context.tenant_id
-                )
-                or card
+        with self._projection_lock:
+            updated = self.store.transition_approval(
+                approval_id,
+                status,
+                allowed_from=source,
+                decided_at=decided if status in {"approved", "denied", "expired"} else None,
+                consumed_at=decided if status == "consumed" else None,
+                tenant_id=context.tenant_id,
+                skill_execution=skill_execution,
             )
-            return current, False
+            if updated is None:
+                current = (
+                    self.store.get_approval(
+                        approval_id, tenant_id=context.tenant_id
+                    )
+                    or card
+                )
+                return current, False
 
-        tool_status = {
-            "approved": "running",
-            "denied": "blocked",
-            "expired": "expired",
-        }.get(status)
-        blocks = self._live_blocks.get(_message_for_card(self.store, card))
-        if blocks is not None:
-            self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status)
+            if skill_execution is not None:
+                status = updated["status"]
+                decided = updated["decided_at"]
+                executed = status == "consumed"
+                card = updated
+            tool_status = {
+                "approved": "running",
+                "denied": "blocked",
+                "expired": "expired",
+            }.get(status)
             message_id = _message_for_card(self.store, card)
             if message_id:
-                self.store.update_message(message_id, blocks=blocks)
-        else:
-            message_id = _message_for_card(self.store, card)
-            if message_id:
-                blocks = self.store.get_blocks(message_id)
-                if self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status):
+                blocks = self._live_blocks.get(message_id)
+                if blocks is not None:
+                    self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status)
                     self.store.update_message(message_id, blocks=blocks)
+                else:
+                    blocks = self.store.get_blocks(message_id)
+                    if self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status):
+                        self.store.update_message(message_id, blocks=blocks)
 
         self._emit(
             updated["thread_id"],
@@ -2971,7 +3165,7 @@ class ChatService:
         return changed
 
     def _settle_approval(
-        self, state: _TurnState, approval_id: str, *, executed: bool
+        self, state: _TurnState, approval_id: str,
     ) -> None:
         card = self.store.get_approval(
             approval_id, tenant_id=state.tenant.tenant_id
@@ -2980,11 +3174,13 @@ class ChatService:
             return
         if card.get("status") != "approved":
             return
+        # Tool completion does not prove dispatch. Only the guarded consume
+        # can report execution; any still-approved card is cleanup only.
         self._record_resolution(
             state,
             approval_id,
             "consumed",
-            executed=executed,
+            executed=False,
             allowed_from=("approved",),
         )
 

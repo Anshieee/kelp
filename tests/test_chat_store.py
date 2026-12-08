@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 import pytest
 
-from chat.store import ChatStore, new_id
+from chat.store import ChatStore, SkillApprovalExecution, new_id
 from openshell.audit import AuditLog
 
 
@@ -317,6 +317,97 @@ def test_approval_transitions_are_guarded_and_never_reopen(
         store.close()
 
 
+@pytest.mark.parametrize(("expiry", "expected_status"), [
+    ("2026-10-29T08:00:00.123457-01:00", "consumed"),  # one microsecond left
+    ("2026-10-29T10:00:00.123456+01:00", "expired"),   # same instant
+    ("2026-10-29T10:00:00.123455+01:00", "expired"),   # one microsecond late
+    ("not-a-timestamp", None),
+])
+def test_skill_execution_uses_authoritative_expiry_column(
+    tmp_path: Path, expiry: str, expected_status: str | None,
+) -> None:
+    now = datetime(2026, 10, 29, 9, 0, 0, 123456, tzinfo=timezone.utc)
+    stamp = "2026-10-29T09:00:00.123456Z"
+    with ChatStore(tmp_path / "chat.db") as store:
+        card = {
+            "id": "apr_expiry",
+            "thread_id": store.create_thread()["id"],
+            "turn_id": "turn_expected",
+            "tool": "schedule.create",
+            "status": "approved",
+            "decided_at": "2026-10-29T08:59:00Z",
+            "arguments_digest": "digest_expected",
+            "expires_at": expiry,
+        }
+        store.save_approval(card)
+        # Payload refresh cannot grant or revoke time independently of the column.
+        store.save_approval({
+            **card, "expires_at": (
+                "2026-10-28T00:00:00Z" if expected_status == "consumed" else "2099-01-01T00:00:00Z"
+            ),
+        })
+
+        def execution_clock() -> datetime:
+            assert store._conn.in_transaction
+            return now
+
+        result = store.transition_approval(
+            card["id"], "consumed", allowed_from=("approved",),
+            skill_execution=SkillApprovalExecution(
+                turn_id="turn_expected", tool="schedule.create",
+                arguments_digest="digest_expected", now=execution_clock,
+            ),
+        )
+        if expected_status is None:
+            assert result is None
+            assert store.get_approval(card["id"])["status"] == "approved"
+        else:
+            assert result is not None
+            assert result["status"] == expected_status
+            assert result["consumed_at"] == (stamp if expected_status == "consumed" else None)
+            assert result["decided_at"] == (
+                stamp if expected_status == "expired" else card["decided_at"]
+            )
+
+
+@pytest.mark.parametrize("guard", ["tenant", "status", "turn", "tool", "digest", "source"])
+def test_skill_execution_guard_misses_are_not_expiration(tmp_path: Path, guard: str) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        status = "pending" if guard == "status" else "approved"
+        card = {
+            "id": "apr_guarded_expiry",
+            "thread_id": store.create_thread()["id"],
+            "turn_id": "turn_expected",
+            "tool": "schedule.create",
+            "status": status,
+            "source": "openshell" if guard == "source" else "skill",
+            "arguments_digest": "digest_expected",
+            "expires_at": "2026-10-29T09:00:00Z",
+        }
+        store.save_approval(card)
+        # A refreshed display payload cannot change these authority columns.
+        if guard == "source":
+            store.save_approval({**card, "source": "skill"})
+        elif guard == "turn":
+            store.save_approval({**card, "turn_id": "turn_other"})
+
+        def unexpected_clock() -> datetime:
+            pytest.fail("an unauthorized approval should not reach the expiry check")
+
+        result = store.transition_approval(
+            card["id"], "consumed", allowed_from=("approved",),
+            tenant_id="other" if guard == "tenant" else "owner",
+            skill_execution=SkillApprovalExecution(
+                turn_id="turn_other" if guard == "turn" else "turn_expected",
+                tool="other.tool" if guard == "tool" else "schedule.create",
+                arguments_digest="other_digest" if guard == "digest" else "digest_expected",
+                now=unexpected_clock,
+            ),
+        )
+        assert result is None
+        assert store.get_approval(card["id"])["status"] == status
+
+
 def test_concurrent_approval_transitions_have_one_winner(tmp_path: Path) -> None:
     """The SQL guard, not a Python compare-and-set, picks the winner."""
 
@@ -410,6 +501,207 @@ def test_snapshot_reports_thread_messages_and_last_seq(tmp_path: Path) -> None:
         assert store.snapshot("ses_missing") == (None, [], 0, False)
     finally:
         store.close()
+
+
+def test_snapshot_pins_message_page_and_cursor_across_wal_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _clock = make_store(tmp_path)
+    with store, ChatStore(store.path) as writer:
+        thread_id = writer.create_thread(tenant_id="acme")["id"]
+        old_blocks = [{"type": "text", "text": "old"}]
+        new_blocks = [{"type": "text", "text": "old new"}]
+        for role, blocks in [("user", []), ("assistant", old_blocks), ("user", [])]:
+            message = store.create_message(
+                thread_id=thread_id, turn_id="turn_1", role=role,
+                status="complete", blocks=blocks,
+            )
+            if role == "assistant":
+                assistant_id = message["id"]
+        before = message["id"]
+        store.append_event(thread_id, "token_delta", {"text": "old"})
+        list_messages = store.list_messages
+
+        def page_then_commit(*args: Any, **kwargs: Any) -> Any:
+            page = list_messages(*args, **kwargs)
+            # This synchronous cut finishes the second connection's WAL
+            # commit after the first connection materializes blocks.
+            with writer.transaction():
+                writer.append_event(thread_id, "token_delta", {"text": " new"})
+                writer.update_message(assistant_id, blocks=new_blocks)
+            return page
+
+        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "list_messages", page_then_commit)
+            assert store.snapshot(thread_id, limit=1, before=before) == (
+                None, [], 0, False
+            )
+            thread, messages, seq, more = store.snapshot(
+                thread_id, tenant_id="acme", limit=1, before=before,
+            )
+        assert thread["id"] == thread_id
+        assert [(msg["id"], msg["blocks"]) for msg in messages] == [
+            (assistant_id, old_blocks)
+        ]
+        assert (seq, more) == (1, True)
+        _, messages, seq, more = store.snapshot(
+            thread_id, tenant_id="acme", limit=1, before=before,
+        )
+        assert [(msg["id"], msg["blocks"]) for msg in messages] == [
+            (assistant_id, new_blocks)
+        ]
+        assert (seq, more) == (2, True)
+
+
+def test_snapshot_rejects_outer_write_without_ending_it(tmp_path: Path) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        thread_id = store.create_thread()["id"]
+        with store.transaction():
+            store.append_event(thread_id, "token_delta", {"text": "uncommitted"})
+            with pytest.raises(RuntimeError, match="transaction"):
+                store.snapshot(thread_id)
+            assert store._conn.in_transaction
+            store.append_event(thread_id, "token_delta", {"text": "also pending"})
+        assert store.last_seq(thread_id) == 2
+
+
+def test_snapshot_rejects_reentrant_write_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        thread_id = store.create_thread()["id"]
+        list_messages = store.list_messages
+
+        def reentrant_write(*args: Any, **kwargs: Any) -> tuple[list[dict], bool]:
+            store.append_event(thread_id, "token_delta", {"text": "not allowed"})
+            return list_messages(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "list_messages", reentrant_write)
+            with pytest.raises(RuntimeError, match="transaction"):
+                store.snapshot(thread_id)
+        assert not store._conn.in_transaction
+        assert store.last_seq(thread_id) == 0
+        store.append_event(thread_id, "token_delta", {"text": "allowed"})
+        assert store.snapshot(thread_id)[2] == 1
+
+
+def test_before_marker_lookup_waits_for_connection_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        thread_id = store.create_thread()["id"]
+        marker = store.create_message(
+            thread_id=thread_id, turn_id="turn_1", role="user", status="complete",
+        )["id"]
+        lock = store._lock
+        waiting = threading.Event()
+        trace = []
+        results = []
+
+        class ObservedLock:
+            def __enter__(self) -> None:
+                waiting.set()
+                lock.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                lock.release()
+
+        def page() -> None:
+            results.append(store.list_messages(thread_id, before=marker))
+
+        monkeypatch.setattr(store, "_lock", ObservedLock())
+        store._conn.set_trace_callback(trace.append)
+        reader = threading.Thread(target=page, daemon=True)
+        try:
+            with lock:
+                reader.start()
+                assert waiting.wait(5)
+                assert trace == [], "marker query ran before acquiring the connection lock"
+        finally:
+            reader.join(5)
+        assert not reader.is_alive()
+        assert results == [([], False)]
+
+
+def test_thread_list_record_queries_hold_connection_lock(tmp_path: Path) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        thread_id = store.create_thread()["id"]
+        unlocked = []
+
+        def check_owner(sql: str) -> None:
+            if not store._lock._is_owned():
+                unlocked.append(sql)
+
+        # sqlite3 ignores exceptions from trace callbacks, so record violations.
+        store._conn.set_trace_callback(check_owner)
+        threads, cursor = store.list_threads()
+        assert [thread["id"] for thread in threads] == [thread_id]
+        assert cursor is None
+        assert unlocked == []
+
+
+def test_transaction_rolls_back_failed_commit_and_releases_connection(
+    tmp_path: Path,
+) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        thread_id = store.create_thread()["id"]
+        store._conn.execute(
+            "CREATE TABLE deferred_test (thread_id TEXT REFERENCES threads(id) "
+            "DEFERRABLE INITIALLY DEFERRED)"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            with store.transaction():
+                store.append_event(thread_id, "token_delta", {"text": "discarded"})
+                store._conn.execute("INSERT INTO deferred_test VALUES ('missing')")
+        assert not store._conn.in_transaction
+        assert store.events_after(thread_id) == []
+        assert store.append_event(thread_id, "token_delta", {"text": "saved"})["seq"] == 1
+
+
+def test_transaction_preserves_sqlite_error_after_automatic_rollback(tmp_path: Path) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        thread_id = store.create_thread()["id"]
+        store._conn.execute(
+            "CREATE TRIGGER reject_test BEFORE INSERT ON events WHEN NEW.type = 'reject' "
+            "BEGIN SELECT RAISE(ROLLBACK, 'original database failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="original database failure"):
+            with store.transaction():
+                store.append_event(thread_id, "token_delta", {"text": "discarded"})
+                store.append_event(thread_id, "reject")
+        assert not store._conn.in_transaction
+        assert store.events_after(thread_id) == []
+        assert store.append_event(thread_id, "token_delta", {"text": "saved"})["seq"] == 1
+
+
+def test_nested_write_rejects_automatically_rolled_back_outer_transaction(
+    tmp_path: Path,
+) -> None:
+    with ChatStore(tmp_path / "chat.db") as store:
+        thread_id = store.create_thread()["id"]
+        store._conn.execute(
+            "CREATE TRIGGER reject_test BEFORE INSERT ON events WHEN NEW.type = 'reject' "
+            "BEGIN SELECT RAISE(ROLLBACK, 'original database failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="original database failure"):
+            with store.transaction():
+                try:
+                    store.append_event(thread_id, "reject")
+                except sqlite3.IntegrityError:
+                    assert not store._conn.in_transaction
+                    statements: list[str] = []
+                    store._conn.set_trace_callback(statements.append)
+                    try:
+                        with pytest.raises(RuntimeError, match="rolled back"):
+                            store.append_event(thread_id, "token_delta", {"text": "discarded"})
+                    finally:
+                        store._conn.set_trace_callback(None)
+                    assert statements == []
+                    raise
+        assert store.events_after(thread_id) == []
+        assert store.append_event(thread_id, "token_delta", {"text": "saved"})["seq"] == 1
 
 
 def test_thread_cursor_pagination(tmp_path: Path) -> None:

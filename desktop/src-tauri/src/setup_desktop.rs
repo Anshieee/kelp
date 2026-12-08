@@ -11,9 +11,29 @@
 //! * The setup window owns no chat bridge, pet, overlay, global shortcut, or
 //!   pointer poll. App commands are refused from it at the invoke boundary,
 //!   and setup commands are refused from every other window.
-//! * Main/pet/overlay are created from the original Tauri window configs only
-//!   after a requested backend has been activated. The setup window is then
-//!   destroyed, so a chat transport cannot be swapped underneath a live chat.
+//! * Main/pet/overlay are created from the original Tauri window configs,
+//!   hidden, and shown only after every window and shared effect is installed.
+//!   The setup window is then destroyed, so a chat transport cannot be swapped
+//!   underneath a live chat. On the ordinary and Hosted paths the `Active`
+//!   commitment happens before any app webview is constructed; on the private
+//!   qualification Local path the reviewed publication instead builds hidden
+//!   windows and effects first and commits `Active` last on the GTK thread.
+//!   Those orders are deliberately not uniform.
+//!
+//! `Active` means the bridge/runtime and app IPC state are ready, not that the
+//! full GUI surface is mapped. A newly built main webview may issue its eager
+//! first `bridge_backend` query as soon as construction returns, so the gate
+//! opens only after the bridge is managed and before window construction.
+//! Transport/bridge commands therefore stay available at `Active`, while
+//! window-mutating view commands (`open_main`, `toggle_overlay`,
+//! `resize_overlay`, and the debug card emit) additionally require a private
+//! `surface_ready` flag set only after every window and effect exists and the
+//! configured visibility was shown. The global-shortcut handler consults the
+//! same flag, because the shortcut is registered while the windows are still
+//! hidden. `surface_ready` never replaces the `Active`/`Quit` phase gate.
+//! Native keyboard focus after hidden creation and a later show is
+//! compositor/WM-owned; configured focus flags are preserved and publication
+//! never issues a blanket `set_focus`.
 //!
 //! The bundled build treats process environment as non-authority: it never
 //! calls the backend selector or the environment-selected Local configuration,
@@ -30,6 +50,16 @@
 //! before the activation commitment drops a pending session without building a
 //! bridge or windows; activation that commits first may still be torn down by a
 //! later Quit, but it is never marked active afterwards.
+//!
+//! With the private `local-qualification` opt-in, an explicit `ChooseLocal` or
+//! an eligible `Retry` runs the reviewed owner/sign-in/prepare sequence on one
+//! plain worker thread, writes the first marker only after a fresh attempt/quit
+//! gate, then revalidates and arms on that same worker. Only the renderer
+//! transport and closed flag cross to GTK for publication; the worker keeps the
+//! child and the one stop handle until its explicit cleanup. `Inspect` stays
+//! non-interactive: a remembered marker is intent, not a persisted session.
+//! Every other build keeps the ordinary
+//! `start_local_session`/`UnconfiguredAdmission` behavior unchanged.
 
 #![cfg(all(
     target_os = "linux",
@@ -38,17 +68,82 @@
 ))]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::utils::config::WindowConfig;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::bridge;
 use crate::bundled_runtime;
 use crate::local_admission::{admit_and_launch, StartError, UnconfiguredAdmission};
 use crate::local_runtime::{DesktopBackend, LocalSession, RuntimeError};
 use crate::setup_flow::{SetupAction, SetupFlow, SetupOutcome, SetupStatus};
+
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod qualification;
+
+/// What a successful Local decision hands back to the worker.
+///
+/// Without the private qualification opt-in this is exactly the existing
+/// guarded [`LocalSession`]. With the opt-in it is the already-armed
+/// qualification launch whose child and stop handle stay on the plain setup
+/// worker; the ordinary [`start_local_session`] admission remains compiled and
+/// unchanged for every non-qualification path.
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+type GuardedLocal = LocalSession;
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+/// The already-armed qualification launch owner. The setup worker retains the
+/// child and stop handle; the value carries them from the flow to the owner and
+/// is never moved to the GTK thread.
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+type GuardedLocal = qualification::QualificationArmed;
+
+/// The exit-blocking registration owned by one qualification worker. The
+/// non-qualification build has no qualification state, so its owner is an
+/// inert value and the shared body's release is a no-op.
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+type WorkerOwner = qualification::OwnerRegistration;
+
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+struct WorkerOwner;
+
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+impl WorkerOwner {
+    fn inactive() -> Self {
+        Self
+    }
+
+    fn release(&mut self) {}
+}
 
 /// The only window allowed to run setup commands.
 pub(crate) const SETUP_LABEL: &str = "setup";
@@ -84,6 +179,50 @@ pub(crate) fn route_command(command: &str, origin: &str) -> Route {
     }
 }
 
+/// Commands that can create, map, move, resize, focus, or emit into an app
+/// window.
+///
+/// `open_main` is included because it can build a *visible* `main` when the
+/// label is absent as well as show/focus an existing one; the overlay commands
+/// can map and move the dormant panel. These are exactly the `Route::App`
+/// commands that must not run against a half-published surface.
+pub(crate) fn is_view_command(command: &str) -> bool {
+    matches!(
+        command,
+        "toggle_overlay" | "resize_overlay" | "open_main" | "debug_computer_card"
+    )
+}
+
+/// The complete `Route::App` admission predicate.
+///
+/// Transport/bridge commands (including the eager first `bridge_backend`
+/// query) need only `Active`: the bridge owns the transport those commands use.
+/// View commands additionally need the private publication readiness flag, and
+/// every command still requires `Active`, so a committed Quit or failed setup
+/// closes both classes.
+pub(crate) fn app_command_permitted(command: &str, active: bool, surface_ready: bool) -> bool {
+    active && (!is_view_command(command) || surface_ready)
+}
+
+/// Global-shortcut guard for the bundled shell.
+///
+/// The shortcut is registered by `install_window_effects` while the app windows
+/// are still hidden, so a press before publication must not map the dormant
+/// panel. Ordinary default/`local-dev` builds do not compile this module and
+/// keep their existing unguarded handler.
+#[cfg_attr(
+    not(all(
+        feature = "bundled-runtime",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn view_surface_ready(app: &AppHandle) -> bool {
+    app.try_state::<SetupDesktop>()
+        .is_some_and(|state| state.activated() && state.surface_ready())
+}
+
 const STATUS_CODES: [(SetupStatus, u8); 8] = [
     (SetupStatus::Choose, 0),
     (SetupStatus::Starting, 1),
@@ -112,6 +251,14 @@ fn status_from_code(code: u8) -> SetupStatus {
 }
 
 /// Map a guarded bundled start failure onto the bounded status vocabulary.
+#[cfg_attr(
+    all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ),
+    allow(dead_code)
+)]
 pub(crate) fn start_error_status(error: RuntimeError) -> SetupStatus {
     match error {
         RuntimeError::ModelAccessUnavailable => SetupStatus::ModelAccessUnavailable,
@@ -126,6 +273,45 @@ const PHASE_SETUP: u8 = 0;
 const PHASE_ACTIVATING: u8 = 1;
 const PHASE_ACTIVE: u8 = 2;
 const PHASE_QUIT: u8 = 3;
+
+/// The same one-way commitment used by the qualification worker, which runs on
+/// a plain thread while the phase is shared through this module.
+fn try_begin_activation_on(phase: &AtomicU8) -> bool {
+    phase
+        .compare_exchange(
+            PHASE_SETUP,
+            PHASE_ACTIVATING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// Roll back an activation commitment that never published. Only the exact
+/// `Activating` phase may return to `Setup`; a committed `Quit` is terminal and
+/// is never reopened. Called by the qualification worker on its plain thread
+/// when main-thread scheduling or publication fails before exposure.
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            feature = "local-qualification",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )
+    )),
+    allow(dead_code)
+)]
+fn abort_activation_on(phase: &AtomicU8) -> bool {
+    phase
+        .compare_exchange(
+            PHASE_ACTIVATING,
+            PHASE_SETUP,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lifecycle {
@@ -220,6 +406,14 @@ struct SetupDesktop {
     status: AtomicU8,
     /// Single source of truth for setup vs activation vs quit.
     phase: AtomicU8,
+    /// True exactly after every app window and shared effect is installed and
+    /// the published surface was shown. View-mutating app commands need this
+    /// in addition to `Active`; the bridge/transport commands do not.
+    surface_ready: AtomicBool,
+    /// First nonzero requested exit code. Preserved across the qualification
+    /// owner's final request so a failed launch cannot be masked by a later
+    /// zero-code quit.
+    exit_code: AtomicI32,
     verified_initial: bool,
     can_inspect: AtomicBool,
     gate: ActionGate,
@@ -227,6 +421,12 @@ struct SetupDesktop {
     flow: Mutex<Option<SetupFlow>>,
     data_dir: Mutex<Option<PathBuf>>,
     app_windows: Mutex<Vec<WindowConfig>>,
+    #[cfg(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    qualification: qualification::Qualification,
 }
 
 fn lock_flow(
@@ -251,6 +451,8 @@ impl SetupDesktop {
         Self {
             status: AtomicU8::new(status_code(status)),
             phase: AtomicU8::new(PHASE_SETUP),
+            surface_ready: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
             verified_initial,
             can_inspect: AtomicBool::new(false),
             gate: ActionGate::default(),
@@ -258,6 +460,12 @@ impl SetupDesktop {
             flow: Mutex::new(None),
             data_dir: Mutex::new(None),
             app_windows: Mutex::new(app_windows),
+            #[cfg(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            qualification: qualification::Qualification::new(),
         }
     }
 
@@ -267,6 +475,30 @@ impl SetupDesktop {
 
     fn set_status(&self, status: SetupStatus) {
         self.status.store(status_code(status), Ordering::Relaxed);
+    }
+
+    /// Record the first nonzero exit code requested for this process. Later
+    /// zero or nonzero requests never replace it.
+    fn record_exit_code(&self, code: i32) {
+        if code != 0 {
+            let _ = self
+                .exit_code
+                .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+
+    /// The preserved exit code, or zero when none was requested.
+    fn exit_code(&self) -> i32 {
+        self.exit_code.load(Ordering::SeqCst)
+    }
+
+    /// Request the process exit with this code, preserving any earlier nonzero
+    /// request. Used by the qualification owner's final request and by the
+    /// ordinary Quit completions.
+    fn exit_with(&self, app: &AppHandle, code: i32) {
+        self.record_exit_code(code);
+        let preserved = self.exit_code();
+        app.exit(if preserved != 0 { preserved } else { code });
     }
 
     fn lifecycle(&self) -> Lifecycle {
@@ -286,6 +518,19 @@ impl SetupDesktop {
         self.lifecycle() == Lifecycle::Active
     }
 
+    /// True once the app surface was actually shown. Monotonic; the lifecycle
+    /// check stays authoritative, so a later Quit closes every command even
+    /// while this remains set.
+    fn surface_ready(&self) -> bool {
+        self.surface_ready.load(Ordering::Acquire)
+    }
+
+    /// Set only after `show` returned for every configured app window on the
+    /// application thread. Never set by a Quit or failed publication.
+    fn mark_surface_ready(&self) {
+        self.surface_ready.store(true, Ordering::Release);
+    }
+
     /// Setup actions are legal only before the one-way activation commit.
     fn action_permitted(&self) -> bool {
         self.lifecycle() == Lifecycle::Setup
@@ -294,14 +539,7 @@ impl SetupDesktop {
     /// Linearized activation commitment. Returns true for exactly one caller;
     /// a Quit that commits first makes this fail.
     fn try_begin_activation(&self) -> bool {
-        self.phase
-            .compare_exchange(
-                PHASE_SETUP,
-                PHASE_ACTIVATING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        try_begin_activation_on(&self.phase)
     }
 
     /// Publish `active` only if activation still owns the transition. A Quit
@@ -330,6 +568,15 @@ impl SetupDesktop {
                 .compare_exchange(current, PHASE_QUIT, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
+                // No new work after Quit: cancel an in-flight qualification
+                // attempt before returning so sign-in/preflight/prepare gates
+                // observe the stop instead of spawning a later stage.
+                #[cfg(all(
+                    feature = "local-qualification",
+                    target_os = "linux",
+                    target_arch = "x86_64"
+                ))]
+                self.qualification.cancel_pending_attempt();
                 return true;
             }
         }
@@ -387,7 +634,7 @@ impl SetupDesktop {
     /// and the guarded start; `status()` never takes it. Verification is
     /// always the first thing the flow does, so a config/data error can never
     /// mask `runtime_invalid`.
-    fn decide(&self, action: SetupAction) -> SetupOutcome<LocalSession> {
+    fn decide(&self, action: SetupAction) -> SetupOutcome<GuardedLocal> {
         // Resolve once per action: a repaired/replaced package root must be
         // observed by Retry, not hidden behind a startup-time path.
         let resource_dir = self.resolve_resource_dir();
@@ -402,14 +649,48 @@ impl SetupDesktop {
             return blocked_state_outcome(resource_dir.as_deref());
         };
 
-        flow.run(
-            action,
-            || verify_runtime_root(resource_dir.as_deref()),
-            move |runtime| {
-                let data_dir = data_dir.as_deref().ok_or(SetupStatus::StateInvalid)?;
-                start_local_session(runtime, data_dir)
-            },
-        )
+        #[cfg(all(
+            feature = "local-qualification",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        {
+            let qualification = &self.qualification;
+            let phase = &self.phase;
+            let gate = &self.gate;
+            flow.run_guarded(
+                action,
+                || verify_runtime_root(resource_dir.as_deref()),
+                move |runtime| {
+                    let data_dir = data_dir.as_deref().ok_or(SetupStatus::StateInvalid)?;
+                    qualification::prepare_attempt(
+                        qualification,
+                        action,
+                        runtime,
+                        data_dir,
+                        phase,
+                        gate,
+                    )
+                },
+                |prepared| qualification::authorize_marker_write(prepared),
+                |prepared| qualification::arm_attempt(prepared),
+            )
+        }
+        #[cfg(not(all(
+            feature = "local-qualification",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )))]
+        {
+            flow.run(
+                action,
+                || verify_runtime_root(resource_dir.as_deref()),
+                move |runtime| {
+                    let data_dir = data_dir.as_deref().ok_or(SetupStatus::StateInvalid)?;
+                    start_local_session(runtime, data_dir)
+                },
+            )
+        }
     }
 
     fn take_app_windows(&self) -> Vec<WindowConfig> {
@@ -427,7 +708,7 @@ fn verify_runtime_root(resource_dir: Option<&Path>) -> Result<PathBuf, ()> {
 
 /// When no flow can run, still verify first so a bad package is reported as
 /// `runtime_invalid` rather than a state error.
-fn blocked_state_outcome(resource_dir: Option<&Path>) -> SetupOutcome<LocalSession> {
+fn blocked_state_outcome<T>(resource_dir: Option<&Path>) -> SetupOutcome<T> {
     match verify_runtime_root(resource_dir) {
         Ok(_) => SetupOutcome::Status(SetupStatus::StateInvalid),
         Err(()) => SetupOutcome::Status(SetupStatus::RuntimeInvalid),
@@ -447,6 +728,15 @@ fn begin_activation<T>(state: &SetupDesktop, pending: T) -> Option<T> {
 /// Admit a guarded Local start after verification and the app data path check.
 /// Production has no ready adapter, so there is no launch implementation and
 /// the chat data root is never constructed here.
+#[cfg_attr(
+    all(
+        feature = "local-qualification",
+        not(test),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ),
+    allow(dead_code)
+)]
 pub(crate) fn start_local_session(
     runtime: PathBuf,
     _app_data_dir: &Path,
@@ -462,45 +752,239 @@ pub(crate) fn start_local_session(
     })
 }
 
-fn spawn_action(app: AppHandle, action: SetupAction) {
-    let state = app.state::<SetupDesktop>();
-    let ActionStart::Started(lease) = begin_action(&state) else {
-        return;
-    };
-    drop(state);
-
+/// Dispatch an ordinary (non-qualification) setup action with the legacy
+/// blocking-pool path.
+///
+/// Qualification-owned interactive actions never reach this function:
+/// `prepare_action` registers their exit-blocking owner first and dispatches
+/// them on the plain named thread. That path exists because the owner, sign-in,
+/// guarded child spawn, install revalidation, and `arm` must never inherit a
+/// Tokio runtime handle from `spawn_blocking`.
+fn dispatch_worker(
+    app: AppHandle,
+    action: SetupAction,
+    lease: ActionLease,
+) -> Result<(), ActionLease> {
+    // Ordinary bundled parity: the pre-qualification dispatch was exactly the
+    // blocking pool. `spawn_blocking` has no synchronous rejection path.
+    // Qualification-owned actions are dispatched by `prepare_action` through
+    // the plain named worker and never reach this pool.
     tauri::async_runtime::spawn_blocking(move || run_worker(app, action, lease));
+    Ok(())
+}
+
+/// Hold the lease in a slot the plain worker claims as its first action. If
+/// thread creation fails the closure never runs, so the caller can take the
+/// untouched lease back and publish the failure while still holding it.
+#[cfg_attr(not(test), allow(dead_code))]
+fn lease_slot(lease: ActionLease) -> Arc<Mutex<Option<ActionLease>>> {
+    Arc::new(Mutex::new(Some(lease)))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn take_lease(slot: &Mutex<Option<ActionLease>>) -> Option<ActionLease> {
+    // A panic while a slot guard was held must not strand the lease (and with
+    // it the action gate) inside a poisoned mutex. Recovering with
+    // `into_inner` preserves custody for the spawn-rejection path.
+    match slot.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    }
+}
+
+/// Hold the registration in a slot the plain worker claims as its first
+/// action. A thread-creation failure must return both the untouched lease and
+/// this registration so the caller can publish `start_failed` before releasing
+/// either and unregistering the owner.
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn registration_slot(
+    registration: qualification::OwnerRegistration,
+) -> Arc<Mutex<Option<qualification::OwnerRegistration>>> {
+    Arc::new(Mutex::new(Some(registration)))
+}
+
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn take_registration(
+    slot: &Mutex<Option<qualification::OwnerRegistration>>,
+) -> Option<qualification::OwnerRegistration> {
+    // Same custody rule as `take_lease`: a poisoned slot still owns the
+    // registration and must release it through the normal failure path.
+    match slot.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    }
+}
+
+/// Spawn the plain named qualification worker while keeping the lease and the
+/// owner registration recoverable if thread creation fails.
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn spawn_plain_worker(
+    app: AppHandle,
+    action: SetupAction,
+    lease: ActionLease,
+    registration: qualification::OwnerRegistration,
+) -> Result<(), (ActionLease, qualification::OwnerRegistration)> {
+    let lease_slot = lease_slot(lease);
+    let worker_lease_slot = Arc::clone(&lease_slot);
+    let owner_slot = registration_slot(registration);
+    let worker_owner_slot = Arc::clone(&owner_slot);
+    let spawned = std::thread::Builder::new()
+        .name("kelp-setup-action".to_owned())
+        .spawn(move || {
+            let Some(lease) = take_lease(&worker_lease_slot) else {
+                // Unreachable (the slot is only locked here); fail closed
+                // without leaving a stale `starting` and release exactly once.
+                app.state::<SetupDesktop>()
+                    .set_status(SetupStatus::StartFailed);
+                drop(take_registration(&worker_owner_slot));
+                return;
+            };
+            match take_registration(&worker_owner_slot) {
+                Some(registration) => run_registered_worker(app, action, lease, registration),
+                None => {
+                    app.state::<SetupDesktop>()
+                        .set_status(SetupStatus::StartFailed);
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(_) => Err((
+            take_lease(&lease_slot).expect("a failed spawn returns the untouched lease"),
+            take_registration(&owner_slot)
+                .expect("a failed spawn returns the untouched registration"),
+        )),
+    }
+}
+
+/// Run one registered qualification worker and bound any unwind to this plain
+/// thread.
+///
+/// The worker body deliberately borrows both the lease and the registration
+/// from this frame. A panic therefore unwinds the body (running the explicit
+/// stop/reap in its `Drop`s) but leaves the lease held and the registration
+/// un-released for the followup, so the failure can be published without a
+/// successor overwriting it and the exit counter cannot leak.
+#[cfg(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn run_registered_worker(
+    app: AppHandle,
+    action: SetupAction,
+    lease: ActionLease,
+    mut owner: qualification::OwnerRegistration,
+) {
+    let mut lease = Some(lease);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_worker_body(&app, action, &mut lease, &mut owner);
+    }));
+    if unwound.is_err() {
+        qualification::finish_unwound_worker(&app, &mut owner, &mut lease);
+    }
+}
+
+fn spawn_action(app: AppHandle, action: SetupAction) {
+    let lease = {
+        let state = app.state::<SetupDesktop>();
+        let ActionStart::Started(lease) = begin_action(&state) else {
+            return;
+        };
+        lease
+    };
+
+    if let Err(lease) = dispatch_worker(app.clone(), action, lease) {
+        // Still holding the lease: publish the failure before releasing it so
+        // no successor can observe this worker's status as its own.
+        app.state::<SetupDesktop>()
+            .set_status(SetupStatus::StartFailed);
+        drop(lease);
+    }
 }
 
 fn run_worker(app: AppHandle, action: SetupAction, lease: ActionLease) {
-    let state = app.state::<SetupDesktop>();
-    let outcome = state.decide(action);
-    let quit = state.quit_requested();
+    let mut lease = Some(lease);
+    let mut owner = WorkerOwner::inactive();
+    run_worker_body(&app, action, &mut lease, &mut owner);
+}
+
+/// The shared worker body for the ordinary blocking-pool path and the plain
+/// registered qualification path.
+///
+/// Both the lease and the owner guard are borrowed from the caller so an unwind
+/// cannot drop either before the failure is published. Normal completion takes
+/// and drops the lease exactly once; `release` is idempotent on the guard.
+fn run_worker_body(
+    app: &AppHandle,
+    action: SetupAction,
+    lease: &mut Option<ActionLease>,
+    owner: &mut WorkerOwner,
+) {
+    let (outcome, quit) = {
+        let state = app.state::<SetupDesktop>();
+        let outcome = state.decide(action);
+        let quit = state.quit_requested();
+        (outcome, quit)
+    };
     match completion(outcome, quit) {
         Completion::Status(status) => {
-            state.set_status(status);
-            drop(state);
-            drop(lease);
-            exit_if_quit_requested(&app);
+            {
+                let state = app.state::<SetupDesktop>();
+                state.set_status(status);
+            }
+            // Publish status while still holding the lease, then release the
+            // owner registration and the gate. A normal setup failure is
+            // surfaced, never turned into an exit.
+            owner.release();
+            drop(lease.take());
+            exit_if_quit_requested(app);
         }
         Completion::Exit => {
-            drop(state);
-            drop(lease);
-            app.exit(0);
+            // The dropped local already ran any explicit stop/reap.
+            owner.release();
+            drop(lease.take());
+            exit_if_quit_requested(app);
         }
-        Completion::ActivateLocal(session) => {
-            drop(state);
-            let main_app = app.clone();
-            let scheduled = app.run_on_main_thread(move || {
-                complete_local_activation(main_app, session, lease);
-            });
-            if scheduled.is_err() {
-                // The closure (owned session and lease) was dropped: the child
-                // is already reaped and the gate is free.
+        Completion::ActivateLocal(local) => {
+            #[cfg(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            {
+                qualification::own_armed(app.clone(), local, lease, owner);
+            }
+            #[cfg(not(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            )))]
+            {
+                let lease = lease.take().expect("worker lease present once");
+                let main_app = app.clone();
+                let scheduled = app.run_on_main_thread(move || {
+                    complete_local_activation(main_app, local, lease);
+                });
+                if scheduled.is_err() {
+                    // The closure (owned session and lease) was dropped: the
+                    // child is already reaped and the gate is free.
+                }
             }
         }
         Completion::ActivateHosted => {
-            drop(state);
             // Explicit Hosted is this launch only and preserves any marker,
             // but it must observe the package again before a hosted client is
             // constructed. Busy/invalid packages never reach this arm because
@@ -513,10 +997,12 @@ fn run_worker(app: AppHandle, action: SetupAction, lease: ActionLease) {
                 let state = app.state::<SetupDesktop>();
                 state.set_status(SetupStatus::RuntimeInvalid);
                 drop(state);
-                drop(lease);
-                exit_if_quit_requested(&app);
+                owner.release();
+                drop(lease.take());
+                exit_if_quit_requested(app);
                 return;
             }
+            let lease = lease.take().expect("worker lease present once");
             let main_app = app.clone();
             let scheduled = app.run_on_main_thread(move || {
                 complete_hosted_activation(main_app, lease);
@@ -531,7 +1017,18 @@ fn run_worker(app: AppHandle, action: SetupAction, lease: ActionLease) {
 /// Main-thread Local completion. The activation commitment and Quit are
 /// linearized by the single phase atomic: Quit first drops the pending session
 /// without constructing a bridge or windows; activation first may be torn down
-/// by a later Quit, but it can never be marked active after Quit.
+/// by a later Quit, but it can never be marked active after Quit. The bridge
+/// and runtime are installed before the `Active` mark, and every app window is
+/// built hidden only after it, so no app script can exist while the invoke
+/// gate still refuses `Route::App`.
+#[cfg_attr(
+    all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ),
+    allow(dead_code)
+)]
 fn complete_local_activation(app: AppHandle, session: LocalSession, lease: ActionLease) {
     let state = app.state::<SetupDesktop>();
     let Some(session) = begin_activation(&state, session) else {
@@ -542,29 +1039,32 @@ fn complete_local_activation(app: AppHandle, session: LocalSession, lease: Actio
     };
     if state.quit_requested() {
         drop(session);
+        state.exit_with(&app, 0);
         drop(state);
         drop(lease);
-        app.exit(0);
-        return;
-    }
-    drop(state);
-
-    if activate_local(&app, session).is_err() {
-        drop(lease);
-        app.exit(1);
         return;
     }
 
-    let state = app.state::<SetupDesktop>();
-    let marked = state.try_mark_active();
+    // The lease is held across the whole publication decision, window build,
+    // effect installation, hidden cleanup, and visibility restore. Only after
+    // `activate_local` returns is the gate released for the exit request.
+    let publication = activate_local(&app, &state, session);
     drop(state);
     drop(lease);
-    if marked {
-        close_setup_window(&app);
-        exit_if_quit_requested(&app);
-    } else {
-        // Quit landed during construction: exit through the normal teardown.
-        app.exit(0);
+
+    match publication {
+        // Quit landed before publication: the already-installed Local runtime is
+        // drained by the ordinary Exit teardown. Preserve any earlier nonzero
+        // request.
+        PublishOutcome::Quit => app.state::<SetupDesktop>().exit_with(&app, 0),
+        PublishOutcome::Published => {
+            close_setup_window(&app);
+            exit_if_quit_requested(&app);
+        }
+        // The bridge/runtime may already be installed; the runtime's Exit drain
+        // reaps the child. `fail_publication` already committed Quit and
+        // recorded the first nonzero code, so no setup surface can reopen.
+        PublishOutcome::Failed => app.state::<SetupDesktop>().exit_with(&app, 1),
     }
 }
 
@@ -577,28 +1077,27 @@ fn complete_hosted_activation(app: AppHandle, lease: ActionLease) {
         return;
     }
     if state.quit_requested() {
+        state.exit_with(&app, 0);
         drop(state);
         drop(lease);
-        app.exit(0);
-        return;
-    }
-    drop(state);
-
-    if activate_hosted(&app).is_err() {
-        drop(lease);
-        app.exit(1);
         return;
     }
 
-    let state = app.state::<SetupDesktop>();
-    let marked = state.try_mark_active();
+    // The lease is held across the whole publication decision, window build,
+    // effect installation, hidden cleanup, and visibility restore.
+    let publication = activate_hosted(&app, &state);
     drop(state);
     drop(lease);
-    if marked {
-        close_setup_window(&app);
-        exit_if_quit_requested(&app);
-    } else {
-        app.exit(0);
+
+    match publication {
+        PublishOutcome::Quit => app.state::<SetupDesktop>().exit_with(&app, 0),
+        PublishOutcome::Published => {
+            close_setup_window(&app);
+            exit_if_quit_requested(&app);
+        }
+        // `fail_publication` already committed Quit and recorded the first
+        // nonzero code.
+        PublishOutcome::Failed => app.state::<SetupDesktop>().exit_with(&app, 1),
     }
 }
 
@@ -606,40 +1105,251 @@ fn complete_hosted_activation(app: AppHandle, lease: ActionLease) {
 /// either saw the held lease and deferred to this read, or observed an
 /// unlocked gate and exited itself.
 fn exit_if_quit_requested(app: &AppHandle) {
-    if app.state::<SetupDesktop>().quit_requested() {
-        app.exit(0);
+    let state = app.state::<SetupDesktop>();
+    if state.quit_requested() {
+        state.exit_with(app, 0);
     }
 }
 
-fn create_app_windows(app: &AppHandle) -> Result<(), ()> {
+/// The hidden form of one configured app window.
+///
+/// Every option except visibility is preserved verbatim so the eventual shown
+/// window has exactly the configured label, URL, focus, and platform flags.
+/// The returned flag records whether the original configuration asked for the
+/// window to be visible once publication succeeds. The dormant overlay keeps
+/// `visible = false` and therefore never appears.
+///
+/// Hiding is not a script or navigation pause: the webview document still
+/// loads. Concrete protection comes from where this is called: ordinary/Hosted
+/// call it only after `Active`, and the qualification Local publisher runs its
+/// hidden build/effect/commit sequence entirely inside one GTK main-thread
+/// callback.
+fn hidden_for_publication(original: &WindowConfig) -> (WindowConfig, bool) {
+    let mut config = original.clone();
+    let visible = config.visible;
+    config.visible = false;
+    (config, visible)
+}
+
+/// Build the original app windows without exposing them. Each entry keeps
+/// whether the original config asked for a visible window so publication can
+/// restore exactly that visibility after the `Active` commitment. A build
+/// failure destroys whatever was already built, so a fatal publication leaves
+/// no half-created visible surface.
+fn create_app_windows_hidden(app: &AppHandle) -> Result<Vec<(WebviewWindow, bool)>, ()> {
     let windows = app.state::<SetupDesktop>().take_app_windows();
-    for config in &windows {
-        WebviewWindowBuilder::from_config(app, config)
-            .map_err(|_| ())?
-            .build()
-            .map_err(|_| ())?;
+    let mut built = Vec::with_capacity(windows.len());
+    for original in &windows {
+        let (config, visible) = hidden_for_publication(original);
+        let window = match WebviewWindowBuilder::from_config(app, &config) {
+            Ok(builder) => match builder.build() {
+                Ok(window) => window,
+                Err(_) => {
+                    destroy_built(&built);
+                    return Err(());
+                }
+            },
+            Err(_) => {
+                destroy_built(&built);
+                return Err(());
+            }
+        };
+        built.push((window, visible));
     }
-    Ok(())
+    Ok(built)
 }
 
-fn activate_local(app: &AppHandle, session: LocalSession) -> Result<(), ()> {
+fn destroy_built(windows: &[(WebviewWindow, bool)]) {
+    for (window, _) in windows {
+        let _ = window.destroy();
+    }
+}
+
+/// Restore the original configured visibility after commitment. Windows that
+/// were configured hidden stay hidden; the rest are shown now that the phase
+/// is `Active`.
+///
+/// Focus is deliberately not touched here. Tao's `Window::new` sets GTK
+/// `accept_focus` from `focusable && focused`; wry then calls webview
+/// `grab_focus` when the configured `focus` is true. On the prior visible
+/// construction the window was already mapped at that point. The publication
+/// path now creates the same window hidden, so `grab_focus` happens while the
+/// widget is unmapped, and the later `show()` only queues
+/// `WindowRequest::Visible(true)` (`window.show_all()`). No source path proves
+/// the compositor gives keyboard focus to the same widget after that mapping,
+/// so effective native focus is **unverified** here. The configured `focus`
+/// flag is preserved (including the dormant overlay's `focus: true`) and no
+/// blanket `set_focus` is issued.
+///
+/// Private compositor acceptance (manual; not run in sealed tests):
+/// launch the bundled binary under a private X11 or Wayland compositor,
+/// complete Local/Hosted setup, and verify (a) the main window receives
+/// keyboard focus and accepts typed input without an extra click, (b) the pet
+/// is visible but unfocused, (c) the overlay remains unmapped, and (d) the
+/// existing `open_main` path focuses main. Record compositor, WM, GTK, and
+/// WebKitGTK versions with the result. A configured boolean is not evidence of
+/// native focus.
+fn show_app_windows(windows: &[(WebviewWindow, bool)]) {
+    for (window, visible) in windows {
+        if *visible {
+            let _ = window.show();
+        }
+    }
+}
+
+fn destroy_app_windows(windows: &[(WebviewWindow, bool)]) {
+    destroy_built(windows);
+}
+
+/// Outcome of the single main-thread app-surface publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublishOutcome {
+    /// Quit was already committed or was detected during construction or
+    /// effect installation. Any hidden surface was destroyed and nothing was
+    /// exposed.
+    Quit,
+    /// The windows and shared effects are installed and the configured
+    /// visibility is restored.
+    Published,
+    /// A terminal construction or effect failure. Built surfaces were passed
+    /// to the cleanup closure while hidden, and Quit is committed before the
+    /// caller exits.
+    Failed,
+}
+
+/// Publish the app surface after the backend/IPC state is installed and
+/// `Active` committed, but before any app webview is constructed.
+///
+/// `Active` is backend/IPC readiness, not full GUI readiness. Opening
+/// `Route::App` here is deliberate: the main webview's eager first
+/// `bridge_backend` query must succeed as soon as the webview can run, so the
+/// mark must precede `build`. The audit of the allowed invoke set is:
+///
+/// * The bridge commands (`bridge_backend`, `bridge_server_url`,
+///   `bridge_hosted_session_generation`,
+///   `bridge_sign_in`, `bridge_sign_out`, `bridge_api`, `bridge_open_stream`,
+///   and `bridge_close_stream`) read `State<Bridge>`. `Bridge` owns the
+///   `Arc<LocalTransport>` that Local IPC actually uses; the separately managed
+///   `State<LocalRuntime>` exists only so `drain_local` can mark closed and
+///   reap the child. No bridge command reads `LocalRuntime`. The caller
+///   installs both before this helper, so transport IPC may open at `Active`.
+/// * `open_main` can show/focus an existing `main` **or** build a visible
+///   `main` when the label is absent; `toggle_overlay`/`resize_overlay` map and
+///   move the dormant overlay; `debug_computer_card` emits into `main`. Those
+///   view actions must not run until every window and shared effect exists and
+///   the configured surface is shown, so they require the private
+///   `surface_ready` flag in addition to `Active`.
+/// * WebKit IPC and this helper both run on the GTK main loop, but that
+///   same-loop dispatch is not treated as proof of ordering: an invoke queued
+///   before publication may be delivered after the mark, so the phase and
+///   readiness predicates admit it explicitly. The global-shortcut handler is
+///   guarded by the same readiness predicate because registration happens
+///   before the windows are shown.
+/// * None reads overlay-blur state.
+///
+/// Do not move the mark after `build` (that reintroduces load-before-gate) or
+/// before the caller manages the bridge/runtime (that opens the gate without
+/// the state the commands require). Do not weaken the gate to hide this order.
+///
+/// Every window is built hidden and shown only after all windows and shared
+/// effects succeeded. `build` owns the cleanup of anything it constructed
+/// before returning `Err`. Quit is checked after the mark, after `build`, and
+/// again immediately before `show`; a detected Quit destroys the surface while
+/// hidden and returns without exposure. Only after `show` returns does the
+/// readiness flag open the view commands. A construction/effect failure commits
+/// Quit, records the first nonzero exit code, and leaves readiness unset.
+fn publish_app_surface<W>(
+    state: &SetupDesktop,
+    build: impl FnOnce() -> Result<W, ()>,
+    install_effects: impl FnOnce(&W) -> Result<(), ()>,
+    show: impl FnOnce(&W),
+    destroy: impl FnOnce(W),
+) -> PublishOutcome {
+    if !state.try_mark_active() {
+        return PublishOutcome::Quit;
+    }
+    // A Quit that committed between the CAS and this read must not construct
+    // any app window, even hidden.
+    if state.quit_requested() {
+        return PublishOutcome::Quit;
+    }
+    let built = build();
+    // A Quit that landed during hidden construction wins before effects run,
+    // even if construction also failed. `build` has already released anything
+    // it constructed before returning `Err`; an `Ok` surface is freed here.
+    if state.quit_requested() {
+        if let Ok(surface) = built {
+            destroy(surface);
+        }
+        return PublishOutcome::Quit;
+    }
+    let Ok(surface) = built else {
+        return fail_publication(state);
+    };
+    let effects = install_effects(&surface);
+    // Final check immediately before exposure. A Quit committed during effect
+    // installation is terminal and the surface is freed while still hidden,
+    // even if the effect installation also failed.
+    if state.quit_requested() {
+        destroy(surface);
+        return PublishOutcome::Quit;
+    }
+    if effects.is_err() {
+        destroy(surface);
+        return fail_publication(state);
+    }
+    show(&surface);
+    // Readiness is published only after every configured show returned. A
+    // queued invoke that arrived while the surface was still hidden is denied
+    // by the readiness arm even though `Active` already committed.
+    state.mark_surface_ready();
+    PublishOutcome::Published
+}
+
+/// Terminal publication failure: close the IPC/lifecycle gate before the
+/// caller asks the runtime to exit, and never return to `Setup`.
+fn fail_publication(state: &SetupDesktop) -> PublishOutcome {
+    // Record before any exit request so a later zero-code Quit cannot mask the
+    // terminal failure; an earlier nonzero request stays authoritative.
+    state.record_exit_code(1);
+    state.commit_quit();
+    state.set_status(SetupStatus::StartFailed);
+    PublishOutcome::Failed
+}
+
+/// Install the Local bridge/runtime, then publish the app surface behind the
+/// one-way `Active` commitment. The bundled path deliberately never starts the
+/// legacy global pointer poll used by the hosted desk pet.
+fn activate_local(app: &AppHandle, state: &SetupDesktop, session: LocalSession) -> PublishOutcome {
     let LocalSession { runtime, transport } = session;
     let bridge = bridge::Bridge::local(transport, runtime.closed_flag());
-    app.manage(bridge);
-    app.manage(runtime);
-    create_app_windows(app)?;
-    crate::install_window_effects(app, DesktopBackend::Local).map_err(|_| ())?;
-    // The bundled path deliberately never starts the legacy global pointer
-    // poll used by the hosted desk pet. `close_setup_window` and the Active
-    // commit stay with the caller so Quit can win before exposure.
-    Ok(())
+    // `Active` must mean the bridge/runtime are actually installed: do not open
+    // the app IPC gate over a failed manage (for example a stale prior install).
+    if !app.manage(bridge) || !app.manage(runtime) {
+        return fail_publication(state);
+    }
+    publish_app_surface(
+        state,
+        || create_app_windows_hidden(app),
+        |_| crate::install_window_effects(app, DesktopBackend::Local).map_err(|_| ()),
+        |windows: &Vec<(WebviewWindow, bool)>| show_app_windows(windows),
+        |windows| destroy_app_windows(&windows),
+    )
 }
 
-fn activate_hosted(app: &AppHandle) -> Result<(), ()> {
-    app.manage(bridge::Bridge::new());
-    create_app_windows(app)?;
-    crate::install_window_effects(app, DesktopBackend::Hosted).map_err(|_| ())?;
-    Ok(())
+/// Install the Hosted bridge, then publish the app surface behind the one-way
+/// `Active` commitment.
+fn activate_hosted(app: &AppHandle, state: &SetupDesktop) -> PublishOutcome {
+    if !app.manage(bridge::Bridge::new()) {
+        return fail_publication(state);
+    }
+    publish_app_surface(
+        state,
+        || create_app_windows_hidden(app),
+        |_| crate::install_window_effects(app, DesktopBackend::Hosted).map_err(|_| ()),
+        |windows: &Vec<(WebviewWindow, bool)>| show_app_windows(windows),
+        |windows| destroy_app_windows(&windows),
+    )
 }
 
 fn close_setup_window(app: &AppHandle) {
@@ -657,7 +1367,9 @@ fn request_quit(app: &AppHandle) {
     let state = app.state::<SetupDesktop>();
     state.commit_quit();
     if !state.gate.is_active() {
-        app.exit(0);
+        // Preserve an earlier nonzero request (for example a worker unwind or
+        // fatal publication) instead of masking it with a user quit's zero.
+        state.exit_with(app, 0);
     }
 }
 
@@ -718,8 +1430,41 @@ fn prepare_action(app: &AppHandle, state: &SetupDesktop, action: SetupAction) ->
     match begin_action(state) {
         ActionStart::Current => state.status(),
         ActionStart::Started(lease) => {
-            let worker_app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || run_worker(worker_app, action, lease));
+            // Register the interactive owner on this application thread before
+            // the worker exists. An `ExitRequested` therefore always observes a
+            // worker that owns or can still acquire the guarded resources, and
+            // a spawn rejection below can unregister before returning.
+            #[cfg(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            if qualification::owns_resources(action) {
+                let registration =
+                    qualification::OwnerRegistration::acquire(&state.qualification, action);
+                return match spawn_plain_worker(app.clone(), action, lease, registration) {
+                    Ok(()) => SetupStatus::Starting,
+                    Err((lease, registration)) => {
+                        // Still holding the lease: publish the failure, then
+                        // release the registration and the gate so a successor
+                        // starts clean.
+                        state.set_status(SetupStatus::StartFailed);
+                        let status = state.status();
+                        drop(registration);
+                        drop(lease);
+                        status
+                    }
+                };
+            }
+
+            if let Err(lease) = dispatch_worker(app.clone(), action, lease) {
+                // Still holding the lease: publish the failure, then release
+                // so no successor can observe this worker's status as its own.
+                state.set_status(SetupStatus::StartFailed);
+                let status = state.status();
+                drop(lease);
+                return status;
+            }
             SetupStatus::Starting
         }
     }
@@ -789,6 +1534,7 @@ pub(crate) fn run() {
         crate::debug_computer_card,
         crate::bridge::bridge_server_url,
         crate::bridge::bridge_backend,
+        crate::bridge::bridge_hosted_session_generation,
         crate::bridge::bridge_sign_in,
         crate::bridge::bridge_sign_out,
         crate::bridge::bridge_api,
@@ -811,7 +1557,24 @@ pub(crate) fn run() {
             let command = invoke.message.command().to_string();
             match route_command(&command, &origin) {
                 Route::Setup => setup_invokes(invoke),
-                Route::App => app_invokes(invoke),
+                Route::App => {
+                    // Transport/bridge IPC continues at `Active`; view actions
+                    // additionally wait for the hidden publication to finish.
+                    // App windows are built hidden and only shown after the
+                    // effects exist, so a webview that loads early must not be
+                    // able to map, move, or rebuild the surface.
+                    let webview = invoke.message.webview();
+                    let state = webview.app_handle().state::<SetupDesktop>();
+                    let permitted =
+                        app_command_permitted(&command, state.activated(), state.surface_ready());
+                    drop(state);
+                    if permitted {
+                        app_invokes(invoke)
+                    } else {
+                        invoke.resolver.reject(DENIED_MESSAGE);
+                        true
+                    }
+                }
                 Route::Deny => {
                     invoke.resolver.reject(DENIED_MESSAGE);
                     true
@@ -821,6 +1584,12 @@ pub(crate) fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let state = handle.state::<SetupDesktop>();
+            #[cfg(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            state.qualification.capture_application_context();
             state.initialize(&handle);
             create_setup_window(&handle)?;
             watch_setup_close(&handle);
@@ -840,8 +1609,24 @@ pub(crate) fn run() {
     };
 
     app.run(|handle, event| {
+        #[cfg(all(
+            feature = "local-qualification",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = &event {
+            if qualification::handle_exit_requested(handle, *code) {
+                api.prevent_exit();
+            }
+        }
         if matches!(event, tauri::RunEvent::Exit) {
             crate::drain_local(handle);
+            #[cfg(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))]
+            qualification::fallback_exit(handle);
         }
     });
 }
