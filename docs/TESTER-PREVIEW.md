@@ -26,13 +26,14 @@ as a finished product.
 - Installed-wheel Local lifecycle passed five consecutive times. Its first run
   failed once and did not reproduce; treat that as an open, low-confidence
   flake until someone captures a failing log.
-- Private Sway GUI smoke of the same-source packaged binary: main and overlay
-  streamed, pet click worked, Stop settled, history reopened, normal close
-  exited 0 with the Python child reaped and its port closed.
+- Private Sway GUI smoke: the same-source packaged binary streamed main and
+  overlay and accepted a pet click; a second main-only run of the extracted
+  AppImage inner binary with its bundled library environment streamed, clicked
+  Stop, reopened history, and exited normally with the Python child reaped and
+  its port closed.
 - AppImage structural extraction and inner-binary preflight passed. The
-  AppImage `AppRun` forks the real app, so the PID-based GUI harness could not
-  drive the full AppImage wrapper; the full GUI journey evidence is from the
-  same-source packaged binary, not the AppImage wrapper.
+  `AppRun` wrapper forks the real app, so the PID-based harness did not own the
+  wrapper itself; the AppImage payload was driven directly instead.
 
 ## Prerequisites
 
