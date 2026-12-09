@@ -32,8 +32,10 @@ as a finished product.
   Stop, reopened history, and exited normally with the Python child reaped and
   its port closed.
 - AppImage structural extraction and inner-binary preflight passed. The
-  `AppRun` wrapper forks the real app, so the PID-based harness did not own the
-  wrapper itself; the AppImage payload was driven directly instead.
+  `AppRun` wrapper was then driven end to end: the harness discovered its Kelp
+  child, verified the child descends from the wrapper, streamed, clicked Stop,
+  reopened history, and observed wrapper exit 0 with the Python child reaped
+  and its port closed.
 
 ## Prerequisites
 
