@@ -10,14 +10,17 @@
 
 use super::*;
 
+use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
+use crate::provider_key::ProviderKeys;
 use crate::setup_flow::{SetupAction, SetupFlow, SetupOutcome, SetupStatus};
 use crate::setup_state::SetupStore;
 
@@ -57,6 +60,69 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+/// Fake keyring for the setup worker seam. It records keyring reads and can
+/// fail them, so every refusal is proven before a fake spawn is reached.
+#[derive(Clone, Default)]
+struct FakeKeyring {
+    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    loads: Arc<AtomicUsize>,
+    fail_load: bool,
+}
+
+impl crate::provider_key::Keyring for FakeKeyring {
+    fn store(&self, service: &str, key: &str) -> Result<(), String> {
+        self.entries
+            .lock()
+            .expect("fake lock")
+            .insert(service.to_owned(), key.to_owned());
+        Ok(())
+    }
+
+    fn load(&self, service: &str) -> Result<Option<String>, String> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_load {
+            return Err("fake keyring failure".to_owned());
+        }
+        Ok(self
+            .entries
+            .lock()
+            .expect("fake lock")
+            .get(service)
+            .cloned())
+    }
+
+    fn clear(&self, service: &str) -> Result<(), String> {
+        self.entries.lock().expect("fake lock").remove(service);
+        Ok(())
+    }
+}
+
+fn setup_keys(dir: &TempDir, metadata: Option<&str>, fail_load: bool) -> ProviderKeys {
+    let ring = FakeKeyring {
+        fail_load,
+        ..FakeKeyring::default()
+    };
+    ring.entries
+        .lock()
+        .expect("fake lock")
+        .insert("openai".to_owned(), TEST_SETUP_KEY.to_owned());
+    let path = dir.path().join("provider-key.json");
+    if let Some(metadata) = metadata {
+        fs::write(&path, metadata).expect("metadata fixture");
+    }
+    ProviderKeys::new(Box::new(ring), path)
+}
+
+fn configured_setup_keys(dir: &TempDir) -> ProviderKeys {
+    setup_keys(
+        dir,
+        Some(r#"{"service":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o"}"#),
+        false,
+    )
+}
+
+const TEST_SETUP_KEY: &str = "sk-setup-worker-key-9f3c";
 
 #[test]
 fn setup_commands_are_dispatched_only_to_the_setup_window() {
@@ -389,11 +455,17 @@ fn start_errors_map_to_exactly_two_bounded_statuses() {
 }
 
 #[test]
-fn production_bundled_start_has_no_provider_access_and_spawns_nothing() {
+fn production_bundled_start_without_a_key_refuses_and_spawns_nothing() {
     let dir = TempDir::new("unavailable");
     let interpreter = dir.path().join("bin/python3.12");
-    let error = match start_local_session(interpreter, dir.path()) {
-        Ok(_) => panic!("production bundled start must fail closed"),
+    let keys = setup_keys(&dir, None, false);
+    let error = match start_local_session(
+        interpreter,
+        dir.path(),
+        &keys,
+        Some(ChooseLocal::new()),
+    ) {
+        Ok(_) => panic!("production bundled start must fail closed without a key"),
         Err(status) => status,
     };
     assert_eq!(error, SetupStatus::ModelAccessUnavailable);
@@ -406,9 +478,14 @@ fn production_bundled_start_has_no_provider_access_and_spawns_nothing() {
 #[test]
 fn production_admission_refuses_before_validating_the_local_data_root() {
     let dir = TempDir::new("admission before local data");
+    let keys = configured_setup_keys(&dir);
+    // No consent: refusal happens before even the keyring read, let alone the
+    // local data-root validation or a supervisor spawn.
     let result = start_local_session(
         dir.path().join("bin/python3.12"),
         Path::new("relative-local-data-root"),
+        &keys,
+        None,
     );
     assert_eq!(result.err(), Some(SetupStatus::ModelAccessUnavailable));
 }
@@ -416,9 +493,9 @@ fn production_admission_refuses_before_validating_the_local_data_root() {
 /// Exact-fixture acceptance for the verified admission join: the real
 /// `SetupDesktop::decide` path, the compiled manifest pin, the real
 /// `SetupFlow`, and the production `start_local_session`/`admit_and_launch`
-/// denial. The only input is a previously extracted read-only resource root
-/// named by `KELP_TEST_BUNDLED_RUNTIME_DIR`; there is no injected verifier,
-/// synthetic provider, sidecar spawn, or GUI/window.
+/// denial with no key or explicit consent. The only input is a previously
+/// extracted read-only resource root named by `KELP_TEST_BUNDLED_RUNTIME_DIR`;
+/// there is no injected verifier, synthetic provider, sidecar spawn, or GUI.
 ///
 /// Ignored by default because the stage is external. The exact invocation fails
 /// closed when the variable is absent, relative, or does not match the
@@ -566,6 +643,139 @@ fn verified_desktop_local_action_uses_production_admission() {
         SetupStatus::ModelAccessUnavailable
     );
     assert_no_marker_or_data("Retry after Hosted decision");
+}
+
+#[test]
+fn worker_start_refuses_without_a_configured_key_and_never_spawns() {
+    let dir = TempDir::new("worker no key");
+    let keys = setup_keys(&dir, None, false);
+    let spawns = Rc::new(Cell::new(0));
+    let result = start_local_session_with(
+        dir.path().join("bin/python3.12"),
+        &keys,
+        Some(ChooseLocal::new()),
+        {
+            let spawns = Rc::clone(&spawns);
+            move |_, _: UserKeyAdapter| {
+                spawns.set(spawns.get() + 1);
+                Ok::<_, RuntimeError>(())
+            }
+        },
+    );
+    assert_eq!(result, Err(SetupStatus::ModelAccessUnavailable));
+    assert_eq!(spawns.get(), 0);
+}
+
+#[test]
+fn worker_start_refuses_on_keyring_error_and_never_spawns() {
+    let dir = TempDir::new("worker keyring error");
+    let keys = setup_keys(
+        &dir,
+        Some(r#"{"service":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o"}"#),
+        true,
+    );
+    let spawns = Rc::new(Cell::new(0));
+    let result = start_local_session_with(
+        dir.path().join("bin/python3.12"),
+        &keys,
+        Some(ChooseLocal::new()),
+        {
+            let spawns = Rc::clone(&spawns);
+            move |_, _: UserKeyAdapter| {
+                spawns.set(spawns.get() + 1);
+                Ok::<_, RuntimeError>(())
+            }
+        },
+    );
+    assert_eq!(result, Err(SetupStatus::ModelAccessUnavailable));
+    assert_eq!(spawns.get(), 0);
+}
+
+#[test]
+fn worker_start_requires_explicit_choose_local_before_any_spawn() {
+    let dir = TempDir::new("worker consent");
+    let keys = configured_setup_keys(&dir);
+    let spawns = Rc::new(Cell::new(0));
+    let result = start_local_session_with(
+        dir.path().join("bin/python3.12"),
+        &keys,
+        None,
+        {
+            let spawns = Rc::clone(&spawns);
+            move |_, _: UserKeyAdapter| {
+                spawns.set(spawns.get() + 1);
+                Ok::<_, RuntimeError>(())
+            }
+        },
+    );
+    assert_eq!(result, Err(SetupStatus::ModelAccessUnavailable));
+    assert_eq!(spawns.get(), 0);
+}
+
+#[test]
+fn worker_start_admits_one_spawn_with_the_key_only_in_the_adapter() {
+    let dir = TempDir::new("worker admitted");
+    let keys = configured_setup_keys(&dir);
+    let spawns = Rc::new(Cell::new(0));
+    let result = start_local_session_with(
+        dir.path().join("bin/python3.12"),
+        &keys,
+        Some(ChooseLocal::new()),
+        {
+            let spawns = Rc::clone(&spawns);
+            move |runtime, adapter: UserKeyAdapter| {
+                spawns.set(spawns.get() + 1);
+                assert_eq!(runtime, dir.path().join("bin/python3.12"));
+                assert_eq!(adapter.service(), "openai");
+                assert_eq!(adapter.base_url(), "https://api.openai.com/v1");
+                assert_eq!(adapter.model(), "gpt-4o");
+                assert_eq!(adapter.provider_key().exposing(), TEST_SETUP_KEY);
+                Ok::<_, RuntimeError>(())
+            }
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(spawns.get(), 1, "an admitted choice spawns exactly once");
+}
+
+#[test]
+fn worker_start_maps_a_launch_failure_to_the_bounded_start_failed_status() {
+    let dir = TempDir::new("worker launch failure");
+    let keys = configured_setup_keys(&dir);
+    let spawns = Rc::new(Cell::new(0));
+    let result = start_local_session_with(
+        dir.path().join("bin/python3.12"),
+        &keys,
+        Some(ChooseLocal::new()),
+        {
+            let spawns = Rc::clone(&spawns);
+            move |_, _: UserKeyAdapter| {
+                spawns.set(spawns.get() + 1);
+                Err::<(), _>(RuntimeError::SidecarStart)
+            }
+        },
+    );
+    assert_eq!(result, Err(SetupStatus::StartFailed));
+    assert_eq!(spawns.get(), 1, "the one failed launch was attempted and owned");
+}
+
+#[test]
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn setup_state_retains_provider_keys_for_the_worker() {
+    let dir = TempDir::new("worker state");
+    let state = empty_state(true);
+    assert!(state.provider_keys().is_none());
+    let keys = configured_setup_keys(&dir);
+    state.set_provider_keys_for_test(keys.clone());
+    let snapshot = state.provider_keys().expect("worker key state");
+    assert_eq!(
+        snapshot.load_admission_access().expect("admitted access").model(),
+        "gpt-4o"
+    );
 }
 
 #[test]
@@ -1205,7 +1415,15 @@ fn bundled_shell_has_no_environment_authority() {
             "bundled setup shell must not contain {forbidden}"
         );
     }
-    assert!(setup.contains("admit_and_launch(") && setup.contains("&mut UnconfiguredAdmission,"));
+    assert!(
+        setup.contains("admit_and_launch(")
+            && setup.contains("UserKeyAdmission::new(keys, consent)"),
+        "bundled admission must use the user-key authority"
+    );
+    assert!(
+        !setup.contains("KELP_PROVIDER_API_KEY"),
+        "a provider key must never enter the bundled setup shell by name"
+    );
     assert!(
         setup.contains("layout.appdir = None"),
         "AppImage APPDIR must never select the resource root"

@@ -1,8 +1,21 @@
 //! Bounded admission for a freshly verified bundled Local interpreter.
+//!
+//! Production bundled startup has no ambient authority: the only admissible
+//! provider credential is the user's own key in the OS keyring, reached through
+//! [`ProviderKeys`]. The explicit `ChooseLocal` setup action is the only consent
+//! token; neither verification nor a remembered marker can substitute for it.
+//! The key is read after consent and handed to the launcher in a non-`Debug`
+//! wrapper. No key material is ever put in an admission error, a status, or a
+//! webview value.
 
-#[cfg(feature = "bundled-runtime")]
-use std::convert::Infallible;
+// The setup shell is compiled only with `bundled-runtime`; plain test and
+// `local-dev` builds still compile this module but never construct its
+// admission authority.
+#![cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+
 use std::path::PathBuf;
+
+use crate::provider_key::{ProviderKeys, UserKeyAdapter};
 
 /// Internal, payload-free reasons to refuse Local before launching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,34 +71,103 @@ pub(crate) fn admit_and_launch<S: LocalAdmissionSource, T, E>(
     launch(interpreter, adapter).map_err(StartError::Launch)
 }
 
-/// The packaged shell has no configured admission authority or ready adapter.
-#[cfg(feature = "bundled-runtime")]
-pub(crate) struct UnconfiguredAdmission;
+/// The explicit first-run Local choice. This is the only consent the bundled
+/// admission authority accepts. The private field prevents any other module
+/// from manufacturing consent without calling this constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChooseLocal(());
 
-#[cfg(feature = "bundled-runtime")]
-impl LocalAdmissionSource for UnconfiguredAdmission {
-    type Session = Infallible;
-    type Grant = Infallible;
-    type ReadyAdapter = Infallible;
+impl ChooseLocal {
+    pub(crate) fn new() -> Self {
+        Self(())
+    }
+}
+
+/// Metadata-visible provider session. It is non-secret and is rebuilt from the
+/// metadata file for every attempt, never cached from an earlier launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalKeySession {
+    service: String,
+}
+
+impl LocalKeySession {
+    #[allow(dead_code)]
+    pub(crate) fn service(&self) -> &str {
+        &self.service
+    }
+}
+
+/// The grant rechecked in the same attempt. Still non-secret: it says which
+/// configured service this launch would use, not what its credential is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UserKeyGrant {
+    service: String,
+}
+
+impl UserKeyGrant {
+    #[allow(dead_code)]
+    pub(crate) fn service(&self) -> &str {
+        &self.service
+    }
+}
+
+/// Admission authority backed by the OS keyring store managed on the bundled
+/// setup path. `consent` is supplied only by an explicit `ChooseLocal` action.
+pub(crate) struct UserKeyAdmission<'a> {
+    keys: &'a ProviderKeys,
+    consent: Option<ChooseLocal>,
+}
+
+impl<'a> UserKeyAdmission<'a> {
+    pub(crate) fn new(keys: &'a ProviderKeys, consent: Option<ChooseLocal>) -> Self {
+        Self { keys, consent }
+    }
+}
+
+impl LocalAdmissionSource for UserKeyAdmission<'_> {
+    type Session = LocalKeySession;
+    type Grant = UserKeyGrant;
+    type ReadyAdapter = UserKeyAdapter;
 
     fn current_session(&mut self) -> Option<Self::Session> {
-        None
+        // Validation happens before consent and before any keyring call: an
+        // unknown service, a missing field, or a malformed URL/model is not a
+        // session at all.
+        self.keys
+            .admission_metadata()
+            .ok()
+            .map(|metadata| LocalKeySession {
+                service: metadata.service,
+            })
     }
 
     fn eligible_grant(&mut self, session: &Self::Session) -> Option<Self::Grant> {
-        match *session {}
+        let metadata = self.keys.admission_metadata().ok()?;
+        (metadata.service == session.service).then_some(UserKeyGrant {
+            service: metadata.service,
+        })
     }
 
-    fn has_current_text_consent(&mut self, session: &Self::Session, _: &Self::Grant) -> bool {
-        match *session {}
+    fn has_current_text_consent(&mut self, _: &Self::Session, _: &Self::Grant) -> bool {
+        self.consent == Some(ChooseLocal(()))
     }
 
     fn prepare_adapter(
         &mut self,
         session: &Self::Session,
-        _: &Self::Grant,
+        grant: &Self::Grant,
     ) -> Result<Self::ReadyAdapter, ()> {
-        match *session {}
+        // Recheck consent at the point of the only keyring read. Even a caller
+        // that bypassed the ordered checks cannot turn a key into an adapter
+        // without the explicit user action.
+        if self.consent != Some(ChooseLocal(())) || session.service != grant.service {
+            return Err(());
+        }
+        let access = self.keys.load_admission_access().map_err(|_| ())?;
+        if access.service() != grant.service {
+            return Err(());
+        }
+        Ok(UserKeyAdapter::new(access))
     }
 }
 

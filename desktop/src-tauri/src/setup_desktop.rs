@@ -38,8 +38,9 @@
 //! The bundled build treats process environment as non-authority: it never
 //! calls the backend selector or the environment-selected Local configuration,
 //! and it ignores `APPDIR`/`APPIMAGE` when resolving resources. The Rust-owned
-//! Local admission source is unconfigured, so production cannot construct a
-//! ready adapter or launch the sidecar.
+//! Local admission source is the user's OS-keyring credential: an explicit
+//! `ChooseLocal` action is the only consent, and the key is never read from the
+//! environment or exposed to the webview.
 //!
 //! Mutating setup actions (choose, retry, hosted) are serialized by a lease
 //! held through verification and start. `setup_status` is a single atomic load
@@ -58,8 +59,9 @@
 //! transport and closed flag cross to GTK for publication; the worker keeps the
 //! child and the one stop handle until its explicit cleanup. `Inspect` stays
 //! non-interactive: a remembered marker is intent, not a persisted session.
-//! Every other build keeps the ordinary
-//! `start_local_session`/`UnconfiguredAdmission` behavior unchanged.
+//! Every other build keeps the ordinary verified-tree, guard, and teardown
+//! behavior; only its admission authority changes from unconfigured to the
+//! explicit user-key one.
 
 #![cfg(all(
     target_os = "linux",
@@ -76,8 +78,11 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowB
 
 use crate::bridge;
 use crate::bundled_runtime;
-use crate::local_admission::{admit_and_launch, StartError, UnconfiguredAdmission};
-use crate::local_runtime::{DesktopBackend, LocalSession, RuntimeError};
+use crate::local_admission::{admit_and_launch, ChooseLocal, StartError, UserKeyAdmission};
+use crate::local_runtime::{
+    BundledLocalConfig, DesktopBackend, LocalProviderAccess, LocalSession, RuntimeError,
+};
+use crate::provider_key::{ProviderKeys, UserKeyAdapter};
 use crate::setup_flow::{SetupAction, SetupFlow, SetupOutcome, SetupStatus};
 
 #[cfg(all(
@@ -420,6 +425,16 @@ struct SetupDesktop {
     resolver: ResourceResolver,
     flow: Mutex<Option<SetupFlow>>,
     data_dir: Mutex<Option<PathBuf>>,
+    /// The same keyring-backed store managed as Tauri state on this path. Held
+    /// here so the worker's admission authority can reach it without an IPC
+    /// surface; cloning shares the keyring handle, never the key material.
+    /// The private qualification path keeps its original state layout.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    provider_keys: Mutex<Option<ProviderKeys>>,
     app_windows: Mutex<Vec<WindowConfig>>,
     #[cfg(all(
         feature = "local-qualification",
@@ -459,6 +474,12 @@ impl SetupDesktop {
             resolver,
             flow: Mutex::new(None),
             data_dir: Mutex::new(None),
+            #[cfg(not(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            )))]
+            provider_keys: Mutex::new(None),
             app_windows: Mutex::new(app_windows),
             #[cfg(all(
                 feature = "local-qualification",
@@ -628,6 +649,44 @@ impl SetupDesktop {
             app.path().app_config_dir().ok(),
             app.path().app_data_dir().ok(),
         );
+        // The bundled shell manages this state too, but registers no key
+        // commands: it is consumed only by the Rust admission authority.
+        // The private qualification path keeps its original startup sequence.
+        #[cfg(not(all(
+            feature = "local-qualification",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )))]
+        if let Ok(keys) = ProviderKeys::for_app(app) {
+            if let Ok(mut slot) = self.provider_keys.lock() {
+                *slot = Some(keys);
+            }
+        }
+    }
+
+    /// A snapshot for the worker and for Tauri state registration. The clone
+    /// shares the same keyring and metadata path; there is no key in the value.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    pub(crate) fn provider_keys(&self) -> Option<ProviderKeys> {
+        self.provider_keys.lock().ok()?.clone()
+    }
+
+    #[cfg(all(
+        test,
+        not(all(
+            feature = "local-qualification",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))
+    ))]
+    fn set_provider_keys_for_test(&self, keys: ProviderKeys) {
+        if let Ok(mut slot) = self.provider_keys.lock() {
+            *slot = Some(keys);
+        }
     }
 
     /// Run one serialized decision. The flow mutex is held across verification
@@ -682,12 +741,17 @@ impl SetupDesktop {
             target_arch = "x86_64"
         )))]
         {
+            // A missing store is not a reason to launch: fail closed before
+            // any keyring read or supervisor spawn.
+            let keys = self.provider_keys();
+            let consent = (action == SetupAction::ChooseLocal).then(ChooseLocal::new);
             flow.run(
                 action,
                 || verify_runtime_root(resource_dir.as_deref()),
                 move |runtime| {
                     let data_dir = data_dir.as_deref().ok_or(SetupStatus::StateInvalid)?;
-                    start_local_session(runtime, data_dir)
+                    let keys = keys.ok_or(SetupStatus::ModelAccessUnavailable)?;
+                    start_local_session(runtime, data_dir, &keys, consent)
                 },
             )
         }
@@ -726,8 +790,8 @@ fn begin_activation<T>(state: &SetupDesktop, pending: T) -> Option<T> {
 }
 
 /// Admit a guarded Local start after verification and the app data path check.
-/// Production has no ready adapter, so there is no launch implementation and
-/// the chat data root is never constructed here.
+/// The user key is read only after an explicit `ChooseLocal` consent; all
+/// verification, path, supervisor, guard, and loopback checks stay downstream.
 #[cfg_attr(
     all(
         feature = "local-qualification",
@@ -739,14 +803,36 @@ fn begin_activation<T>(state: &SetupDesktop, pending: T) -> Option<T> {
 )]
 pub(crate) fn start_local_session(
     runtime: PathBuf,
-    _app_data_dir: &Path,
+    app_data_dir: &Path,
+    keys: &ProviderKeys,
+    consent: Option<ChooseLocal>,
 ) -> Result<LocalSession, SetupStatus> {
-    admit_and_launch(
-        runtime,
-        &mut UnconfiguredAdmission,
-        |_, adapter| match adapter {},
-    )
-    .map_err(|error| match error {
+    start_local_session_with(runtime, keys, consent, move |runtime, adapter| {
+        let config = BundledLocalConfig::new(runtime, app_data_dir.to_path_buf()).map_err(
+            |error| match error {
+                RuntimeError::MissingPython | RuntimeError::InvalidPython => error,
+                _ => RuntimeError::InvalidStateDir,
+            },
+        )?;
+        LocalSession::start_bundled(&config, LocalProviderAccess::user_key(adapter.into_access()))
+    })
+}
+
+/// The same ordered admission with an injected launcher. Production supplies
+/// the guarded supervisor; tests supply a fake that counts spawns and inspects
+/// the adapter without a child process.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn start_local_session_with<T, F>(
+    runtime: PathBuf,
+    keys: &ProviderKeys,
+    consent: Option<ChooseLocal>,
+    launch: F,
+) -> Result<T, SetupStatus>
+where
+    F: FnOnce(PathBuf, UserKeyAdapter) -> Result<T, RuntimeError>,
+{
+    let mut admission = UserKeyAdmission::new(keys, consent);
+    admit_and_launch(runtime, &mut admission, launch).map_err(|error| match error {
         StartError::Denied(_) => SetupStatus::ModelAccessUnavailable,
         StartError::Launch(error) => start_error_status(error),
     })
@@ -1591,6 +1677,16 @@ pub(crate) fn run() {
             ))]
             state.qualification.capture_application_context();
             state.initialize(&handle);
+            #[cfg(not(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            )))]
+            if let Some(keys) = state.provider_keys() {
+                // Managed state for completeness of the bundled surface; no
+                // provider-key command is registered on this handler set.
+                app.manage(keys);
+            }
             create_setup_window(&handle)?;
             watch_setup_close(&handle);
             if state.can_inspect() {

@@ -1,7 +1,21 @@
 use super::*;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+
+use crate::local_runtime::RuntimeError;
+use crate::provider_key::{Keyring, ProviderKeys};
+
+const USER_KEY: &str = "sk-user-keyring-51DEADBEEF";
+const CONFIGURED_METADATA: &str =
+    r#"{"service":"openai","base_url":"https://api.openai.com/v1","model":"gpt-4o"}"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -165,4 +179,243 @@ fn keeps_launcher_error_distinct_and_drops_the_consumed_adapter() {
         (result, drops.get()),
         (Err(StartError::Launch(LaunchFailure)), 1)
     );
+}
+
+/// Keyring fake. `load_calls` proves no secret is read before consent, and
+/// `load_error` exercises the keyring-failure refusal without a real daemon.
+#[derive(Clone, Default)]
+struct FakeKeyring {
+    inner: Arc<FakeKeyringInner>,
+}
+
+#[derive(Default)]
+struct FakeKeyringInner {
+    entries: Mutex<HashMap<String, String>>,
+    load_calls: AtomicUsize,
+    load_error: bool,
+}
+
+impl Keyring for FakeKeyring {
+    fn store(&self, service: &str, key: &str) -> Result<(), String> {
+        self.inner
+            .entries
+            .lock()
+            .expect("fake lock")
+            .insert(service.to_owned(), key.to_owned());
+        Ok(())
+    }
+
+    fn load(&self, service: &str) -> Result<Option<String>, String> {
+        self.inner.load_calls.fetch_add(1, Ordering::SeqCst);
+        if self.inner.load_error {
+            return Err("fake keyring failure".to_owned());
+        }
+        Ok(self
+            .inner
+            .entries
+            .lock()
+            .expect("fake lock")
+            .get(service)
+            .cloned())
+    }
+
+    fn clear(&self, service: &str) -> Result<(), String> {
+        self.inner.entries.lock().expect("fake lock").remove(service);
+        Ok(())
+    }
+}
+
+struct AdmissionDir(PathBuf);
+
+impl AdmissionDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kelp-admission-{tag}-{}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("admission fixture dir");
+        Self(path)
+    }
+
+    fn keys(&self, metadata: &str, ring: FakeKeyring) -> ProviderKeys {
+        let metadata_path = self.0.join("provider-key.json");
+        std::fs::write(&metadata_path, metadata).expect("write metadata fixture");
+        ProviderKeys::new(Box::new(ring), metadata_path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for AdmissionDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn configured_ring() -> FakeKeyring {
+    let ring = FakeKeyring::default();
+    ring.inner
+        .entries
+        .lock()
+        .expect("fake lock")
+        .insert("openai".to_owned(), USER_KEY.to_owned());
+    ring
+}
+
+fn fake_launch(
+    spawns: &Rc<Cell<usize>>,
+    inspect: impl FnOnce(&UserKeyAdapter) + 'static,
+) -> impl FnOnce(PathBuf, UserKeyAdapter) -> Result<(), RuntimeError> {
+    let spawns = Rc::clone(spawns);
+    move |_, adapter| {
+        spawns.set(spawns.get() + 1);
+        inspect(&adapter);
+        Ok(())
+    }
+}
+
+#[test]
+fn user_key_admission_refuses_without_a_configured_key_and_never_launches() {
+    let dir = AdmissionDir::new("no-key");
+    let keys = dir.keys(CONFIGURED_METADATA, FakeKeyring::default());
+    let spawns = Rc::new(Cell::new(0));
+    let result = admit_and_launch(
+        PathBuf::from("/verified/bin/python3.12"),
+        &mut UserKeyAdmission::new(&keys, Some(ChooseLocal::new())),
+        fake_launch(&spawns, |_| panic!("no key must not launch")),
+    );
+
+    assert_eq!(
+        result,
+        Err(StartError::Denied(AdmissionDenial::AdapterUnavailable))
+    );
+    assert_eq!(spawns.get(), 0, "zero spawns without a key");
+    assert!(!dir.path().join("local-runtime-v1").exists());
+}
+
+#[test]
+fn user_key_admission_refuses_on_keyring_error_and_never_launches() {
+    let dir = AdmissionDir::new("keyring-error");
+    let ring = FakeKeyring {
+        inner: Arc::new(FakeKeyringInner {
+            entries: Mutex::new(HashMap::new()),
+            load_calls: AtomicUsize::new(0),
+            load_error: true,
+        }),
+    };
+    ring.inner
+        .entries
+        .lock()
+        .expect("fake lock")
+        .insert("openai".to_owned(), USER_KEY.to_owned());
+    let keys = dir.keys(CONFIGURED_METADATA, ring);
+    let spawns = Rc::new(Cell::new(0));
+    let result = admit_and_launch(
+        PathBuf::from("/verified/bin/python3.12"),
+        &mut UserKeyAdmission::new(&keys, Some(ChooseLocal::new())),
+        fake_launch(&spawns, |_| panic!("keyring error must not launch")),
+    );
+
+    assert_eq!(
+        result,
+        Err(StartError::Denied(AdmissionDenial::AdapterUnavailable))
+    );
+    assert_eq!(spawns.get(), 0, "zero spawns on keyring failure");
+}
+
+#[test]
+fn user_key_admission_requires_explicit_choose_local_before_reading_the_key() {
+    let dir = AdmissionDir::new("consent");
+    let ring = configured_ring();
+    let keys = dir.keys(CONFIGURED_METADATA, ring.clone());
+    let spawns = Rc::new(Cell::new(0));
+
+    let denied = admit_and_launch(
+        PathBuf::from("/verified/bin/python3.12"),
+        &mut UserKeyAdmission::new(&keys, None),
+        fake_launch(&spawns, |_| panic!("consent missing must not launch")),
+    );
+    assert_eq!(
+        denied,
+        Err(StartError::Denied(AdmissionDenial::ConsentRequired))
+    );
+    assert_eq!(spawns.get(), 0);
+    assert_eq!(ring.inner.load_calls.load(Ordering::SeqCst), 0);
+
+    let admitted = admit_and_launch(
+        PathBuf::from("/verified/bin/python3.12"),
+        &mut UserKeyAdmission::new(&keys, Some(ChooseLocal::new())),
+        fake_launch(&spawns, |adapter| {
+            assert_eq!(adapter.service(), "openai");
+            assert_eq!(adapter.base_url(), "https://api.openai.com/v1");
+            assert_eq!(adapter.model(), "gpt-4o");
+            assert_eq!(adapter.provider_key().exposing(), USER_KEY);
+            for part in [adapter.service(), adapter.base_url(), adapter.model()] {
+                assert!(!part.contains(USER_KEY));
+            }
+        }),
+    );
+    assert_eq!(admitted, Ok(()));
+    assert_eq!(spawns.get(), 1, "consent admits exactly one launch");
+    assert_eq!(ring.inner.load_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn user_key_admission_refuses_unknown_service_before_any_keyring_read() {
+    let dir = AdmissionDir::new("unknown-service");
+    let ring = configured_ring();
+    let keys = dir.keys(
+        r#"{"service":"unknown-provider","base_url":"https://api.openai.com/v1","model":"gpt-4o"}"#,
+        ring.clone(),
+    );
+    let spawns = Rc::new(Cell::new(0));
+    let result = admit_and_launch(
+        PathBuf::from("/verified/bin/python3.12"),
+        &mut UserKeyAdmission::new(&keys, Some(ChooseLocal::new())),
+        fake_launch(&spawns, |_| panic!("unknown service must not launch")),
+    );
+
+    assert_eq!(result, Err(StartError::Denied(AdmissionDenial::NoSession)));
+    assert_eq!(spawns.get(), 0);
+    assert_eq!(ring.inner.load_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn user_key_admission_refuses_malformed_metadata_before_any_keyring_read() {
+    for (tag, metadata) in [
+        ("missing-model", r#"{"service":"openai","base_url":"https://api.openai.com/v1"}"#),
+        (
+            "bad-url",
+            r#"{"service":"openai","base_url":"http://example.test/v1","model":"gpt-4o"}"#,
+        ),
+        (
+            "bad-model",
+            r#"{"service":"openai","base_url":"https://api.openai.com/v1","model":""}"#,
+        ),
+    ] {
+        let dir = AdmissionDir::new(tag);
+        let ring = configured_ring();
+        let keys = dir.keys(metadata, ring.clone());
+        let spawns = Rc::new(Cell::new(0));
+        let result = admit_and_launch(
+            PathBuf::from("/verified/bin/python3.12"),
+            &mut UserKeyAdmission::new(&keys, Some(ChooseLocal::new())),
+            fake_launch(&spawns, |_| panic!("malformed metadata must not launch")),
+        );
+
+        assert_eq!(result, Err(StartError::Denied(AdmissionDenial::NoSession)));
+        assert_eq!(spawns.get(), 0, "{tag} spawned");
+        assert_eq!(ring.inner.load_calls.load(Ordering::SeqCst), 0, "{tag} read key");
+    }
 }

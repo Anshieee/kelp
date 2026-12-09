@@ -18,14 +18,16 @@
 //!
 //! The Tauri commands in this module are registered on the hosted and explicit
 //! `local-dev` paths in `main.rs`. The bundled setup-shell path
-//! (`setup_desktop::run`) is deliberately not modified here: it is a separate
-//! owned surface and this foundation does not expand its IPC.
+//! (`setup_desktop::run`) manages the same state so Rust-owned admission can
+//! read the keyring, but it does not register these commands: the webview never
+//! gains a new credential surface.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,9 +68,8 @@ const ERR_KEYRING_CLEAR: &str = "failed to clear provider credential";
 /// tests can exercise all state transitions without a keyring daemon.
 pub(crate) trait Keyring: Send + Sync {
     fn store(&self, service: &str, key: &str) -> Result<(), String>;
-    // Consumed only through `ProviderKeys::load_key`, which the later
-    // admission work will call; the commands themselves never read the key.
-    #[allow(dead_code)]
+    // Consumed only by `ProviderKeys::load_key_for_service`, which the
+    // admission authority calls; the commands themselves never read the key.
     fn load(&self, service: &str) -> Result<Option<String>, String>;
     fn clear(&self, service: &str) -> Result<(), String>;
 }
@@ -354,18 +355,114 @@ pub(crate) struct ProviderKeyStatus {
     pub(crate) masked: Option<String>,
 }
 
+/// The raw key handed from the keyring to the one supervisor config builder.
+///
+/// Deliberately not `Debug` and not `Display`: there is no formatting path that
+/// can put the secret in a log line or an error. `exposing` is the single read
+/// accessor, named so that its use is visible at the call site; its only caller
+/// constructs the private fd-0 supervisor config frame.
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+pub(crate) struct ProviderSecret(String);
+
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+impl ProviderSecret {
+    fn new(key: String) -> Self {
+        Self(key)
+    }
+
+    pub(crate) fn exposing(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The validated, non-secret parts of a configured provider plus its keyring
+/// secret. Never `Debug`, never serialized, never returned to the webview.
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+pub(crate) struct ProviderAccess {
+    service: String,
+    base_url: String,
+    model: String,
+    key: ProviderSecret,
+}
+
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+impl ProviderAccess {
+    pub(crate) fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub(crate) fn provider_key(&self) -> &ProviderSecret {
+        &self.key
+    }
+}
+
+/// The ready adapter handed from admission to the guarded launcher. It carries
+/// the concrete service/base URL/model and the keyring secret; it deliberately
+/// implements neither `Debug` nor `Display`, so an accidental format cannot
+/// disclose the key. Only `into_access` unwraps it for the supervisor builder.
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+pub(crate) struct UserKeyAdapter {
+    access: ProviderAccess,
+}
+
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+impl UserKeyAdapter {
+    pub(crate) fn new(access: ProviderAccess) -> Self {
+        Self { access }
+    }
+
+    pub(crate) fn service(&self) -> &str {
+        self.access.service()
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        self.access.base_url()
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        self.access.model()
+    }
+
+    pub(crate) fn provider_key(&self) -> &ProviderSecret {
+        self.access.provider_key()
+    }
+
+    pub(crate) fn into_access(self) -> ProviderAccess {
+        self.access
+    }
+}
+
+/// Metadata validated for admission. It carries no credential.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+pub(crate) struct ProviderMetadataView {
+    pub(crate) service: String,
+    pub(crate) base_url: String,
+    pub(crate) model: String,
+}
+
 /// Metadata plus the keyring seam. Managed as Tauri state so commands can reach
-/// it without ever handing the key back to the webview.
+/// it without ever handing the key back to the webview. Cloning shares the same
+/// keyring and metadata path; it never copies or exposes the key.
+#[derive(Clone)]
 pub(crate) struct ProviderKeys {
-    keyring: Box<dyn Keyring>,
-    metadata_path: PathBuf,
+    keyring: Arc<dyn Keyring>,
+    metadata_path: Arc<PathBuf>,
 }
 
 impl ProviderKeys {
     pub(crate) fn new(keyring: Box<dyn Keyring>, metadata_path: PathBuf) -> Self {
         Self {
-            keyring,
-            metadata_path,
+            keyring: Arc::from(keyring),
+            metadata_path: Arc::new(metadata_path),
         }
     }
 
@@ -381,7 +478,7 @@ impl ProviderKeys {
     }
 
     fn read_metadata(&self) -> Result<ProviderKeyMetadata, &'static str> {
-        match fs::read(&self.metadata_path) {
+        match fs::read(self.metadata_path.as_path()) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ERR_METADATA),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 Ok(ProviderKeyMetadata::default())
@@ -433,7 +530,7 @@ impl ProviderKeys {
             #[cfg(unix)]
             fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
                 .map_err(|_| ERR_METADATA)?;
-            fs::rename(&temp, &self.metadata_path).map_err(|_| ERR_METADATA)?;
+            fs::rename(&temp, self.metadata_path.as_path()).map_err(|_| ERR_METADATA)?;
             Ok(())
         })();
         if result.is_err() {
@@ -496,22 +593,39 @@ impl ProviderKeys {
             return Ok(());
         };
         self.keyring.clear(service)?;
-        match fs::remove_file(&self.metadata_path) {
+        match fs::remove_file(self.metadata_path.as_path()) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(ERR_METADATA.to_string()),
         }
     }
 
-    /// Crate-visible for the later admission work. The key is returned to Rust
-    /// callers only; no command exposes it and nothing logs it.
-    #[allow(dead_code)]
-    pub(crate) fn load_key(&self) -> Result<String, String> {
+    /// Crate-visible admission input. Metadata is revalidated from disk so an
+    /// unknown service, missing field, or malformed value fails closed before
+    /// any keyring read or supervisor spawn. No key material is in the result.
+    #[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+    pub(crate) fn admission_metadata(&self) -> Result<ProviderMetadataView, String> {
         let metadata = self.read_metadata()?;
         let service = metadata
             .service
-            .as_deref()
             .ok_or_else(|| ERR_NOT_CONFIGURED.to_string())?;
+        validate_service(&service).map_err(str::to_string)?;
+        let base_url = metadata.base_url.ok_or_else(|| ERR_METADATA.to_string())?;
+        let base_url = validate_base_url(&base_url, &service).map_err(str::to_string)?;
+        let model = metadata.model.ok_or_else(|| ERR_METADATA.to_string())?;
+        validate_model(&model).map_err(str::to_string)?;
+        Ok(ProviderMetadataView {
+            service,
+            base_url,
+            model,
+        })
+    }
+
+    /// Keyring read for one already-validated service. Reading by the validated
+    /// service (rather than re-reading metadata) keeps the credential bound to
+    /// the same service the admission authority inspected.
+    #[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+    fn load_key_for_service(&self, service: &str) -> Result<String, String> {
         validate_service(service).map_err(str::to_string)?;
         let key = self
             .keyring
@@ -519,6 +633,29 @@ impl ProviderKeys {
             .ok_or_else(|| ERR_KEYRING_LOAD.to_string())?;
         validate_key(&key).map_err(|_| ERR_KEYRING_LOAD.to_string())?;
         Ok(key)
+    }
+
+    /// Crate-visible for Rust-owned admission only. No command exposes the key
+    /// and nothing logs it. Absent or invalid metadata refuses before the
+    /// keyring is read; an absent key or keyring failure is a fixed error.
+    #[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+    pub(crate) fn load_key(&self) -> Result<String, String> {
+        let metadata = self.admission_metadata()?;
+        self.load_key_for_service(&metadata.service)
+    }
+
+    /// The complete admitted provider access. This is the only path that turns
+    /// a keyring value into a secret wrapper; the public commands never call it.
+    #[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+    pub(crate) fn load_admission_access(&self) -> Result<ProviderAccess, String> {
+        let metadata = self.admission_metadata()?;
+        let key = self.load_key_for_service(&metadata.service)?;
+        Ok(ProviderAccess {
+            service: metadata.service,
+            base_url: metadata.base_url,
+            model: metadata.model,
+            key: ProviderSecret::new(key),
+        })
     }
 }
 
@@ -599,6 +736,22 @@ mod tests {
 
         fn load(&self, _service: &str) -> Result<Option<String>, String> {
             Ok(None)
+        }
+
+        fn clear(&self, _service: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct FailingLoadKeyring;
+
+    impl Keyring for FailingLoadKeyring {
+        fn store(&self, _service: &str, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn load(&self, _service: &str) -> Result<Option<String>, String> {
+            Err(ERR_KEYRING_LOAD.to_string())
         }
 
         fn clear(&self, _service: &str) -> Result<(), String> {
@@ -953,6 +1106,97 @@ esac
         for error in errors {
             assert!(!error.contains(TEST_KEY), "error echoed key");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_metadata(path: &Path, body: &str) {
+        fs::write(path, body).expect("write metadata fixture");
+    }
+
+    #[test]
+    fn admission_access_carries_validated_parts_and_one_wrapped_secret() {
+        let dir = temp_dir("admission-access");
+        let path = dir.join(METADATA_FILE);
+        let ring = FakeKeyring::default();
+        let store = ProviderKeys::new(Box::new(ring.clone()), path.clone());
+        store.save("openai", "", "gpt-4o", TEST_KEY).expect("save");
+
+        let access = store.load_admission_access().expect("admission access");
+        assert_eq!(access.service(), "openai");
+        assert_eq!(access.base_url(), "https://api.openai.com/v1");
+        assert_eq!(access.model(), "gpt-4o");
+        assert_eq!(access.provider_key().exposing(), TEST_KEY);
+        let adapter = UserKeyAdapter::new(access);
+        assert_eq!(adapter.provider_key().exposing(), TEST_KEY);
+        let access = adapter.into_access();
+        assert_eq!(access.provider_key().exposing(), TEST_KEY);
+        assert_eq!(
+            ring.snapshot().get("openai").map(String::as_str),
+            Some(TEST_KEY)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admission_access_refuses_unknown_or_malformed_metadata() {
+        for (tag, body) in [
+            ("unknown-service", r#"{"service":"bogus","base_url":"https://x/v1","model":"m"}"#),
+            ("missing-service", r#"{"base_url":"https://x/v1","model":"m"}"#),
+            ("missing-url", r#"{"service":"openai","model":"m"}"#),
+            (
+                "bad-url",
+                r#"{"service":"openai","base_url":"http://example.test/v1","model":"m"}"#,
+            ),
+            ("missing-model", r#"{"service":"openai","base_url":"https://x/v1"}"#),
+        ] {
+            let dir = temp_dir(tag);
+            let path = dir.join(METADATA_FILE);
+            let store = ProviderKeys::new(Box::new(FakeKeyring::default()), path.clone());
+            write_metadata(&path, body);
+            let error = store.load_admission_access().err().expect("admission refusal");
+            assert!(!error.contains(TEST_KEY), "{tag} echoed key");
+            assert!(store.admission_metadata().is_err(), "{tag} metadata accepted");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn admission_access_refuses_absent_key_and_keyring_failure() {
+        let dir = temp_dir("admission-key-errors");
+        let path = dir.join(METADATA_FILE);
+        let empty = ProviderKeys::new(Box::new(FakeKeyring::default()), path.clone());
+        write_metadata(&path, r#"{"service":"openai","base_url":"https://x/v1","model":"m"}"#);
+        assert_eq!(
+            empty
+                .load_admission_access()
+                .err()
+                .expect("absent key must refuse"),
+            ERR_KEYRING_LOAD
+        );
+
+        let failing = ProviderKeys::new(Box::new(FailingLoadKeyring), path.clone());
+        assert_eq!(
+            failing
+                .load_admission_access()
+                .err()
+                .expect("keyring error must refuse"),
+            ERR_KEYRING_LOAD
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_keys_clones_share_the_keyring_without_copying_the_key() {
+        let dir = temp_dir("shared-state");
+        let path = dir.join(METADATA_FILE);
+        let ring = FakeKeyring::default();
+        let first = ProviderKeys::new(Box::new(ring.clone()), path);
+        first.save("openai", "", "gpt-4o", TEST_KEY).expect("save");
+        let clone = first.clone();
+        assert_eq!(clone.load_admission_access().unwrap().provider_key().exposing(), TEST_KEY);
+        clone.forget().expect("forget via clone");
+        assert!(ring.snapshot().is_empty(), "cloned state did not share keyring");
+        assert!(first.status().expect("status").base_url.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

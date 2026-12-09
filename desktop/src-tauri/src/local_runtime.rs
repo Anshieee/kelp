@@ -443,18 +443,21 @@ pub(crate) struct LocalSession {
 
 /// Provider access for a bundled Local launch.
 ///
-/// The packaged build has no provider credential, endpoint, key, or
-/// environment fallback. `Unavailable` is the only production construction,
-/// and it fails closed before the supervisor can spawn a child. A synthetic
-/// access exists only in the test binary so the exact supervisor, guard, and
-/// setup flow can be exercised against a verified package.
+/// `Unavailable` is the fail-closed value for any caller without an admitted
+/// credential. `UserKey` is the only production construction after Rust-owned
+/// admission: it owns the user's keyring-backed access, never reads the
+/// environment, and is consumed by the same supervisor and guard path as every
+/// other Local launch. A synthetic access exists only in the test binary.
 #[cfg(any(test, feature = "bundled-runtime"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalProviderAccess<'a> {
-    /// Production bundled builds: model access is explicitly unavailable.
+    /// Production bundled builds without an admitted key: fail before spawn.
     /// The marker keeps the lifetime used in non-test builds, where the
     /// synthetic variant below does not exist.
     Unavailable(std::marker::PhantomData<&'a ()>),
+    /// A user-supplied credential admitted from the OS keyring. The wrapper is
+    /// not `Debug`, so the whole enum deliberately is not `Debug` either.
+    #[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+    UserKey(crate::provider_key::ProviderAccess),
     /// Test-only synthetic provider. Never compiled into a non-test binary.
     #[cfg(test)]
     Synthetic {
@@ -468,6 +471,12 @@ impl<'a> LocalProviderAccess<'a> {
     /// The production bundled access value. No environment is consulted.
     pub(crate) fn unavailable() -> Self {
         Self::Unavailable(std::marker::PhantomData)
+    }
+
+    /// The admitted user-key access value. No environment is consulted.
+    #[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+    pub(crate) fn user_key(access: crate::provider_key::ProviderAccess) -> Self {
+        Self::UserKey(access)
     }
 
     /// Test-only constructor for the guarded bundled fixture.
@@ -514,6 +523,35 @@ impl BundledLocalConfig {
     }
 }
 
+/// Supervisor settings for an admitted user key.
+///
+/// The only read of the wrapped key is `exposing()`, whose value goes to
+/// `SupervisorSettings::provider_api_key` and therefore into the one private
+/// fd-0 config frame. The service, base URL, and model are non-secret; the
+/// supervisor's existing allowlist carries the latter two, never the key.
+#[cfg(all(any(test, feature = "bundled-runtime"), target_os = "linux"))]
+#[cfg_attr(not(feature = "bundled-runtime"), allow(dead_code))]
+fn user_settings<'a>(
+    config: &'a BundledLocalConfig,
+    access: &'a crate::provider_key::ProviderAccess,
+) -> Result<SupervisorSettings<'a>, RuntimeError> {
+    // Admission validates all of these; a direct caller must not be able to
+    // hand empty values to the supervisor and bypass the fail-closed check.
+    if access.service().is_empty() || access.base_url().is_empty() || access.model().is_empty() {
+        return Err(RuntimeError::ModelAccessUnavailable);
+    }
+    let mut settings = SupervisorSettings::new(
+        &config.python,
+        &config.state_dir,
+        access.provider_key().exposing(),
+    );
+    settings.provider_base_url = Some(access.base_url());
+    settings.primary_model = Some(access.model());
+    settings.handshake_timeout = config.handshake_timeout;
+    settings.shutdown_timeout = config.shutdown_timeout;
+    Ok(settings)
+}
+
 #[cfg(all(
     any(test, feature = "local-dev", feature = "bundled-runtime"),
     target_os = "linux"
@@ -528,19 +566,24 @@ impl LocalSession {
     }
 
     /// Bundled entrypoint. Provider access is a typed input, not an
-    /// environment read: production passes [`LocalProviderAccess::Unavailable`]
-    /// and fails before spawning, while the test-only synthetic value runs the
-    /// exact same supervisor and guard path against a verified interpreter.
+    /// environment read: without an admitted user key it fails before spawning,
+    /// while [`LocalProviderAccess::UserKey`] runs the exact same supervisor and
+    /// guard path against a verified interpreter. The test-only synthetic value
+    /// exercises that same path without an OS keyring.
     #[cfg(all(not(test), feature = "bundled-runtime"))]
     pub(crate) fn start_bundled(
         config: &BundledLocalConfig,
         access: LocalProviderAccess<'_>,
     ) -> Result<Self, RuntimeError> {
-        // The production bundled binary has no provider contract. This branch
-        // is the only non-test construction, so it fails before touching the
-        // supervisor or any process environment.
-        let _ = (config, access);
-        Err(RuntimeError::ModelAccessUnavailable)
+        // Borrow the owned access for the whole call: `SupervisorSettings`
+        // holds a reference to the key that must stay alive through the spawn.
+        let settings = match &access {
+            LocalProviderAccess::Unavailable(_) => {
+                return Err(RuntimeError::ModelAccessUnavailable);
+            }
+            LocalProviderAccess::UserKey(access) => user_settings(config, access)?,
+        };
+        Self::start_with_settings(&settings)
     }
 
     #[cfg(test)]
@@ -548,10 +591,11 @@ impl LocalSession {
         config: &BundledLocalConfig,
         access: LocalProviderAccess<'_>,
     ) -> Result<Self, RuntimeError> {
-        let settings = match access {
+        let settings = match &access {
             LocalProviderAccess::Unavailable(_) => {
                 return Err(RuntimeError::ModelAccessUnavailable);
             }
+            LocalProviderAccess::UserKey(access) => user_settings(config, access)?,
             LocalProviderAccess::Synthetic {
                 provider_key,
                 provider_base_url,

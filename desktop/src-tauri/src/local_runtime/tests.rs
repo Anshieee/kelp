@@ -5,7 +5,7 @@
 
 use super::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,8 +20,165 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::provider_key::{Keyring, ProviderAccess, ProviderKeys};
 
 const PROVIDER_URL: &str = "http://127.0.0.1:9/v1";
+const USER_KEY: &str = "sk-bundled-user-key-51DEADBEEF";
+const USER_MODEL: &str = "gpt-4o";
+const USER_BASE_URL: &str = "https://api.openai.com/v1";
+
+#[derive(Clone, Default)]
+struct AdmissionKeyring {
+    entries: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Keyring for AdmissionKeyring {
+    fn store(&self, service: &str, key: &str) -> Result<(), String> {
+        self.entries
+            .lock()
+            .expect("fake lock")
+            .insert(service.to_owned(), key.to_owned());
+        Ok(())
+    }
+
+    fn load(&self, service: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .entries
+            .lock()
+            .expect("fake lock")
+            .get(service)
+            .cloned())
+    }
+
+    fn clear(&self, service: &str) -> Result<(), String> {
+        self.entries.lock().expect("fake lock").remove(service);
+        Ok(())
+    }
+}
+
+fn admitted_access(dir: &TempDir) -> ProviderAccess {
+    let keys = ProviderKeys::new(
+        Box::new(AdmissionKeyring::default()),
+        dir.path().join("provider-key.json"),
+    );
+    keys.save("openai", "", USER_MODEL, USER_KEY)
+        .expect("fake keyring save");
+    keys.load_admission_access()
+        .expect("admitted user access")
+}
+
+fn hex_sha256(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A guarded fake sidecar. It records argv, the environment, and a *hash* of
+/// the fd-0 config key (never the key itself), answers the exact guard probe,
+/// then exits cleanly on stdin EOF so shutdown can be checked for reaping.
+const GUARDED_USER_KEY_FIXTURE: &str = r#"
+import hashlib
+import json
+import os
+import struct
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def read_exact(size):
+    chunks = []
+    while size:
+        chunk = os.read(0, size)
+        if not chunk:
+            raise EOFError
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+header = read_exact(4)
+size = struct.unpack(">I", header)[0]
+if size <= 0 or size > 1_000_000:
+    raise SystemExit(3)
+config = json.loads(read_exact(size))
+key = config["secrets"]["KELP_PROVIDER_API_KEY"]
+with open("config-key-sha256.txt", "w", encoding="ascii") as out:
+    out.write(hashlib.sha256(key.encode("utf-8")).hexdigest())
+with open("argv.txt", "w", encoding="utf-8") as out:
+    out.write("\n".join(sys.argv))
+with open("env.txt", "w", encoding="utf-8") as out:
+    for name, value in sorted(os.environ.items()):
+        out.write(f"{name}={value}\n")
+nonce = config["nonce"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, payload=None):
+        body = json.dumps(payload or {}, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        origin = self.headers.get("Origin")
+        auth = self.headers.get("Authorization")
+        if self.path == "/api/healthz" and not origin:
+            self.reply(403, {"error": {"code": "invalid_origin"}})
+            return
+        if self.path == "/api/healthz" and not auth:
+            self.reply(401, {"error": {"code": "unauthorized"}})
+            return
+        if self.path == "/api/health" and origin and auth:
+            self.reply(200, {"ok": True})
+            return
+        if self.path == "/api/auth/devices" and origin and auth:
+            self.reply(404, {"error": {"code": "not_found"}})
+            return
+        self.reply(404, {"error": {"code": "not_found"}})
+
+    def log_message(self, *args):
+        pass
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+payload = json.dumps({
+    "v": 1,
+    "type": "ready",
+    "nonce": nonce,
+    "host": "127.0.0.1",
+    "port": server.server_port,
+}, separators=(",", ":")).encode("utf-8")
+os.write(0, struct.pack(">I", len(payload)) + payload)
+with open("started", "w", encoding="ascii") as marker:
+    marker.write(str(os.getpid()))
+while os.read(0, 4096):
+    pass
+server.shutdown()
+"#;
+
+fn fake_guarded_python(dir: &TempDir, fixture: &str) -> Option<PathBuf> {
+    let python = trusted_python()?;
+    let script = dir.path().join("guarded-fixture.py");
+    std::fs::write(&script, fixture).expect("write guarded fixture");
+    let launcher = dir.path().join("fake-python");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+            python.display(),
+            script.display()
+        ),
+    )
+    .expect("write fake interpreter");
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake interpreter executable");
+    Some(launcher)
+}
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1166,4 +1323,120 @@ fn bundled_flow_synthetic_acceptance_verifies_start_and_reaps() {
     let store = SetupStore::open(&config_dir).expect("reopen setup store");
     let saved = store.load().expect("load marker").expect("saved marker");
     assert_eq!(saved.manifest_sha256, pin);
+}
+
+#[test]
+fn user_key_settings_carry_the_key_only_into_the_fd0_secret_field() {
+    let dir = TempDir::new();
+    let access = admitted_access(&dir);
+    let config = BundledLocalConfig::new(
+        dir.path().join("bin/python3.12"),
+        dir.path().join("state"),
+    )
+    .expect("path-only bundled config");
+
+    let settings = user_settings(&config, &access).expect("user settings");
+    assert_eq!(settings.provider_api_key, USER_KEY);
+    assert_eq!(settings.provider_base_url, Some(USER_BASE_URL));
+    assert_eq!(settings.primary_model, Some(USER_MODEL));
+    assert_eq!(settings.python, config.python.as_path());
+    assert_eq!(settings.state_dir, config.state_dir.as_path());
+
+    // Constructing settings has no process-environment side effect; the key
+    // is not copied into an environment variable or a command line.
+    assert_eq!(
+        std::env::var_os("KELP_PROVIDER_API_KEY"),
+        None,
+        "no provider key may exist in the process environment"
+    );
+}
+
+#[test]
+fn bundled_user_key_launch_spawns_once_and_reaps_after_normal_shutdown() {
+    let dir = TempDir::new();
+    let Some(launcher) = fake_guarded_python(&dir, GUARDED_USER_KEY_FIXTURE) else {
+        eprintln!("skipping bundled user-key fixture: no trusted absolute Python");
+        return;
+    };
+    let state = dir.path().join("state");
+    let config =
+        BundledLocalConfig::new(launcher, state.clone()).expect("path-only bundled config");
+    let access = admitted_access(&dir);
+
+    let before = child_pids();
+    let session = match LocalSession::start_bundled(
+        &config,
+        LocalProviderAccess::user_key(access),
+    ) {
+        Ok(session) => session,
+        Err(error) => panic!("admitted user key did not become ready: {error:?}"),
+    };
+    let spawned: Vec<i32> = child_pids().difference(&before).copied().collect();
+    assert_eq!(spawned.len(), 1, "exactly one child: {spawned:?}");
+    assert_eq!(spawned[0], std::fs::read_to_string(state.join("started"))
+        .expect("started marker")
+        .trim()
+        .parse::<i32>()
+        .expect("child pid"));
+    assert!(state.join("config-key-sha256.txt").is_file());
+
+    let argv = std::fs::read_to_string(state.join("argv.txt")).expect("argv record");
+    let env = std::fs::read_to_string(state.join("env.txt")).expect("env record");
+    assert!(!argv.contains(USER_KEY), "key reached the child argv");
+    assert!(!env.contains(USER_KEY), "key reached the child environment");
+    assert_eq!(
+        std::fs::read_to_string(state.join("config-key-sha256.txt"))
+            .expect("config key hash"),
+        hex_sha256(USER_KEY),
+        "the key reached only the private fd-0 config frame"
+    );
+    for entry in std::fs::read_dir(&state).expect("state entries") {
+        let entry = entry.expect("state entry");
+        if entry.file_type().expect("entry type").is_file() {
+            let bytes = std::fs::read(entry.path()).expect("state file bytes");
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(USER_KEY),
+                "key leaked to {}",
+                entry.file_name().to_string_lossy()
+            );
+        }
+    }
+
+    let outcome = session.runtime.shutdown().expect("first shutdown");
+    assert!(outcome.clean_exit(), "unclean shutdown: {outcome:?}");
+    assert!(
+        child_pids().difference(&before).next().is_none(),
+        "admitted child survived shutdown: before {before:?} after {:?}",
+        child_pids()
+    );
+    assert!(session.runtime.shutdown().is_none(), "shutdown must be idempotent");
+}
+
+#[test]
+fn bundled_user_key_launch_failure_reaps_the_owned_child() {
+    let dir = TempDir::new();
+    let Some(launcher) = fake_guarded_python(&dir, BROKEN_GUARD_FIXTURE) else {
+        eprintln!("skipping bundled user-key failure fixture: no trusted absolute Python");
+        return;
+    };
+    let state = dir.path().join("state");
+    let config =
+        BundledLocalConfig::new(launcher, state.clone()).expect("path-only bundled config");
+    let access = admitted_access(&dir);
+
+    let before = child_pids();
+    let error = match LocalSession::start_bundled(
+        &config,
+        LocalProviderAccess::user_key(access),
+    ) {
+        Ok(_) => panic!("unguarded fixture unexpectedly passed the guard"),
+        Err(error) => error,
+    };
+    assert_eq!(error, RuntimeError::GuardProbe);
+    assert!(state.join("started").is_file(), "fixture never reached readiness");
+    assert!(
+        child_pids().difference(&before).next().is_none(),
+        "owned child survived failed launch: before {before:?} after {:?}",
+        child_pids()
+    );
 }

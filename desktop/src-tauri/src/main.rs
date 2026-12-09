@@ -58,9 +58,11 @@ mod local_supervisor;
     target_os = "linux"
 ))]
 mod local_transport;
-// Write-only provider credential store. Declared for every build (including the
-// bundled setup shell) so the crate surface stays uniform; the three commands
-// are registered only on the hosted and explicit `local-dev` paths below.
+// Write-only provider credential store. Declared for every build so the crate
+// surface stays uniform. The three commands are registered only on the hosted
+// and explicit `local-dev` paths below; the bundled setup shell also manages
+// the state (see `setup_desktop::run`) for Rust-owned user-key admission, but
+// registers no provider-key IPC.
 mod provider_key;
 #[cfg(all(
     any(test, feature = "bundled-runtime"),
