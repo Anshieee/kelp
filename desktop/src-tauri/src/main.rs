@@ -58,6 +58,10 @@ mod local_supervisor;
     target_os = "linux"
 ))]
 mod local_transport;
+// Write-only provider credential store. Declared for every build (including the
+// bundled setup shell) so the crate surface stays uniform; the three commands
+// are registered only on the hosted and explicit `local-dev` paths below.
+mod provider_key;
 #[cfg(all(
     any(test, feature = "bundled-runtime"),
     target_os = "linux",
@@ -554,9 +558,14 @@ fn run_hosted() {
             bridge::bridge_sign_out,
             bridge::bridge_api,
             bridge::bridge_open_stream,
-            bridge::bridge_close_stream
+            bridge::bridge_close_stream,
+            provider_key::provider_key_status,
+            provider_key::provider_key_save,
+            provider_key::provider_key_forget
         ])
         .setup(|app| {
+            let provider_keys = provider_key::ProviderKeys::for_app(app.handle())?;
+            app.manage(provider_keys);
             install_window_effects(app.handle(), DesktopBackend::Hosted)?;
             spawn_gaze_emitter(app.handle().clone());
             Ok(())
@@ -596,9 +605,14 @@ fn run_local() {
             bridge::bridge_sign_out,
             bridge::bridge_api,
             bridge::bridge_open_stream,
-            bridge::bridge_close_stream
+            bridge::bridge_close_stream,
+            provider_key::provider_key_status,
+            provider_key::provider_key_save,
+            provider_key::provider_key_forget
         ])
         .setup(|app| {
+            let provider_keys = provider_key::ProviderKeys::for_app(app.handle())?;
+            app.manage(provider_keys);
             install_window_effects(app.handle(), DesktopBackend::Local)?;
             // Local is a headless fixture: do not poll the live pointer.
             Ok(())
