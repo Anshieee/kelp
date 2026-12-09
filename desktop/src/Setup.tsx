@@ -45,7 +45,13 @@
 // polite for progress and assertive for failures, and a heading the window
 // landmarks point at. Actions are disabled while one is in flight — except
 // Quit, which stays available unless Quit itself is in flight — and a ref
-// guard makes a programmatic duplicate click a no-op.
+// guard makes a programmatic duplicate click a no-op. "In flight" covers every
+// holder of the mutation slot: a provider mutation, and a setup action that
+// Quit superseded but that has not settled yet, so an enabled button is never
+// a silent no-op. An action is also sent only while the latest view offers
+// it; a handler captured from an earlier view (say, Hosted from `choose`
+// after the status moved to `runtime_invalid`) is ignored. Quit is offered by
+// every view.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -420,6 +426,8 @@ export default function Setup(props: SetupProps) {
 
   const [view, setView] = useState<SetupView>({ kind: "loading" });
   const [pending, setPending] = useState<SetupAction | null>(null);
+  /** Mirrors `actionInFlight`, which can outlive `pending` once Quit wins. */
+  const [mutationBusy, setMutationBusy] = useState(false);
 
   const [providerService, setProviderService] =
     useState<ProviderService>("openrouter");
@@ -459,12 +467,19 @@ export default function Setup(props: SetupProps) {
   const providerGeneration = useRef(0);
   /** Mirrors `pending` for async code that must not wait for a render. */
   const pendingRef = useRef<SetupAction | null>(null);
+  /** The latest view decided here, for the offered-action check in `run`. */
+  const viewRef = useRef<SetupView>(view);
 
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
     };
+  }, []);
+
+  const showView = useCallback((next: SetupView) => {
+    viewRef.current = next;
+    setView(next);
   }, []);
 
   const setPendingAction = useCallback((action: SetupAction | null) => {
@@ -482,18 +497,18 @@ export default function Setup(props: SetupProps) {
     (source: SetupAction | "status", result: unknown) => {
       if (result === null || result === undefined) {
         if (source === "status") {
-          setView({ kind: "unverified", reason: "unexpected" });
+          showView({ kind: "unverified", reason: "unexpected" });
         }
         return;
       }
       const status = parseSetupStatus(result);
       if (status === null) {
-        setView({ kind: "unverified", reason: "unexpected" });
+        showView({ kind: "unverified", reason: "unexpected" });
         return;
       }
-      setView({ kind: "status", status });
+      showView({ kind: "status", status });
     },
-    [],
+    [showView],
   );
 
   // The initial check. Read-only, no arguments. The window shows neutral
@@ -512,7 +527,7 @@ export default function Setup(props: SetupProps) {
         }
       } catch {
         if (!cancelled && generationAtStart === generation.current) {
-          setView({ kind: "unverified", reason: "transport" });
+          showView({ kind: "unverified", reason: "transport" });
         }
       }
     })();
@@ -520,7 +535,7 @@ export default function Setup(props: SetupProps) {
     return () => {
       cancelled = true;
     };
-  }, [applyResult]);
+  }, [applyResult, showView]);
 
   // The provider check is read-only and metadata-only. It starts once, on
   // mount, and never while a mutation owns the slot. A rejection or a payload
@@ -574,7 +589,11 @@ export default function Setup(props: SetupProps) {
         quitInFlight.current = true;
       } else {
         if (actionInFlight.current || providerInFlight.current) return;
+        // A handler captured from an earlier view is stale: send only what
+        // the latest view offers. Quit is offered everywhere.
+        if (!actionsFor(viewRef.current).includes(action)) return;
         actionInFlight.current = true;
+        setMutationBusy(true);
       }
 
       const token = generation.current + 1;
@@ -591,17 +610,22 @@ export default function Setup(props: SetupProps) {
         }
       } catch {
         if (alive.current && token === generation.current) {
-          setView({ kind: "unverified", reason: "transport" });
+          showView({ kind: "unverified", reason: "transport" });
         }
       } finally {
-        if (action === "quit") quitInFlight.current = false;
-        else actionInFlight.current = false;
+        if (action === "quit") {
+          quitInFlight.current = false;
+        } else {
+          actionInFlight.current = false;
+          // Released even when superseded: the slot is free either way.
+          if (alive.current) setMutationBusy(false);
+        }
         if (alive.current && token === generation.current) {
           setPendingAction(null);
         }
       }
     },
-    [applyResult, setPendingAction],
+    [applyResult, setPendingAction, showView],
   );
 
   // Provider save. The key is copied into exactly one command payload and
@@ -721,7 +745,7 @@ export default function Setup(props: SetupProps) {
     async function poll() {
       if (cancelled) return;
       if (polls >= maxStartingPolls) {
-        setView({ kind: "unverified", reason: "timeout" });
+        showView({ kind: "unverified", reason: "timeout" });
         return;
       }
       if (
@@ -741,7 +765,7 @@ export default function Setup(props: SetupProps) {
         result = await invokeRef.current("setup_status");
       } catch {
         if (!cancelled && generationAtStart === generation.current) {
-          setView({ kind: "unverified", reason: "transport" });
+          showView({ kind: "unverified", reason: "transport" });
         }
         return;
       }
@@ -749,18 +773,18 @@ export default function Setup(props: SetupProps) {
 
       const status = parseSetupStatus(result);
       if (status === null) {
-        setView({ kind: "unverified", reason: "unexpected" });
+        showView({ kind: "unverified", reason: "unexpected" });
         return;
       }
       if (status === "starting") {
         schedule();
         return;
       }
-      setView({ kind: "status", status });
+      showView({ kind: "status", status });
     }
 
     const deadlineTimer = setTimeout(() => {
-      if (!cancelled) setView({ kind: "unverified", reason: "timeout" });
+      if (!cancelled) showView({ kind: "unverified", reason: "timeout" });
     }, startingDeadlineMs);
 
     schedule();
@@ -770,12 +794,18 @@ export default function Setup(props: SetupProps) {
       if (pollTimer !== undefined) clearTimeout(pollTimer);
       clearTimeout(deadlineTimer);
     };
-  }, [view, pollIntervalMs, maxStartingPolls, startingDeadlineMs]);
+  }, [view, pollIntervalMs, maxStartingPolls, startingDeadlineMs, showView]);
 
   const copy = setupCopy(view);
   const actions = actionsFor(view);
   const failed = copy.tone === "error";
   const noteId = copy.note ? "setup-note" : undefined;
+  /**
+   * Any mutation in flight: the pending one, a setup action Quit superseded,
+   * or a provider save/forget. Every button except Quit is disabled while it
+   * holds, so no button is enabled but inert.
+   */
+  const slotBusy = pending !== null || mutationBusy || providerBusy;
 
   return (
     <main className="setup" aria-labelledby="setup-title">
@@ -802,10 +832,8 @@ export default function Setup(props: SetupProps) {
               className={`setup-button setup-button--${variantFor(action)}`}
               // Quit stays operable while another action is in flight (the
               // native window controls always remain); everything else is
-              // disabled until the owning action settles.
-              disabled={
-                action === "quit" ? pending === "quit" : pending !== null
-              }
+              // disabled until every holder of the mutation slot settles.
+              disabled={action === "quit" ? pending === "quit" : slotBusy}
               aria-busy={pending === action || undefined}
               aria-describedby={action === "use_hosted" ? noteId : undefined}
               onClick={() => {
@@ -886,7 +914,7 @@ export default function Setup(props: SetupProps) {
           <button
             type="button"
             className="provider-button"
-            disabled={providerBusy || pending !== null}
+            disabled={slotBusy}
             aria-busy={providerBusy || undefined}
             onClick={() => {
               void saveProvider();
@@ -898,7 +926,7 @@ export default function Setup(props: SetupProps) {
             <button
               type="button"
               className="provider-button provider-button--quiet"
-              disabled={providerBusy || pending !== null}
+              disabled={slotBusy}
               onClick={() => {
                 void forgetProvider();
               }}
