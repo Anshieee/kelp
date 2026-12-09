@@ -40,6 +40,11 @@ as a finished product.
   reopened history, and observed wrapper exit 0 with the Python child reaped
   and its port closed.
 
+- Final AppImage wrapper journey on `1d274359…c6fa`: four consecutive private
+  Sway runs passed. The final run recorded wrapper PID 55, Kelp main PID 86,
+  Python child 161, sidecar port 33959, wrapper exit 0, child reaped, port
+  closed, and Stop plus history reopen in `main.json` (`journey-VrteSq`).
+
 ## Prerequisites
 
 - Linux x86-64 with a working graphical session.
