@@ -1370,7 +1370,7 @@ fn publish_app_surface<W>(
         return PublishOutcome::Quit;
     }
     let Ok(surface) = built else {
-        return fail_publication(state);
+        return fail_publication(state, PublicationFailure::SurfaceBuild);
     };
     let effects = install_effects(&surface);
     // Final check immediately before exposure. A Quit committed during effect
@@ -1382,7 +1382,7 @@ fn publish_app_surface<W>(
     }
     if effects.is_err() {
         destroy(surface);
-        return fail_publication(state);
+        return fail_publication(state, PublicationFailure::SurfaceEffects);
     }
     show(&surface);
     // Readiness is published only after every configured show returned. A
@@ -1392,12 +1392,35 @@ fn publish_app_surface<W>(
     PublishOutcome::Published
 }
 
+/// Why an app-surface publication failed terminally. Each cause writes one
+/// fixed, content-free stderr line so the exit-1 that follows is not silent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationFailure {
+    /// `app.manage` refused the bridge or runtime state.
+    BridgeInstall,
+    /// The hidden app windows could not be built.
+    SurfaceBuild,
+    /// Window effects could not be installed on the hidden surface.
+    SurfaceEffects,
+}
+
+impl PublicationFailure {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::BridgeInstall => "publication_bridge_install_failed",
+            Self::SurfaceBuild => "publication_surface_build_failed",
+            Self::SurfaceEffects => "publication_surface_effects_failed",
+        }
+    }
+}
+
 /// Terminal publication failure: close the IPC/lifecycle gate before the
 /// caller asks the runtime to exit, and never return to `Setup`.
-fn fail_publication(state: &SetupDesktop) -> PublishOutcome {
+fn fail_publication(state: &SetupDesktop, failure: PublicationFailure) -> PublishOutcome {
     // Record before any exit request so a later zero-code Quit cannot mask the
     // terminal failure; an earlier nonzero request stays authoritative.
     state.record_exit_code(1);
+    eprintln!("kelp desktop: {}", failure.code());
     state.commit_quit();
     state.set_status(SetupStatus::StartFailed);
     PublishOutcome::Failed
@@ -1412,7 +1435,7 @@ fn activate_local(app: &AppHandle, state: &SetupDesktop, session: LocalSession) 
     // `Active` must mean the bridge/runtime are actually installed: do not open
     // the app IPC gate over a failed manage (for example a stale prior install).
     if !app.manage(bridge) || !app.manage(runtime) {
-        return fail_publication(state);
+        return fail_publication(state, PublicationFailure::BridgeInstall);
     }
     publish_app_surface(
         state,
@@ -1427,7 +1450,7 @@ fn activate_local(app: &AppHandle, state: &SetupDesktop, session: LocalSession) 
 /// `Active` commitment.
 fn activate_hosted(app: &AppHandle, state: &SetupDesktop) -> PublishOutcome {
     if !app.manage(bridge::Bridge::new()) {
-        return fail_publication(state);
+        return fail_publication(state, PublicationFailure::BridgeInstall);
     }
     publish_app_surface(
         state,

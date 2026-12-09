@@ -1463,3 +1463,23 @@ fn bundled_shell_has_no_environment_authority() {
         "bundled run must precede the default selector"
     );
 }
+
+#[test]
+fn publication_failures_write_fixed_distinct_codes() {
+    let codes = [
+        PublicationFailure::BridgeInstall,
+        PublicationFailure::SurfaceBuild,
+        PublicationFailure::SurfaceEffects,
+    ]
+    .map(PublicationFailure::code);
+    assert_eq!(
+        codes,
+        [
+            "publication_bridge_install_failed",
+            "publication_surface_build_failed",
+            "publication_surface_effects_failed",
+        ]
+    );
+    let unique: std::collections::HashSet<_> = codes.iter().collect();
+    assert_eq!(unique.len(), codes.len());
+}
