@@ -228,6 +228,54 @@ pub(super) fn emit_stop_report(report: StopReport) {
     }
 }
 
+/// The qualification exit-1 paths that used to end without a native line: a
+/// fatal publication callback and each caught worker unwind that exits. Like
+/// [`emit_launch_failure`], every line is one reviewed fixed code and no value
+/// is formatted, so a wrapper that keeps stderr can name which path fired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitDiagnostic {
+    /// The publication callback reported `Fatal`.
+    PublicationFatal,
+    /// A caught unwind after publication may have started, or once `Active`.
+    WorkerUnwindFatal,
+    /// A caught unwind after Quit was already committed.
+    WorkerUnwindTerminal,
+    /// A recoverable caught unwind that a racing Quit turns into an exit.
+    WorkerUnwindQuit,
+    /// A caught unwind after the body had already released the action lease.
+    WorkerUnwindLate,
+}
+
+impl ExitDiagnostic {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::PublicationFatal => "publication_fatal",
+            Self::WorkerUnwindFatal => "worker_unwind_fatal",
+            Self::WorkerUnwindTerminal => "worker_unwind_terminal",
+            Self::WorkerUnwindQuit => "worker_unwind_quit",
+            Self::WorkerUnwindLate => "worker_unwind_late",
+        }
+    }
+}
+
+fn emit_exit_diagnostic(diagnostic: ExitDiagnostic) {
+    eprintln!("kelp qualification: {}", diagnostic.code());
+}
+
+/// Which fixed line names an unwind that requests the nonzero exit. Without
+/// the lease the settlement is always `Fatal`; `Recoverable` only exits when a
+/// Quit raced it.
+fn unwind_exit_diagnostic(lease_held: bool, settlement: UnwindSettlement) -> ExitDiagnostic {
+    if !lease_held {
+        return ExitDiagnostic::WorkerUnwindLate;
+    }
+    match settlement {
+        UnwindSettlement::Fatal => ExitDiagnostic::WorkerUnwindFatal,
+        UnwindSettlement::Terminal => ExitDiagnostic::WorkerUnwindTerminal,
+        UnwindSettlement::Recoverable => ExitDiagnostic::WorkerUnwindQuit,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Armed pair and one-shot plain-thread teardown
 // ---------------------------------------------------------------------------
@@ -1233,6 +1281,7 @@ fn fail_closed_before_teardown(state: &SetupDesktop) {
     // Record the fatal priority first: a Quit (including a racing user quit)
     // must not outrun the terminal failure code.
     state.record_exit_code(1);
+    emit_exit_diagnostic(ExitDiagnostic::PublicationFatal);
     state.commit_quit();
     state.qualification.close_renderer_intake();
     state.set_status(SetupStatus::StartFailed);
@@ -1376,6 +1425,7 @@ pub(super) fn finish_unwound_worker(
     drop(lease.take());
     let quit = state.quit_requested();
     if unwind_requests_exit(settlement, quit) {
+        emit_exit_diagnostic(unwind_exit_diagnostic(lease_held, settlement));
         // Preserves the first nonzero request, including a racing Quit's
         // terminal result and any earlier fatal publication.
         state.exit_with(app, 1);
@@ -2722,5 +2772,84 @@ mod tests {
             record < commit,
             "the fatal priority must be recorded before Quit"
         );
+    }
+
+    #[test]
+    fn exit_diagnostics_are_fixed_distinct_codes() {
+        let codes = [
+            ExitDiagnostic::PublicationFatal,
+            ExitDiagnostic::WorkerUnwindFatal,
+            ExitDiagnostic::WorkerUnwindTerminal,
+            ExitDiagnostic::WorkerUnwindQuit,
+            ExitDiagnostic::WorkerUnwindLate,
+        ]
+        .map(ExitDiagnostic::code);
+        assert_eq!(
+            codes,
+            [
+                "publication_fatal",
+                "worker_unwind_fatal",
+                "worker_unwind_terminal",
+                "worker_unwind_quit",
+                "worker_unwind_late",
+            ]
+        );
+        let unique: std::collections::HashSet<_> = codes.iter().collect();
+        assert_eq!(unique.len(), codes.len());
+        // The stop-report codes stay reserved for an actual stop outcome.
+        for reserved in [
+            "revocation_acknowledged",
+            "revocation_unconfirmed",
+            "bridge_accept_fatal",
+        ] {
+            assert!(!codes.contains(&reserved));
+        }
+    }
+
+    #[test]
+    fn each_exiting_unwind_names_its_path() {
+        assert_eq!(
+            unwind_exit_diagnostic(false, UnwindSettlement::Fatal),
+            ExitDiagnostic::WorkerUnwindLate
+        );
+        assert_eq!(
+            unwind_exit_diagnostic(true, UnwindSettlement::Fatal),
+            ExitDiagnostic::WorkerUnwindFatal
+        );
+        assert_eq!(
+            unwind_exit_diagnostic(true, UnwindSettlement::Terminal),
+            ExitDiagnostic::WorkerUnwindTerminal
+        );
+        assert_eq!(
+            unwind_exit_diagnostic(true, UnwindSettlement::Recoverable),
+            ExitDiagnostic::WorkerUnwindQuit
+        );
+    }
+
+    #[test]
+    fn silent_exit_paths_emit_their_line_before_exiting() {
+        let source = include_str!("qualification.rs");
+        let body_of = |name: &str| {
+            let start = source.find(name).expect("function is present");
+            let rest = &source[start..];
+            let end = rest.find("\n}\n").expect("function body terminator");
+            &rest[..end]
+        };
+
+        let teardown = body_of("fn fail_closed_before_teardown");
+        let emit = teardown
+            .find("emit_exit_diagnostic(ExitDiagnostic::PublicationFatal)")
+            .expect("the fatal publication names itself");
+        let commit = teardown.find("commit_quit()").expect("Quit is committed");
+        assert!(emit < commit, "the line is written before teardown starts");
+
+        let unwind = body_of("pub(super) fn finish_unwound_worker");
+        let emit = unwind
+            .find("emit_exit_diagnostic(unwind_exit_diagnostic(")
+            .expect("an exiting unwind names itself");
+        let exit = unwind
+            .find("state.exit_with(app, 1)")
+            .expect("the unwind requests the nonzero exit");
+        assert!(emit < exit, "the line is written before the exit request");
     }
 }
