@@ -1,11 +1,12 @@
 // Behavior suite for the isolated Linux setup window (`src/Setup.tsx`).
 //
-// The window is the only webview surface that owns first-run choice and
-// startup recovery. Its whole wire contract is five no-argument commands —
-// `setup_status`, `setup_choose_local`, `setup_retry`, `setup_use_hosted`,
-// `setup_quit` — and eight status strings. Nothing here may reach the chat
-// bridge, and every failure path has to stay status-only: no paths, keys,
-// URLs, or raw rejections in the UI.
+// The window owns first-run choice and startup recovery through five
+// no-argument setup commands and eight status strings. Its provider-credential
+// section adds `provider_key_status`, `provider_key_save`, and
+// `provider_key_forget`. The recorder keeps those two call families in
+// separate arrays so the setup assertions below stay exact. Nothing here may
+// reach the chat bridge, and every failure path has to stay status-only: no
+// paths, keys, URLs, or raw rejections in the setup copy.
 //
 // `node --test` cannot parse TSX, so this file registers an in-process module
 // hook that transpiles `.tsx` with the esbuild already in `node_modules`
@@ -142,14 +143,21 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-/** Record every command + argument shape while answering from `handler`. */
+/**
+ * Record every command + argument shape while answering from `handler`.
+ * Setup calls stay in `calls` (so the original exact assertions hold);
+ * credential calls go to `providerCalls` and are asserted in their own block.
+ */
 function makeInvoke(handler) {
   const calls = [];
+  const providerCalls = [];
   const invoke = async (command, args) => {
-    calls.push({ command, args });
+    const record = { command, args };
+    if (command.startsWith("provider_key_")) providerCalls.push(record);
+    else calls.push(record);
     return handler(command, args, calls);
   };
-  return { invoke, calls };
+  return { invoke, calls, providerCalls };
 }
 
 const flush = () =>
@@ -194,36 +202,88 @@ function textOf(instance) {
   return parts.join("").replace(/\s+/g, " ").trim();
 }
 
-function renderedText(renderer) {
+function renderedNodeText(node) {
   const parts = [];
-  const walk = (node) => {
-    if (node == null) return;
-    if (typeof node === "string" || typeof node === "number") {
-      parts.push(String(node));
+  const walk = (current) => {
+    if (current == null) return;
+    if (typeof current === "string" || typeof current === "number") {
+      parts.push(String(current));
       return;
     }
-    if (Array.isArray(node)) {
-      node.forEach(walk);
+    if (Array.isArray(current)) {
+      current.forEach(walk);
       return;
     }
-    walk(node.children);
+    walk(current.children);
   };
-  walk(renderer.toJSON());
+  walk(node);
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
+
+function renderedText(renderer) {
+  return renderedNodeText(renderer.toJSON());
+}
+
+function sectionByClass(renderer, className) {
+  const matches = renderer.root.findAll(
+    (node) => node.props && node.props.className === className,
+  );
+  assert.equal(matches.length, 1, `expected one .${className} section`);
+  return matches[0];
+}
+
+const setupCard = (renderer) => sectionByClass(renderer, "setup-card");
+const providerCard = (renderer) => sectionByClass(renderer, "provider-card");
+
+/** Setup copy only: the credential section deliberately carries URLs. */
+const setupText = (renderer) => renderedNodeText(setupCard(renderer));
 
 function buttonList(renderer) {
   return renderer.root.findAll((node) => node.type === "button");
 }
 
+/** Setup action buttons only; provider buttons are found explicitly below. */
+function setupButtonList(renderer) {
+  return setupCard(renderer).findAll((node) => node.type === "button");
+}
+
 function labels(renderer) {
-  return buttonList(renderer).map(textOf);
+  return setupButtonList(renderer).map(textOf);
 }
 
 function buttonByLabel(renderer, label) {
-  const matches = buttonList(renderer).filter((node) => textOf(node) === label);
+  const matches = setupButtonList(renderer).filter(
+    (node) => textOf(node) === label,
+  );
   assert.equal(matches.length, 1, `expected exactly one "${label}" button`);
   return matches[0];
+}
+
+function providerButtonByLabel(renderer, label) {
+  const matches = providerCard(renderer)
+    .findAll((node) => node.type === "button")
+    .filter((node) => textOf(node) === label);
+  assert.equal(matches.length, 1, `expected exactly one provider "${label}" button`);
+  return matches[0];
+}
+
+function providerField(renderer, name) {
+  const matches = providerCard(renderer).findAll(
+    (node) => node.props && node.props["data-provider-field"] === name,
+  );
+  assert.equal(matches.length, 1, `expected provider field "${name}"`);
+  return matches[0];
+}
+
+async function fillProviderField(renderer, name, value) {
+  await act(async () => {
+    providerField(renderer, name).props.onChange({ target: { value } });
+  });
+  await flush();
+}
+
+function providerState(renderer) {
+  return providerCard(renderer).props["data-provider-state"];
 }
 
 function liveRegion(renderer) {
@@ -484,7 +544,7 @@ describe("first-run choice", () => {
     });
     await flush();
     assert.equal(setupState(renderer), "starting");
-    for (const button of buttonList(renderer)) {
+    for (const button of setupButtonList(renderer)) {
       assert.notEqual(button.props.disabled, true);
     }
   });
@@ -992,7 +1052,7 @@ describe("copy posture", () => {
         await flush();
       }
 
-      const text = renderedText(renderer);
+      const text = setupText(renderer);
       assert.doesNotMatch(text, /\//, `${name} copy carries a slash`);
       assert.doesNotMatch(text, /\\/, `${name} copy carries a backslash`);
       assert.doesNotMatch(text, /https?:/i, `${name} copy carries a URL`);
@@ -1110,5 +1170,276 @@ describe("accessibility", () => {
     assert.notEqual(before, after);
     assert.match(after, /model access/i);
     assert.equal(liveRegion(renderer).props["aria-atomic"], "true");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Provider credentials
+// ---------------------------------------------------------------------------
+
+describe("provider credentials", () => {
+  const EMPTY_STATUS = {
+    configured: false,
+    service: null,
+    model: null,
+    base_url: null,
+    masked: null,
+  };
+
+  const configuredStatus = (service = "openrouter", model = "auto") => ({
+    configured: true,
+    service,
+    model,
+    base_url: "https://openrouter.ai/api/v1",
+    masked: "****",
+  });
+
+  const fields = (renderer, name) =>
+    providerCard(renderer).findAll(
+      (node) => node.props && node.props["data-provider-field"] === name,
+    );
+
+  const forgetButtons = (renderer) =>
+    providerCard(renderer)
+      .findAll((node) => node.type === "button")
+      .filter((node) => textOf(node) === "Forget");
+
+  const providerText = (renderer) => renderedNodeText(providerCard(renderer));
+
+  async function mountProvider(handler) {
+    const { invoke, calls, providerCalls } = makeInvoke((command, args) => {
+      if (command === "setup_status") return "choose";
+      return handler(command, args);
+    });
+    const renderer = await mount({ invoke });
+    await flush();
+    return { renderer, calls, providerCalls };
+  }
+
+  it("forwards the save payload through the real Tauri seam", () => {
+    const source = read("src/Setup.tsx");
+    assert.match(
+      source,
+      /async function invokeSetup\([\s\S]*?args\?: Record<string, unknown>/,
+    );
+    assert.match(source, /invoke\(command, args\)/);
+  });
+
+  it("saves the exact service, base URL, model and key once, then clears the key", async () => {
+    const KEY = "sk-unit-secret-9271";
+    const MODEL = "gpt-4o-mini";
+    const { renderer, providerCalls } = await mountProvider((command) =>
+      command === "provider_key_status"
+        ? EMPTY_STATUS
+        : configuredStatus("openrouter", MODEL),
+    );
+
+    assert.equal(providerState(renderer), "empty");
+    assert.equal(forgetButtons(renderer).length, 0);
+    await fillProviderField(renderer, "model", MODEL);
+    await fillProviderField(renderer, "key", KEY);
+
+    await act(async () => {
+      providerButtonByLabel(renderer, "Save").props.onClick();
+    });
+    await flush();
+
+    const saves = providerCalls.filter(
+      (call) => call.command === "provider_key_save",
+    );
+    assert.equal(saves.length, 1, "exactly one save request");
+    const args = saves[0].args;
+    assert.equal(Object.keys(args).length, 4, "exact payload shape");
+    assert.ok(args.service === "openrouter", "save service is openrouter");
+    assert.ok(
+      args.baseUrl === "https://openrouter.ai/api/v1",
+      "save baseUrl is the OpenRouter preset",
+    );
+    assert.ok(args.model === MODEL, "save model is the entered model");
+    assert.ok(args.key === KEY, "save key is the entered key");
+
+    assert.equal(providerField(renderer, "key").props.value, "");
+    assert.ok(!providerText(renderer).includes(KEY), "key absent from DOM text");
+    assert.equal(providerState(renderer), "configured");
+    assert.equal(forgetButtons(renderer).length, 1);
+  });
+
+  it("shows the base URL field only for Custom and sends the custom URL", async () => {
+    const URL = "https://proxy.internal.example/v1";
+    const KEY = "sk-custom-4821";
+    const { renderer, providerCalls } = await mountProvider((command) =>
+      command === "provider_key_status"
+        ? EMPTY_STATUS
+        : configuredStatus("custom", "custom-model"),
+    );
+
+    assert.equal(fields(renderer, "base-url").length, 0);
+    await act(async () => {
+      providerField(renderer, "service").props.onChange({
+        target: { value: "custom" },
+      });
+    });
+    await flush();
+    assert.equal(fields(renderer, "base-url").length, 1);
+
+    await fillProviderField(renderer, "base-url", URL);
+    await fillProviderField(renderer, "model", "custom-model");
+    await fillProviderField(renderer, "key", KEY);
+    await act(async () => {
+      providerButtonByLabel(renderer, "Save").props.onClick();
+    });
+    await flush();
+
+    const save = providerCalls.find(
+      (call) => call.command === "provider_key_save",
+    );
+    assert.ok(save, "save was invoked");
+    assert.ok(save.args.service === "custom", "service is custom");
+    assert.ok(save.args.baseUrl === URL, "custom URL is sent verbatim");
+
+    await act(async () => {
+      providerField(renderer, "service").props.onChange({
+        target: { value: "ollama" },
+      });
+    });
+    await flush();
+    assert.equal(fields(renderer, "base-url").length, 0);
+  });
+
+  it("fails closed on malformed status without echoing the payload", async () => {
+    const malformed = [
+      { configured: "yes", service: "openrouter", masked: "****" },
+      configuredStatus("unknown-service"),
+      { configured: true, service: "openai", model: 7, masked: "****" },
+      null,
+      "ready",
+    ];
+    for (const status of malformed) {
+      const { renderer } = await mountProvider(() => status);
+      assert.equal(providerState(renderer), "unavailable");
+      const text = providerText(renderer);
+      assert.ok(!/yes|unknown-service|\b7\b|ready/.test(text), "no raw payload");
+      assert.ok(!text.includes("https://"), "no URL from the payload");
+      await act(async () => renderer.unmount());
+    }
+  });
+
+  it("fails closed on a rejected status read without echoing the rejection", async () => {
+    const { renderer } = await mountProvider(() => {
+      throw { message: "ipc failure at /home/ansh/.local/kelp/state.json" };
+    });
+    assert.equal(providerState(renderer), "unavailable");
+    const text = providerText(renderer);
+    assert.ok(!text.includes("ipc failure"), "no rejection text");
+    assert.ok(!text.includes("/home/"), "no path from the rejection");
+    assert.equal(forgetButtons(renderer).length, 0);
+  });
+
+  it("fails closed on a rejected save, clears the key, and echoes nothing", async () => {
+    const KEY = "sk-rejected-6621";
+    const { renderer, providerCalls } = await mountProvider((command) => {
+      if (command === "provider_key_status") return EMPTY_STATUS;
+      throw { message: `boom key=${KEY} /home/ansh/state` };
+    });
+
+    await fillProviderField(renderer, "model", "gpt-4o-mini");
+    await fillProviderField(renderer, "key", KEY);
+    await act(async () => {
+      providerButtonByLabel(renderer, "Save").props.onClick();
+    });
+    await flush();
+
+    assert.equal(
+      providerCalls.filter((call) => call.command === "provider_key_save")
+        .length,
+      1,
+    );
+    assert.equal(providerState(renderer), "unavailable");
+    assert.equal(providerField(renderer, "key").props.value, "");
+    const text = providerText(renderer);
+    assert.ok(!text.includes(KEY), "no key in rendered copy");
+    assert.ok(!text.includes("boom"), "no rejection text");
+    assert.ok(!text.includes("/home/"), "no path from the rejection");
+  });
+
+  it("offers Forget only when configured and clears state on success", async () => {
+    const { renderer, providerCalls } = await mountProvider((command) =>
+      command === "provider_key_status" ? configuredStatus() : undefined,
+    );
+
+    assert.equal(providerState(renderer), "configured");
+    assert.equal(forgetButtons(renderer).length, 1);
+    assert.match(providerText(renderer), /openrouter/i);
+    assert.match(providerText(renderer), /\*\*\*\*/);
+
+    await act(async () => {
+      forgetButtons(renderer)[0].props.onClick();
+    });
+    await flush();
+
+    assert.deepEqual(
+      providerCalls.map((call) => call.command),
+      ["provider_key_status", "provider_key_forget"],
+    );
+    assert.equal(providerCalls[1].args, undefined);
+    assert.equal(providerState(renderer), "empty");
+    assert.equal(forgetButtons(renderer).length, 0);
+  });
+
+  it("does not offer Forget when no credential is configured", async () => {
+    const { renderer } = await mountProvider(() => EMPTY_STATUS);
+    assert.equal(providerState(renderer), "empty");
+    assert.equal(forgetButtons(renderer).length, 0);
+  });
+
+  it("disables Save while pending and ignores a duplicate click", async () => {
+    const gate = deferred();
+    const { renderer, calls, providerCalls } = await mountProvider((command) => {
+      if (command === "provider_key_status") return EMPTY_STATUS;
+      return gate.promise;
+    });
+
+    await fillProviderField(renderer, "model", "gpt-4o-mini");
+    await fillProviderField(renderer, "key", "sk-pending-1188");
+    const save = providerButtonByLabel(renderer, "Save");
+    await act(async () => {
+      save.props.onClick();
+    });
+    await flush();
+
+    assert.equal(providerButtonByLabel(renderer, "Save").props.disabled, true);
+    const savesBefore = providerCalls.filter(
+      (call) => call.command === "provider_key_save",
+    ).length;
+    const readsBefore = providerCalls.filter(
+      (call) => call.command === "provider_key_status",
+    ).length;
+
+    // A stale button reference still carries the same handler: the ref guard,
+    // not just the disabled attribute, has to reject the second call.
+    await act(async () => {
+      save.props.onClick();
+    });
+    await flush();
+    assert.equal(
+      providerCalls.filter((call) => call.command === "provider_key_save")
+        .length,
+      savesBefore,
+      "the duplicate click sent nothing",
+    );
+    assert.equal(
+      providerCalls.filter((call) => call.command === "provider_key_status")
+        .length,
+      readsBefore,
+      "no status read starts while the mutation is pending",
+    );
+    assert.equal(calls.length, 1, "setup status reads are untouched");
+
+    await act(async () => {
+      gate.resolve(configuredStatus());
+    });
+    await flush();
+    assert.equal(providerState(renderer), "configured");
+    assert.equal(providerButtonByLabel(renderer, "Save").props.disabled, false);
   });
 });

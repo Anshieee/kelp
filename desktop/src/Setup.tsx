@@ -1,20 +1,20 @@
 // Kelp's Linux setup window — the only surface for first-run Local setup and
-// startup recovery.
+// startup recovery, plus the provider-credential section rendered beside it.
 //
 // The window is deliberately isolated: it owns its HTML entry (`setup.html`),
-// talks to Rust through five no-argument commands, and never loads the chat
-// bridge, the viewer, or the hosted API client. Rust is the only authority on
-// state; this component renders whatever status arrives and dispatches one of
-// the frozen actions. There is no path, key, model, or provider input here —
-// only `setup_status`, `setup_choose_local`, `setup_retry`,
-// `setup_use_hosted`, and `setup_quit`.
+// talks to Rust through five no-argument setup commands and three credential
+// commands, and never loads the chat bridge, the viewer, or the hosted API
+// client. Rust is the only authority on state; this component renders whatever
+// status arrives and dispatches one of the frozen actions. The setup section
+// has no path, model, or provider input; the provider section owns those
+// fields, and its key field is write-only — the value goes to Rust once and is
+// cleared from state (and therefore from the DOM) before and after the call.
 //
-// Status handling is discriminated and fails closed. A rejection, a payload
-// that is not one of the eight known strings, or a check that never settles is
-// shown as an "unverified" recovery state with Retry and Quit — never Hosted,
-// because Hosted requires a verified package and nothing was verified. The
-// rejection itself is never rendered, so no raw IPC text, path, or transport
-// detail can leak into the window.
+// Both sections fail closed with fixed, path-free and key-free copy. A
+// rejection, a payload that is not one of the eight known strings (or not a
+// well-formed credential status), or a check that never settles is shown as a
+// recoverable failure — never as success, and never with raw IPC text. No raw
+// rejection, path, or transport detail can leak into the window.
 //
 // `starting` is the only status that is re-checked. Polling is a chained
 // `setTimeout` (one read in flight at a time) plus an absolute wall-clock
@@ -28,13 +28,18 @@
 //
 // - Mutating actions (`setup_choose_local`, `setup_retry`, `setup_use_hosted`)
 //   are serialized here; the backend's serialization is authoritative.
+// - Provider mutations (`provider_key_save`, `provider_key_forget`) share the
+//   same "one mutation at a time" slot: they refuse to start while a setup
+//   mutation is pending, and setup mutations refuse to start while a provider
+//   mutation is pending.
 // - `setup_quit` is never queued behind a read or a hung mutation, so the
 //   escape hatch stays operable (the native window controls always remain).
-// - A status read never *starts* while an action is pending, but a read that
-//   was already in flight may overlap a later action. Each mutation bumps a
-//   generation token; a read (or superseded mutation) that settles under an
-//   older token is discarded instead of overwriting the newer result. That
-//   overlap is expected, not a race the UI tries to serialize.
+// - A status read (`setup_status` or `provider_key_status`) never *starts*
+//   while a mutation is pending, but a read that was already in flight may
+//   overlap a later action. Each mutation bumps a generation token; a read (or
+//   superseded mutation) that settles under an older token is discarded
+//   instead of overwriting the newer result. That overlap is expected, not a
+//   race the UI tries to serialize.
 //
 // Accessibility: native buttons (no focus is forced), one live region that is
 // polite for progress and assertive for failures, and a heading the window
@@ -279,10 +284,110 @@ export type SetupInvoke = (
   args?: Record<string, unknown>,
 ) => Promise<unknown>;
 
+// ---------------------------------------------------------------------------
+// Provider credentials
+// ---------------------------------------------------------------------------
+
+/** The picker's exact options; the Rust validator accepts these four only. */
+export const PROVIDER_SERVICES = [
+  "openrouter",
+  "openai",
+  "ollama",
+  "custom",
+] as const;
+
+export type ProviderService = (typeof PROVIDER_SERVICES)[number];
+
+/** Preset base URLs. `custom` is the only service with an editable URL. */
+export const PROVIDER_BASE_URLS: Record<
+  Exclude<ProviderService, "custom">,
+  string
+> = {
+  openrouter: "https://openrouter.ai/api/v1",
+  openai: "https://api.openai.com/v1",
+  ollama: "http://127.0.0.1:11434/v1",
+};
+
+export function isProviderService(value: unknown): value is ProviderService {
+  return (
+    typeof value === "string" &&
+    (PROVIDER_SERVICES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * What the webview may show about saved credentials. There is no key member:
+ * the only key-related text is a fixed mask chosen here, never a value read
+ * from IPC (which could itself be attacker-controlled).
+ */
+export type ProviderStatus =
+  | { kind: "checking" }
+  | { kind: "empty" }
+  | {
+      kind: "configured";
+      service: ProviderService;
+      model: string | null;
+    }
+  | { kind: "unavailable" };
+
+const PROVIDER_MASK = "****";
+const PROVIDER_FAILURE_COPY =
+  "Provider credentials could not be checked or changed. Try again.";
+
+/**
+ * Accept only the metadata-only status shape Rust returns. A malformed payload,
+ * an unknown service, or a non-string model fails closed to generic copy. The
+ * `masked` field is checked for shape but its value is never rendered.
+ */
+export function parseProviderStatus(value: unknown): ProviderStatus {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { kind: "unavailable" };
+  }
+  const status = value as Record<string, unknown>;
+  if (typeof status.configured !== "boolean") return { kind: "unavailable" };
+  if (!status.configured) return { kind: "empty" };
+  if (!isProviderService(status.service)) return { kind: "unavailable" };
+  if (status.model !== null && typeof status.model !== "string") {
+    return { kind: "unavailable" };
+  }
+  if (status.base_url !== null && typeof status.base_url !== "string") {
+    return { kind: "unavailable" };
+  }
+  if (typeof status.masked !== "string" || status.masked.length === 0) {
+    return { kind: "unavailable" };
+  }
+  return {
+    kind: "configured",
+    service: status.service,
+    model: status.model as string | null,
+  };
+}
+
+const SERVICE_LABELS: Record<ProviderService, string> = {
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  ollama: "Ollama/local",
+  custom: "Custom (OpenAI-compatible)",
+};
+
+/** Fixed, key-free copy. The only dynamic pieces are service/model strings. */
+export function providerCopy(status: ProviderStatus): string {
+  if (status.kind === "checking") {
+    return "Checking saved provider credentials.";
+  }
+  if (status.kind === "empty") {
+    return "No provider credentials are saved on this computer.";
+  }
+  if (status.kind === "unavailable") return PROVIDER_FAILURE_COPY;
+  const model = status.model ? ` Model: ${status.model}.` : "";
+  return `Configured for ${SERVICE_LABELS[status.service]}.${model} Key: ${PROVIDER_MASK}.`;
+}
+
 export interface SetupProps {
   /**
    * The IPC seam. The Tauri entry passes nothing and the component uses the
-   * real `invoke`; tests pass a recorder. Commands are always argument-free.
+   * real `invoke`; tests pass a recorder. Setup commands are argument-free;
+   * only `provider_key_save` carries arguments (service, baseUrl, model, key).
    */
   invoke?: SetupInvoke;
   /** How long to wait between `starting` re-checks (default 750 ms). */
@@ -296,12 +401,16 @@ export interface SetupProps {
   startingDeadlineMs?: number;
 }
 
-async function invokeSetup(command: string): Promise<unknown> {
+async function invokeSetup(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<unknown> {
   // A plain browser tab has no IPC at all: fail closed to the unverified
   // recovery state instead of pretending a check happened.
   if (!isTauri()) throw new Error("The desktop shell is not running.");
   const { invoke } = await import("@tauri-apps/api/core");
-  return invoke(command);
+  // Setup commands carry no arguments; the credential save carries one payload.
+  return args === undefined ? invoke(command) : invoke(command, args);
 }
 
 export default function Setup(props: SetupProps) {
@@ -312,15 +421,42 @@ export default function Setup(props: SetupProps) {
   const [view, setView] = useState<SetupView>({ kind: "loading" });
   const [pending, setPending] = useState<SetupAction | null>(null);
 
+  const [providerService, setProviderService] =
+    useState<ProviderService>("openrouter");
+  const [customUrl, setCustomUrl] = useState("");
+  const [model, setModel] = useState("");
+  /** The key lives only in this state until a save starts, never in a result. */
+  const [key, setKey] = useState("");
+  const [providerStatus, setProviderStatus] =
+    useState<ProviderStatus>({ kind: "checking" });
+  const [providerBusy, setProviderBusy] = useState(false);
+
   const invokeRef = useRef<SetupInvoke>(props.invoke ?? invokeSetup);
   invokeRef.current = props.invoke ?? invokeSetup;
+
+  /**
+   * Provider commands use the same IPC seam but do carry arguments. Taking a
+   * local copy keeps the setup command sites argument-free and the two wire
+   * contracts visibly separate.
+   */
+  const callProvider = useCallback(
+    (command: string, args?: Record<string, unknown>) => {
+      const invoke = invokeRef.current;
+      return invoke(command, args);
+    },
+    [],
+  );
 
   const alive = useRef(true);
   /** Mutating setup actions serialize here; Quit deliberately bypasses it. */
   const actionInFlight = useRef(false);
   const quitInFlight = useRef(false);
+  /** Mirrors `providerBusy` for async code that must not wait for a render. */
+  const providerInFlight = useRef(false);
   /** Latest mutation token: older reads/results are discarded, never applied. */
   const generation = useRef(0);
+  /** Provider reads use their own token so setup reads keep their semantics. */
+  const providerGeneration = useRef(0);
   /** Mirrors `pending` for async code that must not wait for a render. */
   const pendingRef = useRef<SetupAction | null>(null);
 
@@ -386,6 +522,47 @@ export default function Setup(props: SetupProps) {
     };
   }, [applyResult]);
 
+  // The provider check is read-only and metadata-only. It starts once, on
+  // mount, and never while a mutation owns the slot. A rejection or a payload
+  // that is not the exact status shape fails closed to fixed generic copy; no
+  // error text is ever carried into state.
+  useEffect(() => {
+    let cancelled = false;
+    const token = providerGeneration.current;
+
+    void (async () => {
+      if (
+        providerInFlight.current ||
+        actionInFlight.current ||
+        quitInFlight.current
+      ) {
+        return;
+      }
+      try {
+        const result = await callProvider("provider_key_status");
+        if (
+          !cancelled &&
+          alive.current &&
+          token === providerGeneration.current
+        ) {
+          setProviderStatus(parseProviderStatus(result));
+        }
+      } catch {
+        if (
+          !cancelled &&
+          alive.current &&
+          token === providerGeneration.current
+        ) {
+          setProviderStatus({ kind: "unavailable" });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [callProvider]);
+
   // Mutations. Choose/Retry/Hosted serialize among themselves; Quit is never
   // queued behind them, because a hung action must not remove the escape
   // hatch. Every mutation bumps the generation token, so a superseded mutation
@@ -396,12 +573,15 @@ export default function Setup(props: SetupProps) {
         if (quitInFlight.current) return;
         quitInFlight.current = true;
       } else {
-        if (actionInFlight.current) return;
+        if (actionInFlight.current || providerInFlight.current) return;
         actionInFlight.current = true;
       }
 
       const token = generation.current + 1;
       generation.current = token;
+      // A provider read already in flight is now stale for the same reason a
+      // setup read is: this mutation is the newer authority.
+      providerGeneration.current += 1;
       setPendingAction(action);
 
       try {
@@ -423,6 +603,98 @@ export default function Setup(props: SetupProps) {
     },
     [applyResult, setPendingAction],
   );
+
+  // Provider save. The key is copied into exactly one command payload and
+  // removed from React state before the call is even started, so no in-flight
+  // or failed request can leave it in the DOM. Only four fields are sent: the
+  // service id, the resolved base URL, the model, and that one key value.
+  const saveProvider = useCallback(async () => {
+    if (
+      providerInFlight.current ||
+      actionInFlight.current ||
+      quitInFlight.current
+    ) {
+      return;
+    }
+    if (
+      !isProviderService(providerService) ||
+      model.trim() === "" ||
+      key === "" ||
+      (providerService === "custom" && customUrl.trim() === "")
+    ) {
+      setProviderStatus({ kind: "unavailable" });
+      return;
+    }
+
+    const submittedKey = key;
+    setKey("");
+    providerInFlight.current = true;
+    setProviderBusy(true);
+    generation.current += 1;
+    const token = providerGeneration.current + 1;
+    providerGeneration.current = token;
+
+    const baseUrl =
+      providerService === "custom"
+        ? customUrl.trim()
+        : PROVIDER_BASE_URLS[providerService];
+
+    try {
+      const result = await callProvider("provider_key_save", {
+        service: providerService,
+        baseUrl,
+        model: model.trim(),
+        key: submittedKey,
+      });
+      if (!alive.current || token !== providerGeneration.current) return;
+      const parsed = parseProviderStatus(result);
+      setProviderStatus(
+        parsed.kind === "configured" || parsed.kind === "empty"
+          ? parsed
+          : { kind: "unavailable" },
+      );
+    } catch {
+      if (alive.current && token === providerGeneration.current) {
+        setProviderStatus({ kind: "unavailable" });
+      }
+    } finally {
+      providerInFlight.current = false;
+      if (alive.current) setProviderBusy(false);
+    }
+  }, [callProvider, customUrl, key, model, providerService]);
+
+  // Forget is deliberately separate: no arguments, and it is offered only
+  // when the last trustworthy status said a credential is configured.
+  const forgetProvider = useCallback(async () => {
+    if (
+      providerInFlight.current ||
+      actionInFlight.current ||
+      quitInFlight.current
+    ) {
+      return;
+    }
+    providerInFlight.current = true;
+    setProviderBusy(true);
+    generation.current += 1;
+    const token = providerGeneration.current + 1;
+    providerGeneration.current = token;
+
+    try {
+      await callProvider("provider_key_forget");
+      if (!alive.current || token !== providerGeneration.current) return;
+      setProviderStatus({ kind: "empty" });
+      setKey("");
+      setModel("");
+      setCustomUrl("");
+    } catch {
+      if (alive.current && token === providerGeneration.current) {
+        setProviderStatus({ kind: "unavailable" });
+      }
+    } finally {
+      providerInFlight.current = false;
+      if (alive.current) setProviderBusy(false);
+    }
+  }, [callProvider]);
 
   // `starting` re-checks. Two independent bounds:
   //
@@ -452,7 +724,11 @@ export default function Setup(props: SetupProps) {
         setView({ kind: "unverified", reason: "timeout" });
         return;
       }
-      if (pendingRef.current !== null || windowIsHidden()) {
+      if (
+        pendingRef.current !== null ||
+        providerInFlight.current ||
+        windowIsHidden()
+      ) {
         schedule();
         return;
       }
@@ -545,6 +821,96 @@ export default function Setup(props: SetupProps) {
             {copy.note}
           </p>
         ) : null}
+      </section>
+
+      <section
+        className="provider-card"
+        aria-labelledby="provider-title"
+        data-provider-state={providerStatus.kind}
+      >
+        <h2 className="provider-title" id="provider-title">
+          Provider credentials
+        </h2>
+        <p className="provider-summary">{providerCopy(providerStatus)}</p>
+        <div className="provider-fields">
+          <label className="provider-field">
+            <span>Service</span>
+            <select
+              data-provider-field="service"
+              value={providerService}
+              onChange={(event) =>
+                setProviderService(event.target.value as ProviderService)
+              }
+            >
+              {PROVIDER_SERVICES.map((service) => (
+                <option key={service} value={service}>
+                  {SERVICE_LABELS[service]}
+                </option>
+              ))}
+            </select>
+          </label>
+          {providerService === "custom" ? (
+            <label className="provider-field">
+              <span>Base URL</span>
+              <input
+                data-provider-field="base-url"
+                type="url"
+                value={customUrl}
+                onChange={(event) => setCustomUrl(event.target.value)}
+                autoComplete="off"
+              />
+            </label>
+          ) : null}
+          <label className="provider-field">
+            <span>Model</span>
+            <input
+              data-provider-field="model"
+              type="text"
+              value={model}
+              onChange={(event) => setModel(event.target.value)}
+              autoComplete="off"
+            />
+          </label>
+          <label className="provider-field">
+            <span>API key</span>
+            <input
+              data-provider-field="key"
+              type="password"
+              value={key}
+              onChange={(event) => setKey(event.target.value)}
+              autoComplete="off"
+            />
+          </label>
+        </div>
+        <div className="provider-actions">
+          <button
+            type="button"
+            className="provider-button"
+            disabled={providerBusy || pending !== null}
+            aria-busy={providerBusy || undefined}
+            onClick={() => {
+              void saveProvider();
+            }}
+          >
+            Save
+          </button>
+          {providerStatus.kind === "configured" ? (
+            <button
+              type="button"
+              className="provider-button provider-button--quiet"
+              disabled={providerBusy || pending !== null}
+              onClick={() => {
+                void forgetProvider();
+              }}
+            >
+              Forget
+            </button>
+          ) : null}
+        </div>
+        <p className="provider-note">
+          Keys are write-only: they are never displayed and are cleared after a
+          save.
+        </p>
       </section>
     </main>
   );
