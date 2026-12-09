@@ -1,13 +1,13 @@
 # Kelp tester preview
 
 This is a **Local developer preview**, not a release. It is an unsigned debug
-`.deb` for Linux x86-64. Treat it as untrusted software from a teammate, not as
-a finished product.
+AppImage for Linux x86-64. Treat it as untrusted software from a teammate, not
+as a finished product.
 
 ## What you get
 
-- `Kelp_0.1.0_amd64.deb`, 70,376,004 bytes, SHA-256
-  `a8f0a695df6c1f4c570910e20ac187937708f0d35d4f140e4346e89e12cbec16`.
+- `Kelp-x86_64.AppImage`, 166,078,968 bytes, SHA-256
+  `52784af9e67ca40cb97f57d5c0fa9556de53d5377f4507abeea918c476015e35`.
 - The Kelp desktop shell built from the integrated `feat/linux-preview-product`
   branch at commit `59dfeb5`, with the `local-dev` feature.
 - The guarded Local chat path. Hosted services are not part of this preview.
@@ -26,6 +26,13 @@ a finished product.
 - Installed-wheel Local lifecycle passed five consecutive times. Its first run
   failed once and did not reproduce; treat that as an open, low-confidence
   flake until someone captures a failing log.
+- Private Sway GUI smoke of the same-source packaged binary: main and overlay
+  streamed, pet click worked, Stop settled, history reopened, normal close
+  exited 0 with the Python child reaped and its port closed.
+- AppImage structural extraction and inner-binary preflight passed. The
+  AppImage `AppRun` forks the real app, so the PID-based GUI harness could not
+  drive the full AppImage wrapper; the full GUI journey evidence is from the
+  same-source packaged binary, not the AppImage wrapper.
 
 ## Prerequisites
 
@@ -37,16 +44,16 @@ a finished product.
   synthetic key. Do not use production credentials.
 - No real desktop automation, cloud account, or live customer data.
 
-## Install
+## Get the AppImage ready
+
+There is nothing to install. Verify and make it executable:
 
 ```bash
-# Inspect first; the package is unsigned.
-dpkg-deb --info Kelp_0.1.0_amd64.deb
-sudo apt install ./Kelp_0.1.0_amd64.deb
+sha256sum -c SHA256SUMS
+chmod +x Kelp-x86_64.AppImage
 ```
 
-`apt` resolves the Tauri/GTK/WebKit dependencies. If your distribution cannot
-install it, stop and report the error instead of forcing it.
+If your system has no FUSE, run it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 ## Run
 
@@ -59,8 +66,10 @@ export KELP_LOCAL_PYTHON=/absolute/path/to/venv/bin/python
 export KELP_LOCAL_STATE_DIR=$HOME/.local/share/kelp-tester-preview
 export KELP_LOCAL_PROVIDER_BASE_URL=http://127.0.0.1:9/v1
 export KELP_LOCAL_PROVIDER_API_KEY=synthetic-tester-key
-kelp-desktop
+./Kelp-x86_64.AppImage
 ```
+
+`./kelp-tester-run.sh` does the same setup and launches the AppImage beside it.
 
 The provider URL above is a deliberate dead endpoint. Replace it only with an
 endpoint you control. The app must refuse rather than fall back to Hosted when
@@ -80,7 +89,7 @@ the Local configuration is wrong.
 
 - Qualification passed for **one** artifact once. Repeatability is not
   established; KEL-36 is open.
-- This `.deb` is unsigned, debug, and not a production installer.
+- This AppImage is unsigned, debug, and not a production release.
 - Local admission in packaged bundled-runtime builds is unconfigured; this
   preview uses the explicit `local-dev` fixture.
 - The setup screen is not part of this preview build.
@@ -91,12 +100,14 @@ the Local configuration is wrong.
 - Approval status and its transcript block are two database commits; a snapshot
   reader can briefly see the new status with the old block. Streaming
   converges.
+- One installed-wheel Local lifecycle test failed once without a retained log,
+  then passed five consecutive times.
 
 ## Report back
 
 Open an issue in `Anshieee/kelp` with:
 
-- the Kelp version and the `.deb` SHA-256;
+- the Kelp version and the AppImage SHA-256;
 - your distribution and desktop (`uname -a`, `echo $XDG_CURRENT_DESKTOP`);
 - what you did, what you expected, and what happened;
 - the fixed error message, if any.
