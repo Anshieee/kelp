@@ -888,6 +888,230 @@ describe("in-flight arbitration", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Offered actions and the Quit lock
+// ---------------------------------------------------------------------------
+//
+// An enabled button always acts, and an action is sent only while the current
+// view offers it. Quit is offered everywhere, so it is the one handler that
+// stays live across view changes.
+
+describe("offered actions and the Quit lock", () => {
+  const SAVED = {
+    configured: true,
+    service: "openrouter",
+    model: "synthetic-model",
+    base_url: "https://openrouter.ai/api/v1",
+    masked: "****",
+  };
+
+  it("never sends an action the current view no longer offers", async () => {
+    const { invoke, calls } = makeInvoke((command) =>
+      command === "setup_choose_local" ? "runtime_invalid" : "choose",
+    );
+    const renderer = await mount({ invoke });
+    await flush();
+    // Handlers captured while `choose` offered Hosted and Local.
+    const staleHosted = buttonByLabel(renderer, "Continue with Hosted").props
+      .onClick;
+    const staleLocal = buttonByLabel(renderer, "Set up Local").props.onClick;
+    const staleQuit = buttonByLabel(renderer, "Quit").props.onClick;
+
+    await press(renderer, "Set up Local");
+    assert.equal(setupState(renderer), "runtime_invalid");
+
+    await act(async () => {
+      staleHosted();
+      staleLocal();
+    });
+    await flush();
+    assert.deepEqual(
+      calls.map((call) => call.command),
+      ["setup_status", "setup_choose_local"],
+      "runtime_invalid offers neither Hosted nor Local",
+    );
+    assert.equal(setupState(renderer), "runtime_invalid");
+
+    await act(async () => {
+      staleQuit();
+    });
+    await flush();
+    assert.equal(calls.at(-1).command, "setup_quit", "Quit is always offered");
+  });
+
+  it("disables setup actions other than Quit while a provider save is in flight", async () => {
+    const saveGate = deferred();
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "provider_key_status") return { ...SAVED, configured: false };
+      if (command === "provider_key_save") return saveGate.promise;
+      return "choose";
+    });
+    const renderer = await mount({ invoke });
+    await flush();
+    await fillProviderField(renderer, "model", "synthetic-model");
+    await fillProviderField(renderer, "key", "synthetic-key");
+
+    await act(async () => {
+      providerButtonByLabel(renderer, "Save").props.onClick();
+    });
+    await flush();
+    assert.equal(buttonByLabel(renderer, "Set up Local").props.disabled, true);
+    assert.equal(
+      buttonByLabel(renderer, "Continue with Hosted").props.disabled,
+      true,
+    );
+    assert.equal(buttonByLabel(renderer, "Quit").props.disabled, false);
+
+    await act(async () => {
+      saveGate.resolve(SAVED);
+    });
+    await flush();
+    assert.equal(buttonByLabel(renderer, "Set up Local").props.disabled, false);
+    await press(renderer, "Set up Local");
+    assert.equal(calls.at(-1).command, "setup_choose_local");
+  });
+
+  it("keeps actions disabled until a hung action superseded by Quit settles", async () => {
+    const chooseGate = deferred();
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "setup_choose_local") return chooseGate.promise;
+      if (command === "setup_quit") return "start_failed";
+      return "choose";
+    });
+    const renderer = await mount({ invoke });
+    await flush();
+
+    await act(async () => {
+      buttonByLabel(renderer, "Set up Local").props.onClick();
+    });
+    await flush();
+    await press(renderer, "Quit");
+    assert.equal(setupState(renderer), "start_failed");
+    // Set up Local still owns the mutation slot, so Retry and Hosted would
+    // be dead buttons; they stay disabled instead. Quit stays operable.
+    assert.equal(buttonByLabel(renderer, "Retry").props.disabled, true);
+    assert.equal(
+      buttonByLabel(renderer, "Use Hosted for this launch").props.disabled,
+      true,
+    );
+    assert.equal(buttonByLabel(renderer, "Quit").props.disabled, false);
+    assert.equal(
+      providerButtonByLabel(renderer, "Save").props.disabled,
+      true,
+      "provider mutations share the slot",
+    );
+
+    await act(async () => {
+      chooseGate.resolve("choose");
+    });
+    await flush();
+    assert.equal(setupState(renderer), "start_failed", "late result dropped");
+    assert.equal(buttonByLabel(renderer, "Retry").props.disabled, false);
+    assert.equal(providerButtonByLabel(renderer, "Save").props.disabled, false);
+    await press(renderer, "Retry");
+    assert.equal(calls.at(-1).command, "setup_retry");
+  });
+
+  it("keeps the Quit lock when an earlier action rejects, and frees it when Quit rejects", async () => {
+    const chooseGate = deferred();
+    const quitGate = deferred();
+    const { invoke } = makeInvoke((command) => {
+      if (command === "setup_choose_local") return chooseGate.promise;
+      if (command === "setup_quit") return quitGate.promise;
+      return "choose";
+    });
+    const renderer = await mount({ invoke });
+    await flush();
+
+    await act(async () => {
+      buttonByLabel(renderer, "Set up Local").props.onClick();
+    });
+    await flush();
+    await act(async () => {
+      buttonByLabel(renderer, "Quit").props.onClick();
+    });
+    await flush();
+    assert.equal(buttonByLabel(renderer, "Quit").props.disabled, true);
+
+    await act(async () => {
+      chooseGate.reject(new Error("superseded"));
+    });
+    await flush();
+    assert.equal(setupState(renderer), "choose", "superseded rejection dropped");
+    assert.equal(
+      buttonByLabel(renderer, "Quit").props.disabled,
+      true,
+      "the pending Quit still owns its lock",
+    );
+
+    await act(async () => {
+      quitGate.reject(new Error("quit refused"));
+    });
+    await flush();
+    assert.equal(setupState(renderer), "unverified");
+    assert.deepEqual(labels(renderer), ["Retry", "Quit"]);
+    for (const button of setupButtonList(renderer)) {
+      assert.notEqual(button.props.disabled, true);
+    }
+  });
+
+  it("ignores a second Quit while one is in flight", async () => {
+    const quitGate = deferred();
+    const { invoke, calls } = makeInvoke((command) =>
+      command === "setup_quit" ? quitGate.promise : "choose",
+    );
+    const renderer = await mount({ invoke });
+    await flush();
+
+    const quit = buttonByLabel(renderer, "Quit").props.onClick;
+    await act(async () => {
+      quit();
+    });
+    await act(async () => {
+      quit();
+    });
+    await flush();
+    assert.equal(
+      calls.filter((call) => call.command === "setup_quit").length,
+      1,
+    );
+    await act(async () => {
+      quitGate.resolve(undefined);
+    });
+    await flush();
+  });
+
+  it("treats a synchronous invoke throw like a rejection", async () => {
+    const thrower = () => {
+      throw new Error("sync failure at /home/someone/.local/kelp/state.json");
+    };
+    const initial = await mount({ invoke: thrower });
+    await flush();
+    assert.equal(setupState(initial), "unverified");
+    assert.equal(providerState(initial), "unavailable");
+    assert.doesNotMatch(renderedText(initial), /sync failure|\/home\//);
+
+    const calls = [];
+    const invoke = (command) => {
+      calls.push(command);
+      if (command === "setup_status") return Promise.resolve("start_failed");
+      if (command === "provider_key_status") return Promise.resolve(SAVED);
+      return thrower();
+    };
+    const renderer = await mount({ invoke });
+    await flush();
+    await press(renderer, "Retry");
+    assert.equal(setupState(renderer), "unverified");
+    assert.deepEqual(labels(renderer), ["Retry", "Quit"]);
+    assert.doesNotMatch(renderedText(renderer), /sync failure|\/home\//);
+    for (const button of setupButtonList(renderer)) {
+      assert.notEqual(button.props.disabled, true, "the slot was released");
+    }
+    await press(renderer, "Retry");
+    assert.equal(calls.filter((command) => command === "setup_retry").length, 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Status-only recovery
 // ---------------------------------------------------------------------------
 
