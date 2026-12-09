@@ -6,10 +6,10 @@ as a finished product.
 
 ## What you get
 
-- `Kelp-x86_64.AppImage`, 166,078,968 bytes, SHA-256
-  `52784af9e67ca40cb97f57d5c0fa9556de53d5377f4507abeea918c476015e35`.
+- `Kelp-x86_64.AppImage`, 173,558,264 bytes, SHA-256
+  `f5fd53b1a113be8a4f7b69cc265413144a31f3aa6f87006832b6ab7589ca27d1`.
 - The Kelp desktop shell built from the integrated `feat/linux-preview-product`
-  branch at commit `59dfeb5`, with the `local-dev` feature.
+  branch at commit `63cecc1`, with the `local-dev` feature.
 - The guarded Local chat path. Hosted services are not part of this preview.
 - The private setup/recovery shell is present only in bundled-runtime builds.
   This preview uses the `local-dev` fixture, so first launch goes to the app
@@ -17,15 +17,18 @@ as a finished product.
 
 ## Test evidence
 
-- Rust: 210 passed default, 210 with `local-dev`, 739 with
+- Rust: 213 passed default, 213 with `local-dev`, 742 with
   `local-qualification,bundled-runtime` (ignored fixture tests excluded).
 - Desktop: 283 Node tests passed and TypeScript checked clean.
 - Python: the full suite had one failure, the documented preexisting SQLite
   migration fixture; no new failure.
 - Installed-wheel Local health/stop passed against a disposable runtime copy.
-- Installed-wheel Local lifecycle passed five consecutive times. Its first run
-  failed once and did not reproduce; treat that as an open, low-confidence
-  flake until someone captures a failing log.
+- Installed-wheel Local lifecycle passed five consecutive times, then ten more.
+  Its first run failed once and did not reproduce; treat that as an open,
+  low-confidence flake until someone captures a failing log.
+- Pet-window transparency: the old binary painted a 200x200 cream square
+  (35,136 cream pixels). The fixed build leaves zero cream pixels over Sway's
+  black background while preserving the 4,028 orb pixels.
 - Private Sway GUI smoke: the same-source packaged binary streamed main and
   overlay and accepted a pet click; a second main-only run of the extracted
   AppImage inner binary with its bundled library environment streamed, clicked
