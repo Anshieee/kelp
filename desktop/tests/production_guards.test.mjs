@@ -32,6 +32,37 @@ describe("production guards", () => {
     assert.match(bridge, debug);
   });
 
+  it("imports the dev setup fake only behind DEV && !isTauri", () => {
+    const source = read("src/setup.tsx");
+    const guard = "import.meta.env.DEV && !isTauri()";
+    const at = source.indexOf(guard);
+    assert.ok(at >= 0, "the fake is gated by DEV and the Tauri check");
+
+    // Locate the guarded block by brace matching, then inspect the rest of
+    // the entry point: no top-level import, and no fallback path, may name it.
+    const open = source.indexOf("{", at);
+    assert.ok(open > at);
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < source.length; i += 1) {
+      if (source[i] === "{") depth += 1;
+      else if (source[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          close = i;
+          break;
+        }
+      }
+    }
+    assert.ok(close > open, "the guarded block is closed");
+    const inside = source.slice(at, close);
+    const outside = source.slice(0, at) + source.slice(close + 1);
+    assert.match(inside, /await import\("\.\/setupFake"\)/);
+    assert.match(inside, /fakeSetupDriver/);
+    assert.doesNotMatch(outside, /setupFake|fakeSetupDriver/);
+    assert.match(outside, /return createSetupDriver\(tauriTransport, PROPOSED_BINDING\)/);
+  });
+
   it("Tauri CSP pins the loopback allowance and carries no unscoped ws source", () => {
     const conf = JSON.parse(read("src-tauri/tauri.conf.json"));
     assert.equal(conf.app.security.csp, DEFAULT_CSP);

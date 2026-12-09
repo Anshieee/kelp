@@ -9,14 +9,36 @@
 // - with no push channel the page polls, so the integration need not have
 //   the proposed `setup-status` event.
 
-import { register } from "node:module";
-import { describe, it, before, afterEach } from "node:test";
+import { createRequire, register } from "node:module";
+import { describe, it, before, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 
 // See use_viewer.test.mjs: React 19 needs the dev bundle for `act`.
 process.env.NODE_ENV = "test";
 register(new URL("./helpers/tsx_loader.mjs", import.meta.url));
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+// React 19 silently ignores setState on an unmounted component, so the
+// post-unmount refusal guard needs a test seam. Wrapping React's `useState`
+// before useSetup.ts is imported records only useSetup's setters, and only
+// while `observeSetters.on` is set; the wrapper otherwise delegates to React
+// unchanged, so no production code is altered.
+const reactExports = createRequire(import.meta.url)("react");
+const realUseState = reactExports.useState;
+const observedSetters = [];
+const observeSetters = { on: false };
+reactExports.useState = function observedUseState(initial) {
+  const [value, setValue] = realUseState(initial);
+  if (observeSetters.on && new Error().stack?.includes("useSetup.ts")) {
+    const record = { calls: 0 };
+    observedSetters.push(record);
+    return [value, (next) => {
+      record.calls += 1;
+      return setValue(next);
+    }];
+  }
+  return [value, setValue];
+};
 
 let React;
 let TestRenderer;
@@ -153,11 +175,30 @@ describe("useSetup", () => {
     assert.deepEqual(hook.current.status, { phase: "verifying", step: "runtime" });
   });
 
+  it("applies only the most recently issued status query when polls overlap", async () => {
+    const shell = manualDriver({ events: false });
+    mock.timers.enable({ apis: ["setInterval"] });
+    try {
+      const { hook } = await mountHook(shell.driver, 10);
+      // The initial query is still in flight when the first tick issues a
+      // second one; both start at the same sequence.
+      mock.timers.tick(10);
+      assert.equal(shell.statusCalls.length, 2);
+      await act(async () => shell.statusCalls[0].resolve({ phase: "choose", hostedAvailable: false }));
+      assert.equal(hook.current.status, null, "the older, superseded query is dropped");
+      // The fresher answer settles second and must be the one that lands.
+      await act(async () => shell.statusCalls[1].resolve({ phase: "ready", mode: "local" }));
+      assert.deepEqual(hook.current.status, { phase: "ready", mode: "local" });
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
   it("fails closed on a malformed push and on a refused status query", async () => {
     const pushed = manualDriver();
     const a = await mountHook(pushed.driver);
     await act(async () => pushed.push({ phase: "choose", hostedAvailable: "yes", token: "t" }));
-    assert.deepEqual(a.hook.current.status, { phase: "choose", hostedAvailable: false });
+    assert.deepEqual(a.hook.current.status, UNKNOWN_FAILURE);
     await act(async () => pushed.push("not a status"));
     assert.deepEqual(a.hook.current.status, UNKNOWN_FAILURE);
 
@@ -187,6 +228,35 @@ describe("useSetup", () => {
 
     await act(async () => shell.push({ phase: "verifying", step: "runtime" }));
     assert.equal(hook.current.pending, null);
+  });
+
+  it("an identical duplicate status does not unlock a second action", async () => {
+    const shell = manualDriver();
+    const { hook } = await mountHook(shell.driver);
+    await act(async () => shell.push({ phase: "choose", hostedAvailable: true }));
+    await act(async () => hook.current.act("local"));
+    assert.equal(hook.current.pending, "local");
+
+    // Same status by value, different object: no change happened at all.
+    await act(async () => shell.push({ phase: "choose", hostedAvailable: true }));
+    assert.equal(hook.current.pending, "local", "the duplicate does not answer the pending action");
+    let accepted;
+    await act(async () => {
+      accepted = hook.current.act("hosted");
+    });
+    assert.equal(accepted, false, "only one non-Quit action at a time");
+    assert.deepEqual(shell.sentActions(), ["local"]);
+  });
+
+  it("shows the generic failure when a refusal follows an identical duplicate", async () => {
+    const shell = manualDriver();
+    const { hook } = await mountHook(shell.driver);
+    await act(async () => shell.push({ phase: "choose", hostedAvailable: false }));
+    await act(async () => hook.current.act("local"));
+    await act(async () => shell.push({ phase: "choose", hostedAvailable: false }));
+    await act(async () => shell.sends[0].reject(new Error("refused")));
+    assert.equal(hook.current.pending, null);
+    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE, "nothing newer arrived, so the refusal shows");
   });
 
   it("allows Quit while another action is pending, and before any status", async () => {
@@ -258,6 +328,77 @@ describe("useSetup", () => {
     await act(async () => shell.push({ phase: "verifying", step: "runtime" }));
     await act(async () => shell.sends[0].reject(new Error("late")));
     assert.deepEqual(hook.current.status, { phase: "verifying", step: "runtime" });
+  });
+
+  it("a refusal invalidates an in-flight query even when the failure is unchanged", async () => {
+    const shell = manualDriver({ events: false });
+    const { hook } = await mountHook(shell.driver, 5);
+    await act(async () => shell.statusCalls[0].resolve("garbage"));
+    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE);
+    await act(async () => hook.current.act("retry"));
+    // The interval issues another query while the retry is still pending.
+    await wait(12);
+    assert.ok(shell.statusCalls.length > 1, "a query is in flight when the refusal lands");
+    await act(async () => shell.sends[0].reject(new Error("refused")));
+    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE);
+    await act(async () => shell.statusCalls.at(-1).resolve({ phase: "ready", mode: "local" }));
+    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE, "the older query is stale");
+  });
+
+  it("a sync throw from send goes through the same refusal path", async () => {
+    const shell = manualDriver();
+    shell.driver.send = () => {
+      throw new Error("sync refusal");
+    };
+    const { hook } = await mountHook(shell.driver);
+    await act(async () => shell.push({ phase: "choose", hostedAvailable: false }));
+    let accepted;
+    await act(async () => {
+      accepted = hook.current.act("local");
+    });
+    await wait(0);
+    assert.equal(accepted, true);
+    assert.equal(hook.current.pending, null);
+    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE);
+  });
+
+  it("ignores a refused send after unmount", async () => {
+    const shell = manualDriver();
+    observedSetters.length = 0;
+    observeSetters.on = true;
+    const { hook, renderer } = await mountHook(shell.driver);
+    observeSetters.on = false;
+    assert.equal(observedSetters.length, 2);
+    await act(async () => shell.push({ phase: "choose", hostedAvailable: false }));
+    await act(async () => hook.current.act("local"));
+    await act(async () => renderer.unmount());
+    const before = observedSetters.map((setter) => setter.calls);
+    await act(async () => shell.sends[0].reject(new Error("late")));
+    await wait(0);
+    assert.deepEqual(observedSetters.map((setter) => setter.calls), before, "no state update after unmount");
+  });
+
+  it("rejecting an earlier send keeps the later Quit lock, then rejecting Quit frees it", async () => {
+    const shell = manualDriver();
+    const { hook } = await mountHook(shell.driver);
+    await act(async () => shell.push({ phase: "choose", hostedAvailable: false }));
+    await act(async () => hook.current.act("local"));
+    await act(async () => hook.current.act("quit"));
+    assert.deepEqual(shell.sentActions(), ["local", "quit"]);
+
+    await act(async () => shell.sends[0].reject(new Error("local refused after Quit")));
+    assert.equal(hook.current.pending, "quit");
+    assert.deepEqual(hook.current.status, { phase: "choose", hostedAvailable: false });
+
+    await act(async () => shell.sends[1].reject(new Error("quit refused")));
+    assert.equal(hook.current.pending, null);
+    assert.deepEqual(hook.current.status, UNKNOWN_FAILURE);
+    let accepted;
+    await act(async () => {
+      accepted = hook.current.act("quit");
+    });
+    assert.equal(accepted, true, "Quit can be sent again");
+    assert.deepEqual(shell.sentActions(), ["local", "quit", "quit"]);
   });
 
   it("keeps a newer status and re-enables Quit when a pending Quit is refused", async () => {

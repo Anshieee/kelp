@@ -20,6 +20,10 @@ describe("parseSetupStatus", () => {
       parseSetupStatus({ phase: "failed", reason: "guard-failed", retryable: false }),
       { phase: "failed", reason: "guard-failed", retryable: false },
     );
+    assert.deepEqual(
+      parseSetupStatus({ phase: "failed", reason: "handshake-failed", retryable: true }),
+      { phase: "failed", reason: "handshake-failed", retryable: true },
+    );
     assert.deepEqual(parseSetupStatus({ phase: "ready", mode: "local" }), { phase: "ready", mode: "local" });
     assert.deepEqual(parseSetupStatus({ phase: "ready", mode: "hosted" }), { phase: "ready", mode: "hosted" });
   });
@@ -40,9 +44,25 @@ describe("parseSetupStatus", () => {
     }
   });
 
-  it("only offers Hosted when Rust says so with a literal true", () => {
-    for (const hostedAvailable of [undefined, "true", 1, null]) {
-      assert.deepEqual(parseSetupStatus({ phase: "choose", hostedAvailable }), { phase: "choose", hostedAvailable: false });
+  it("fails closed unless hostedAvailable is a real boolean", () => {
+    assert.deepEqual(parseSetupStatus({ phase: "choose", hostedAvailable: true }), { phase: "choose", hostedAvailable: true });
+    assert.deepEqual(parseSetupStatus({ phase: "choose", hostedAvailable: false }), { phase: "choose", hostedAvailable: false });
+    for (const hostedAvailable of [undefined, "true", "false", 1, 0, null, {}]) {
+      assert.deepEqual(
+        parseSetupStatus({ phase: "choose", hostedAvailable }),
+        UNKNOWN_FAILURE,
+        JSON.stringify(hostedAvailable),
+      );
+    }
+  });
+
+  it("fails closed unless retryable is a real boolean", () => {
+    for (const retryable of [undefined, "false", "true", 1, 0, null, {}]) {
+      assert.deepEqual(
+        parseSetupStatus({ phase: "failed", reason: "bundle-broken", retryable }),
+        UNKNOWN_FAILURE,
+        JSON.stringify(retryable),
+      );
     }
   });
 

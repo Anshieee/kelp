@@ -33,6 +33,24 @@ export interface SetupState {
   act: (action: SetupAction) => boolean;
 }
 
+/** Structural equality: a duplicate poll is not a status change. */
+function sameStatus(current: SetupStatus | null, next: SetupStatus): boolean {
+  if (current === null) return false;
+  switch (current.phase) {
+    case "choose":
+      return next.phase === "choose" && current.hostedAvailable === next.hostedAvailable;
+    case "verifying":
+      return next.phase === "verifying" && current.step === next.step;
+    case "failed":
+      return (
+        next.phase === "failed" && current.reason === next.reason && current.retryable === next.retryable
+      );
+    case "ready":
+      return next.phase === "ready" && current.mode === next.mode;
+  }
+  return false;
+}
+
 export function useSetup(driver: SetupDriver, pollMs: number = POLL_MS): SetupState {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [pending, setPending] = useState<SetupAction | null>(null);
@@ -40,11 +58,21 @@ export function useSetup(driver: SetupDriver, pollMs: number = POLL_MS): SetupSt
   // Read inside callbacks without re-subscribing on every change.
   const statusRef = useRef<SetupStatus | null>(null);
   const pendingRef = useRef<SetupAction | null>(null);
-  // Bumped on every status applied, so a late answer or a late refusal can
+  // Bumped on every real status change, so a late answer or a late refusal can
   // tell whether something newer already arrived.
   const seq = useRef(0);
+  // A refusal must never update a screen that has gone away.
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const apply = useCallback((next: SetupStatus) => {
+    if (sameStatus(statusRef.current, next)) return;
     seq.current += 1;
     statusRef.current = next;
     setStatus(next);
@@ -56,19 +84,33 @@ export function useSetup(driver: SetupDriver, pollMs: number = POLL_MS): SetupSt
     }
   }, []);
 
+  // Deliberate failure application (a refused action with nothing newer)
+  // invalidates older queries even when the screen already shows that exact
+  // failure, which `apply` would treat as a no-op.
+  const fail = useCallback(() => {
+    seq.current += 1;
+    statusRef.current = UNKNOWN_FAILURE;
+    setStatus(UNKNOWN_FAILURE);
+    pendingRef.current = null;
+    setPending(null);
+  }, []);
+
   useEffect(() => {
     let disposed = false;
+    // Only the most recently issued query may apply. Two overlapping polls
+    // start at the same sequence, otherwise the first to settle could bump
+    // seq and make the fresher answer look stale.
+    let latestQuery = 0;
 
-    // Each query remembers the sequence it started at, and is dropped if a
-    // newer status (pushed, or from a later query) has landed since.
     const query = () => {
+      const issued = ++latestQuery;
       const startedAt = seq.current;
       driver.status().then(
         (value) => {
-          if (!disposed && seq.current === startedAt) apply(parseSetupStatus(value));
+          if (!disposed && issued === latestQuery && seq.current === startedAt) apply(parseSetupStatus(value));
         },
         () => {
-          if (!disposed && seq.current === startedAt) apply(UNKNOWN_FAILURE);
+          if (!disposed && issued === latestQuery && seq.current === startedAt) apply(UNKNOWN_FAILURE);
         },
       );
     };
@@ -105,21 +147,26 @@ export function useSetup(driver: SetupDriver, pollMs: number = POLL_MS): SetupSt
       pendingRef.current = action;
       setPending(action);
       const sentAt = seq.current;
-      driver.send(action).catch(() => {
-        if (pendingRef.current !== action) return;
+      // Both a rejected promise and a synchronous throw take the same path.
+      let sent: Promise<void>;
+      try {
+        sent = driver.send(action);
+      } catch {
+        sent = Promise.reject<void>();
+      }
+      void Promise.resolve(sent).catch(() => {
+        if (!mounted.current || pendingRef.current !== action) return;
+        pendingRef.current = null;
+        setPending(null);
         if (seq.current === sentAt) {
-          // The shell refused and said nothing since: show the failure.
-          pendingRef.current = null;
-          setPending(null);
-          apply(UNKNOWN_FAILURE);
-        } else {
-          pendingRef.current = null;
-          setPending(null);
+          // The shell refused and said nothing since: show the failure and
+          // invalidate any query issued before it.
+          fail();
         }
       });
       return true;
     },
-    [driver, apply],
+    [driver, fail],
   );
 
   return { status, pending, act };

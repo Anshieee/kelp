@@ -55,18 +55,25 @@ export function parseSetupStatus(value: unknown): SetupStatus {
   const raw = value as Record<string, unknown>;
   switch (raw.phase) {
     case "choose":
-      return { phase: "choose", hostedAvailable: raw.hostedAvailable === true };
+      // A malformed flag must fail closed, not quietly hide Hosted.
+      return typeof raw.hostedAvailable === "boolean"
+        ? { phase: "choose", hostedAvailable: raw.hostedAvailable }
+        : UNKNOWN_FAILURE;
     case "verifying":
       return SETUP_STEPS.includes(raw.step as SetupStep)
         ? { phase: "verifying", step: raw.step as SetupStep }
         : UNKNOWN_FAILURE;
     case "failed":
-      return {
-        phase: "failed",
-        reason: FAILURES.includes(raw.reason as SetupFailure) ? (raw.reason as SetupFailure) : "unknown",
-        // Retry only asks Rust to try again; Rust decides whether it can.
-        retryable: raw.retryable !== false,
-      };
+      // Retry only asks Rust to try again; Rust decides whether it can.
+      // Guessing a boolean from a malformed value would offer a button the
+      // contract never authorized, so refuse the whole status instead.
+      return typeof raw.retryable === "boolean"
+        ? {
+            phase: "failed",
+            reason: FAILURES.includes(raw.reason as SetupFailure) ? (raw.reason as SetupFailure) : "unknown",
+            retryable: raw.retryable,
+          }
+        : UNKNOWN_FAILURE;
     case "ready":
       return raw.mode === "hosted" || raw.mode === "local"
         ? { phase: "ready", mode: raw.mode }
