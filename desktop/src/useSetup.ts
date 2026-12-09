@@ -48,7 +48,9 @@ function sameStatus(current: SetupStatus | null, next: SetupStatus): boolean {
     case "ready":
       return next.phase === "ready" && current.mode === next.mode;
   }
-  return false;
+  // A new status variant must be handled above, not silently treated as a change.
+  const unreachable: never = current;
+  return unreachable;
 }
 
 export function useSetup(driver: SetupDriver, pollMs: number = POLL_MS): SetupState {

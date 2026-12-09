@@ -194,6 +194,27 @@ describe("useSetup", () => {
     }
   });
 
+  it("never applies an older poll answer once a newer query is in flight", async () => {
+    const shell = manualDriver({ events: false });
+    mock.timers.enable({ apis: ["setInterval"] });
+    try {
+      const { hook } = await mountHook(shell.driver, 10);
+      mock.timers.tick(10);
+      assert.equal(shell.statusCalls.length, 2);
+      // The newest query stays unresolved. The older answer must not land,
+      // even though it is the only answer that has settled.
+      await act(async () => shell.statusCalls[0].resolve({ phase: "choose", hostedAvailable: false }));
+      assert.equal(hook.current.status, null);
+      mock.timers.tick(10);
+      assert.equal(shell.statusCalls.length, 3);
+      // A middle answer superseded by the third query is dropped too.
+      await act(async () => shell.statusCalls[1].resolve({ phase: "verifying", step: "runtime" }));
+      assert.equal(hook.current.status, null);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
   it("fails closed on a malformed push and on a refused status query", async () => {
     const pushed = manualDriver();
     const a = await mountHook(pushed.driver);
