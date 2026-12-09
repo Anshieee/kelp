@@ -6,10 +6,10 @@ as a finished product.
 
 ## What you get
 
-- `Kelp-x86_64.AppImage`, 173,558,264 bytes, SHA-256
-  `f5fd53b1a113be8a4f7b69cc265413144a31f3aa6f87006832b6ab7589ca27d1`.
+- `Kelp-x86_64.AppImage`, 173,398,520 bytes, SHA-256
+  `1d2743590e72966215b0205c08bd52a66b7fe28e7ea282a955954910764cc6fa`.
 - The Kelp desktop shell built from the integrated `feat/linux-preview-product`
-  branch at commit `63cecc1`, with the `local-dev` feature.
+  branch at commit `113af58`, with the `local-dev` feature.
 - The guarded Local chat path. Hosted services are not part of this preview.
 - The private setup/recovery shell is present only in bundled-runtime builds.
   This preview uses the `local-dev` fixture, so first launch goes to the app
@@ -34,8 +34,8 @@ as a finished product.
   AppImage inner binary with its bundled library environment streamed, clicked
   Stop, reopened history, and exited normally with the Python child reaped and
   its port closed.
-- AppImage structural extraction and inner-binary preflight passed. The
-  `AppRun` wrapper was then driven end to end: the harness discovered its Kelp
+- AppImage structural extraction and inner-binary preflight passed. On the
+  pet-fix build, the `AppRun` wrapper was driven end to end: the harness discovered its Kelp
   child, verified the child descends from the wrapper, streamed, clicked Stop,
   reopened history, and observed wrapper exit 0 with the Python child reaped
   and its port closed.
@@ -96,8 +96,9 @@ the Local configuration is wrong.
 - Qualification passed for **one** artifact once. Repeatability is not
   established; KEL-36 is open.
 - This AppImage is unsigned, debug, and not a production release.
-- Local admission in packaged bundled-runtime builds is unconfigured; this
-  preview uses the explicit `local-dev` fixture.
+- This preview uses the explicit `local-dev` fixture. The bundled setup path's
+  user-key admission and provider-key controls are present in the branch but
+  are not exercised by this preview.
 - The setup screen is not part of this preview build.
 - Update, rollback, and remembered setup are not implemented.
 - The model provider is whatever endpoint you configure. Kelp does not ship one
