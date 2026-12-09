@@ -25,6 +25,7 @@ from kernel.text_filter import (
     MAX_TOTAL_CHARS,
     MAX_VALUES,
     MAX_VALUE_CHARS,
+    REDACTION_MARKER,
     ConfiguredTextFilter,
     UnsupportedTextFilterConfiguration,
 )
@@ -48,6 +49,23 @@ def _oracle(values: tuple[str, ...], text: str) -> tuple[str, bool]:
     if active:
         return text[: min(active)], False
     return text, False
+
+
+def _marker_can_complete(values: tuple[str, ...]) -> bool:
+    """Brute-force reference: can some ``emitted + marker`` hold a value?
+
+    An occurrence that touches the marker either starts at an offset inside the
+    marker, or starts in the emitted text and runs into the marker.
+    """
+
+    for value in values:
+        for offset in range(len(REDACTION_MARKER)):
+            if REDACTION_MARKER[offset:].startswith(value):
+                return True
+        for split in range(1, len(value)):
+            if REDACTION_MARKER.startswith(value[split:]):
+                return True
+    return False
 
 
 def _segmentations(text: str) -> Iterator[tuple[str, ...]]:
@@ -208,6 +226,108 @@ def test_close_does_not_release_a_partial_seen_at_end_of_turn() -> None:
     stream.close()
     assert stream.pending_chars == 0
     assert stream.feed("RET") == ""
+
+
+# -- normal finish marker ----------------------------------------------------
+
+# Local's per-launch owner/CSRF/session values are random lowercase hex. Fixed
+# stand-ins make each prefix case deterministic: the reply is the installed
+# wheel fixture's text, and the owner value starts with its last one, two, or
+# four characters.
+_FIXTURE_REPLY = "synthetic-rust-local-text-9f3a"
+_REPLY_SPLITS = {
+    "whole": (_FIXTURE_REPLY,),
+    "fixture-chunks": ("synthetic-rust-local-", "text-9f3a"),
+    "per-character": tuple(_FIXTURE_REPLY),
+}
+
+
+def _local_values(owner_head: str) -> tuple[str, str, str]:
+    """Owner, CSRF, and session values shaped like Local's (64, 32, 64 hex)."""
+
+    return (owner_head + "0" * 64)[:64], "5" * 32, "7" * 64
+
+
+@pytest.mark.parametrize("split", sorted(_REPLY_SPLITS))
+@pytest.mark.parametrize(
+    ("owner_head", "expected"),
+    [
+        ("a", "synthetic-rust-local-text-9f3"),
+        ("3a", "synthetic-rust-local-text-9f"),
+        ("9f3a", "synthetic-rust-local-text-"),
+    ],
+)
+def test_finish_marks_a_withheld_value_prefix_without_releasing_it(
+    owner_head: str, expected: str, split: str
+) -> None:
+    values = _local_values(owner_head)
+    stream = ConfiguredTextFilter(values)
+
+    emitted = "".join(stream.feed(chunk) for chunk in _REPLY_SPLITS[split])
+
+    assert emitted == expected
+    assert stream.pending_chars == len(owner_head)
+    assert stream.finish() == REDACTION_MARKER
+    assert stream.pending_chars == 0
+    for value in values:
+        assert value not in emitted + REDACTION_MARKER
+    # Terminal and idempotent, like close().
+    assert stream.finish() == ""
+    assert stream.feed(owner_head) == ""
+
+
+@pytest.mark.parametrize("split", sorted(_REPLY_SPLITS))
+def test_finish_adds_nothing_when_no_prefix_is_withheld(split: str) -> None:
+    stream = ConfiguredTextFilter(_local_values("b"))
+
+    emitted = "".join(stream.feed(chunk) for chunk in _REPLY_SPLITS[split])
+
+    assert emitted == _FIXTURE_REPLY
+    assert stream.pending_chars == 0
+    assert stream.finish() == ""
+
+
+def test_finish_adds_nothing_to_an_ordinary_reply() -> None:
+    stream = ConfiguredTextFilter(_local_values("a"))
+    reply = "Done: the build is at 9f3a."
+
+    assert stream.feed(reply) == reply
+    assert stream.finish() == ""
+
+
+def test_finish_after_a_match_or_close_adds_nothing() -> None:
+    matched = ConfiguredTextFilter(("TOPSECRET",))
+    assert matched.feed("x TOPSECRET y") == "x "
+    assert matched.matched is True
+    assert matched.finish() == ""
+
+    closed = ConfiguredTextFilter(("TOPSECRET",))
+    assert closed.feed("visible TOPSEC") == "visible "
+    closed.close()
+    assert closed.finish() == ""
+
+
+def test_finish_with_an_empty_value_set_adds_nothing() -> None:
+    stream = ConfiguredTextFilter(())
+
+    assert stream.feed("anything [") == "anything ["
+    assert stream.finish() == ""
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["acte", "[red", "key[", "x[reda", REDACTION_MARKER],
+    ids=["inside", "prefix", "ends-with-bracket", "ends-with-prefix", "whole"],
+)
+def test_finish_drops_without_a_marker_that_could_complete_a_value(
+    value: str,
+) -> None:
+    assert _marker_can_complete((value,))
+    stream = ConfiguredTextFilter(("TOPSECRET", value))
+
+    assert stream.feed("visible TOPSEC") == "visible "
+    assert stream.finish() == ""
+    assert stream.pending_chars == 0
 
 
 def test_feed_after_match_is_inert_even_for_non_string_input() -> None:
@@ -379,7 +499,12 @@ def test_exhaustive_small_alphabet_matches_oracle_for_every_segmentation(
                 else:
                     assert stream.pending_chars == len(text) - len(emitted)
 
-                stream.close()
+                tail = stream.finish()
+                withheld = not expected_matched and len(emitted) < len(text)
+                marked = withheld and not _marker_can_complete(values)
+                assert tail == (REDACTION_MARKER if marked else "")
+                for value in values:
+                    assert value not in emitted + tail
                 assert stream.pending_chars == 0
                 assert stream.feed("ab") == ""
 
@@ -422,6 +547,53 @@ def test_random_alphabet_matches_oracle_and_never_emits_a_value() -> None:
         else:
             assert stream.pending_chars == len(text) - len(combined)
 
-        stream.close()
+        tail = stream.finish()
+        withheld = not expected_matched and len(combined) < len(text)
+        marked = withheld and not _marker_can_complete(values)
+        assert tail == (REDACTION_MARKER if marked else "")
+        for value in values:
+            assert value not in combined + tail
         assert stream.pending_chars == 0
         assert stream.feed(text) == ""
+
+
+def test_random_marker_alphabet_never_lets_finish_complete_a_value() -> None:
+    # Values and text drawn from the marker's own characters, so the marker
+    # safety check is exercised on both sides of its boundary.
+    rng = random.Random(20261210)
+    alphabet = "[reda"
+    marked_turns = 0
+    unmarked_withheld_turns = 0
+
+    for _ in range(3000):
+        values = tuple(
+            {
+                "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 6)))
+                for _ in range(rng.randint(1, 3))
+            }
+        )
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 16)))
+        expected, expected_matched = _oracle(values, text)
+
+        stream = ConfiguredTextFilter(values)
+        emitted: list[str] = []
+        offset = 0
+        while offset < len(text):
+            step = rng.randint(1, min(4, len(text) - offset))
+            emitted.append(stream.feed(text[offset : offset + step]))
+            offset += step
+        combined = "".join(emitted)
+        tail = stream.finish()
+
+        assert combined == expected
+        withheld = not expected_matched and len(combined) < len(text)
+        marked = withheld and not _marker_can_complete(values)
+        assert tail == (REDACTION_MARKER if marked else "")
+        for value in values:
+            assert value not in combined + tail
+        marked_turns += marked
+        unmarked_withheld_turns += withheld and not marked
+
+    # Both branches of the safety check were exercised.
+    assert marked_turns > 0
+    assert unmarked_withheld_turns > 0

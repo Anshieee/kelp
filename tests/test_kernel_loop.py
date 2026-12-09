@@ -22,7 +22,7 @@ from kernel import (
     TurnBudget,
 )
 from kernel.loop import _request_input_bound
-from kernel.text_filter import ConfiguredTextFilter
+from kernel.text_filter import REDACTION_MARKER, ConfiguredTextFilter
 from kernel.provider import (
     ChatRequest,
     OpenAICompatibleClient,
@@ -2312,23 +2312,112 @@ def test_text_filter_does_not_flush_a_carry_at_the_step_budget() -> None:
     assert len(provider.requests) == 1
 
 
-def test_text_filter_drops_an_unresolved_prefix_at_normal_end_of_turn() -> None:
+@pytest.mark.parametrize("finish", ["stop", "length"])
+def test_text_filter_marks_an_unresolved_prefix_at_normal_end_of_turn(
+    finish: str,
+) -> None:
     value = "TOPSECRET"
     script = [
         TextDelta("visible TOPSEC"),
         UsageReport(10, 5, 15),
-        StreamEnd("stop"),
+        StreamEnd(finish),
     ]
     loop, _provider = build([script], text_filter_factory=_text_filter((value,)))
 
     result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
 
     assert [event.text for event in result if event.kind == "token_delta"] == [
-        "visible "
+        "visible ",
+        REDACTION_MARKER,
+    ]
+    assert result[-1].reason == finish
+    assert result[-1].message == f"visible {REDACTION_MARKER}"
+    assert "TOPSEC" not in json.dumps([event.to_dict() for event in result])
+
+
+# Local's per-launch owner/CSRF/session values are random lowercase hex; these
+# fixed stand-ins make the installed-wheel fixture's reply deterministic.
+def _local_values(owner_head: str) -> tuple[str, str, str]:
+    return (owner_head + "0" * 64)[:64], "5" * 32, "7" * 64
+
+
+@pytest.mark.parametrize(
+    ("owner_head", "deltas"),
+    [
+        ("a", ["synthetic-rust-local-", "text-9f3", REDACTION_MARKER]),
+        ("3a", ["synthetic-rust-local-", "text-9f", REDACTION_MARKER]),
+        ("9f3a", ["synthetic-rust-local-", "text-", REDACTION_MARKER]),
+        ("b", ["synthetic-rust-local-", "text-9f3a"]),
+    ],
+    ids=["a", "3a", "9f3a", "no-carry"],
+)
+def test_text_filter_marks_a_withheld_local_value_prefix(
+    owner_head: str, deltas: list[str]
+) -> None:
+    values = _local_values(owner_head)
+    script = [
+        TextDelta("synthetic-rust-local-"),
+        TextDelta("text-9f3a"),
+        UsageReport(10, 5, 15),
+        StreamEnd("stop"),
+    ]
+    loop, _provider = build([script], text_filter_factory=_text_filter(values))
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert [event.text for event in result if event.kind == "token_delta"] == deltas
+    assert result[-1].reason == "stop"
+    assert result[-1].message == "".join(deltas)
+    dumped = json.dumps([event.to_dict() for event in result])
+    for value in values:
+        assert value not in dumped
+
+
+def test_text_filter_adds_no_marker_to_an_ordinary_reply() -> None:
+    reply = "Done: the build is at 9f3a."
+    loop, _provider = build(
+        [text_script(reply)], text_filter_factory=_text_filter(_local_values("a"))
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert [event.text for event in result if event.kind == "token_delta"] == [reply]
+    assert result[-1].message == reply
+
+
+def test_text_filter_marks_a_carry_left_after_a_tool_step() -> None:
+    value = "TOPSECRET"
+
+    async def executor(call: Any) -> dict[str, Any]:
+        return {"ok": True}
+
+    scripts = [
+        [
+            TextDelta("answer TOPSEC"),
+            ToolCallReady(
+                index=0, call_id="call_1", name="stub.tool", arguments={"n": 1}
+            ),
+            UsageReport(10, 5, 15),
+            StreamEnd("tool_calls"),
+        ],
+        [UsageReport(10, 5, 15), StreamEnd("stop")],
+    ]
+    loop, provider = build(
+        scripts,
+        executor=CallableToolExecutor(executor),
+        text_filter_factory=_text_filter((value,)),
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert [event.text for event in result if event.kind == "token_delta"] == [
+        "answer ",
+        REDACTION_MARKER,
     ]
     assert result[-1].reason == "stop"
-    assert result[-1].message == "visible "
+    assert result[-1].message == REDACTION_MARKER
     assert "TOPSEC" not in json.dumps([event.to_dict() for event in result])
+    assert "TOPSEC" not in json.dumps(provider.requests[1].messages)
 
 
 def test_text_filter_drops_a_carry_when_the_turn_is_cancelled() -> None:
@@ -2468,6 +2557,28 @@ def test_unusable_text_filter_factory_refuses_before_a_provider_request() -> Non
     assert kinds(result) == ["turn_started", "error", "turn_finished"]
     assert result[1].code == "provider_error"
     assert result[1].retryable is False
+    assert result[-1].reason == "error"
+
+
+def test_text_filter_without_finish_refuses_before_a_provider_request() -> None:
+    class NoFinishFilter:
+        matched = False
+
+        def feed(self, text: str) -> str:
+            return text
+
+        def close(self) -> None:
+            return None
+
+    loop, provider = build(
+        [text_script("never")], text_filter_factory=NoFinishFilter
+    )
+
+    result = collect(loop, [{"role": "user", "content": "hi"}], turn_id="t1")
+
+    assert provider.requests == []
+    assert kinds(result) == ["turn_started", "error", "turn_finished"]
+    assert result[1].code == "provider_error"
     assert result[-1].reason == "error"
 
 
