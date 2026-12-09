@@ -46,7 +46,7 @@ import re
 import urllib.parse
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
-from typing import Any, AsyncIterator, Iterator, Mapping
+from typing import Any, AsyncGenerator, AsyncIterator, Iterator, Mapping
 
 import httpx
 
@@ -791,7 +791,7 @@ class OpenAICompatibleClient:
                         ) from None
                     return False, events
 
-                async def payloads() -> AsyncIterator[bytes]:
+                async def payloads() -> AsyncGenerator[bytes, None]:
                     nonlocal response_bytes
                     async for raw in _iter_raw_chunks(response):
                         if not raw:
@@ -815,8 +815,8 @@ class OpenAICompatibleClient:
 
                 try:
                     async with aclosing(payloads()) as incoming:
-                        async for payload in incoming:
-                            saw_done, events = consume(payload)
+                        async for frame in incoming:
+                            saw_done, events = consume(frame)
                             for event in events:
                                 if isinstance(event, ProviderFailure):
                                     outcome = event.code

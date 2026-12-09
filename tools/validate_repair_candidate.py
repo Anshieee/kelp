@@ -192,7 +192,9 @@ def run_git(
     try:
         for name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
             os.set_blocking(pipe.fileno(), False)
-            selector.register(pipe, selectors.EVENT_READ, name)
+            # Carry the typed pipe in `data`: `key.fileobj` is only a
+            # file-descriptor-like object to the type checker.
+            selector.register(pipe, selectors.EVENT_READ, (name, pipe))
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -203,8 +205,7 @@ def run_git(
                 _kill_and_reap(process)
                 raise reject("git-timeout", label)
             for key, _ in events:
-                name = key.data
-                pipe = key.fileobj
+                name, pipe = key.data
                 chunk = os.read(pipe.fileno(), 65536)
                 if not chunk:
                     selector.unregister(pipe)

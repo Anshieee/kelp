@@ -1866,8 +1866,38 @@ def test_message_order_migration_rolls_back_and_leaves_the_old_schema(
 
     connection = sqlite3.connect(path)
     connection.execute("DROP INDEX IF EXISTS messages_thread_seq")
-    connection.execute("ALTER TABLE messages DROP COLUMN thread_seq")
-    connection.commit()
+    # Rebuild `messages` without `thread_seq` instead of `ALTER TABLE ... DROP
+    # COLUMN`: some SQLite releases (3.46.1, for one, unlike 3.54.1) fail to
+    # rewrite this table's DDL because a comment precedes the column
+    # ("error in table messages after drop column: incomplete input").
+    legacy_columns = [
+        row
+        for row in connection.execute("PRAGMA table_info(messages)")
+        if row[1] != "thread_seq"
+    ]
+    definitions = ", ".join(
+        " ".join(
+            part
+            for part in (
+                name,
+                declared,
+                "PRIMARY KEY" if primary_key else "",
+                "NOT NULL" if not_null else "",
+                f"DEFAULT {default}" if default is not None else "",
+            )
+            if part
+        )
+        for _cid, name, declared, not_null, default, primary_key in legacy_columns
+    )
+    names = ", ".join(row[1] for row in legacy_columns)
+    connection.executescript(
+        f"""
+        CREATE TABLE messages_legacy ({definitions});
+        INSERT INTO messages_legacy ({names}) SELECT {names} FROM messages;
+        DROP TABLE messages;
+        ALTER TABLE messages_legacy RENAME TO messages;
+        """
+    )
     connection.close()
 
     original = ChatStore._backfill_message_order
