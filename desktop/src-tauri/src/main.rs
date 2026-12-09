@@ -403,6 +403,17 @@ fn spawn_gaze_emitter(app: tauri::AppHandle) {
     });
 }
 
+/// A frameless transparent window still has a webview paint color. Clear it so
+/// the pet and overlay show their own transparent pages instead of a white
+/// rectangle on compositors that otherwise honor window transparency.
+fn clear_webview_background(app: &tauri::AppHandle) {
+    for label in ["pet", "overlay"] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.set_background_color(Some(tauri::webview::Color(0, 0, 0, 0)));
+        }
+    }
+}
+
 /// Window, shortcut, and focus effects shared by both backends. The Local
 /// path deliberately omits the live pointer poll, which is a hosted-only
 /// desk-pet effect.
@@ -412,6 +423,7 @@ pub(crate) fn install_window_effects(
 ) -> Result<(), Box<dyn std::error::Error>> {
     app.global_shortcut().register(OVERLAY_SHORTCUT)?;
     place_pet(app);
+    clear_webview_background(app);
     watch_overlay_blur(app);
     // Hosted keeps close-to-hide; Local turns an ordinary main close into an
     // orderly app exit so `RunEvent::Exit` can reap the sidecar.
