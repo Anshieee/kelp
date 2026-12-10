@@ -1,6 +1,17 @@
-/* Setup window. The rest of the app is MUI; this surface is a single card, so
-   it uses the same palette and type from theme.ts as plain CSS and stays
-   readable with no JavaScript beyond the component. */
+/* Setup window. The rest of the app is MUI; this surface is a pair of plain
+   cards, so it shares the palette and type from theme.ts as plain CSS and
+   stays readable with no JavaScript beyond the component.
+
+   Two layout rules keep the window from jumping as state changes:
+   - the setup card reserves space for the title, live line, detail copy and
+     caveat slot, so a longer failure string grows into a slot instead of
+     pushing the actions down;
+   - both cards share one fixed max width and identical padding rhythm, and
+     the column is safe-centred with auto margins, so it still scrolls from the
+     top when the window is shorter than the content.
+
+   Motion is CSS-only, short (<= 200 ms), and switched off entirely under
+   `prefers-reduced-motion: reduce`. */
 
 :root {
   color-scheme: light;
@@ -28,23 +39,41 @@ body {
 }
 
 .setup {
-  min-height: 100%;
-  display: grid;
-  place-items: center;
-  padding: clamp(16px, 6vw, 56px);
+  /* A fixed-height scroll container anchored to the top: the setup card never
+     moves when the credential card appears or disappears below it. */
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: clamp(16px, 5vw, 40px);
+  overflow-y: auto;
+}
+
+.setup-card,
+.provider-card {
+  width: min(100%, 460px);
+  flex: 0 0 auto;
+  border: 1px solid #e5e0d6;
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgb(25 24 23 / 5%);
+  transition:
+    border-color 160ms ease,
+    box-shadow 160ms ease;
 }
 
 .setup-card {
-  width: min(100%, 460px);
   background: #ffffff;
-  border: 1px solid #e5e0d6;
-  border-radius: 16px;
-  padding: clamp(20px, 4vw, 32px);
-  box-shadow: 0 1px 2px rgb(25 24 23 / 5%);
+  padding: clamp(20px, 4vw, 28px);
+}
+
+.provider-card {
+  background: #fffdfa;
+  padding: clamp(16px, 3vw, 22px);
 }
 
 .setup-eyebrow {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -54,17 +83,145 @@ body {
 
 .setup-title {
   margin: 0;
+  /* Two lines reserved: one-line and two-line headings keep the same baseline
+     for everything below. Focusable so state entry can move focus here. */
+  min-height: calc(2 * 1.25em);
   font-size: clamp(20px, 3vw, 24px);
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.25;
 }
 
+.setup-title:focus {
+  outline: none;
+}
+
+.setup-title:focus-visible {
+  outline: 3px solid #2e5b3f;
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+/* Step header: caption plus a compact three-node rail. The rail is the visual
+   companion to the caption text, so the list itself is aria-hidden. */
+.setup-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  min-height: 20px;
+}
+
+.setup-caption {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #5b5852;
+}
+
+.setup-steps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.setup-step {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #9a9384;
+}
+
+.setup-step-mark {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1px solid #cfc8b9;
+  background: #ffffff;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.setup-step-label {
+  transition: color 150ms ease;
+}
+
+.setup-step--done {
+  color: #2e5b3f;
+}
+
+.setup-step--done .setup-step-mark {
+  background: #2e5b3f;
+  border-color: #2e5b3f;
+}
+
+.setup-step--optional .setup-step-mark {
+  border-style: dashed;
+}
+
+.setup-step--current {
+  color: #191817;
+}
+
+.setup-step--current .setup-step-mark {
+  background: #2e5b3f;
+  border-color: #2e5b3f;
+  box-shadow: 0 0 0 3px rgb(46 91 63 / 14%);
+}
+
+.setup-step--failed {
+  color: #8a2b1e;
+}
+
+.setup-step--failed .setup-step-mark {
+  background: #8a2b1e;
+  border-color: #8a2b1e;
+}
+
+/* Reserved status band: two lines of live text whether the state needs one or
+   two, with the starting spinner in a fixed 16px column. */
+.setup-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 14px;
+  min-height: calc(2 * 1.45em);
+}
+
+.setup-spinner {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 2px solid #ece6da;
+  border-top-color: #8a5a00;
+  animation: setup-spin 900ms linear infinite;
+}
+
+@keyframes setup-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .setup-live {
-  margin: 12px 0 0;
+  margin: 0;
   font-size: 15px;
   line-height: 1.45;
   color: #5b5852;
+  transition: color 150ms ease;
 }
 
 .setup-live--busy {
@@ -76,7 +233,9 @@ body {
 }
 
 .setup-detail {
-  margin: 8px 0 0;
+  margin: 6px 0 0;
+  /* Three lines reserved: the longest failure copy sets the height for all. */
+  min-height: calc(3 * 1.5em);
   font-size: 14px;
   line-height: 1.5;
   color: #5b5852;
@@ -86,7 +245,8 @@ body {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 24px;
+  margin-top: 18px;
+  min-height: 40px;
 }
 
 .setup-button {
@@ -99,6 +259,11 @@ body {
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
 }
 
 .setup-button--primary {
@@ -136,8 +301,12 @@ body {
 }
 
 .setup-button:disabled {
-  opacity: 0.55;
+  opacity: 0.45;
   cursor: not-allowed;
+}
+
+.setup-button[aria-busy="true"] {
+  cursor: progress;
 }
 
 .setup-button:focus-visible {
@@ -145,22 +314,216 @@ body {
   outline-offset: 2px;
 }
 
+/* Fixed-height caveat slot: the Hosted button always describes itself with the
+   element that lives here, and a state without a caveat keeps the same height. */
+.setup-note-slot {
+  min-height: calc(2 * 1.5em);
+  margin-top: 12px;
+}
+
 .setup-note {
-  margin: 16px 0 0;
+  margin: 0;
   font-size: 12px;
+  line-height: 1.5;
+  color: #7a756b;
+}
+
+/* Provider credentials: secondary surface, one metadata summary line, fields,
+   then exactly one filled action (Save) and a quiet Forget when relevant. */
+.provider-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.provider-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.provider-pill {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid #e5e0d6;
+  border-radius: 999px;
+  background: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #5b5852;
+  transition:
+    color 150ms ease,
+    border-color 150ms ease,
+    background-color 150ms ease;
+}
+
+.provider-card[data-provider-state="configured"] .provider-pill {
+  color: #2e5b3f;
+  border-color: #cfdccf;
+  background: #f3f7f3;
+}
+
+.provider-card[data-provider-state="unavailable"] .provider-pill {
+  color: #8a2b1e;
+  border-color: #e8cdc7;
+  background: #fbf2f0;
+}
+
+.provider-summary {
+  margin: 8px 0 0;
+  min-height: calc(2 * 1.5em);
+  font-size: 13px;
   line-height: 1.5;
   color: #5b5852;
 }
 
-/* A narrow setup window should stack the actions instead of squeezing them. */
-@media (max-width: 420px) {
+.provider-fields {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.provider-field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #5b5852;
+}
+
+.provider-field input,
+.provider-field select {
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid #ddd6c8;
+  border-radius: 8px;
+  background: #ffffff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  color: #191817;
+  transition: border-color 140ms ease;
+}
+
+.provider-field input:hover,
+.provider-field select:hover {
+  border-color: #c3bba9;
+}
+
+.provider-field input:focus-visible,
+.provider-field select:focus-visible {
+  outline: 2px solid #2e5b3f;
+  outline-offset: 1px;
+  border-color: #2e5b3f;
+}
+
+.provider-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.provider-button {
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.provider-button--primary {
+  background: #2e5b3f;
+  border-color: #2e5b3f;
+  color: #ffffff;
+}
+
+.provider-button--primary:hover:not(:disabled) {
+  background: #264b33;
+  border-color: #264b33;
+}
+
+.provider-button--quiet {
+  background: transparent;
+  border-color: transparent;
+  color: #5b5852;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.provider-button--quiet:hover:not(:disabled) {
+  color: #191817;
+}
+
+.provider-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.provider-button:focus-visible {
+  outline: 3px solid #2e5b3f;
+  outline-offset: 2px;
+}
+
+.provider-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #8b8578;
+}
+
+/* A narrow setup window wraps the action row instead of squeezing it, and
+   reserves the two-row height so the card does not resize between states. */
+@media (max-width: 440px) {
   .setup-actions {
-    flex-direction: column;
+    min-height: calc(2 * 40px + 10px);
   }
 
   .setup-button,
   .setup-button--quiet {
     flex: 1 1 auto;
-    width: 100%;
+  }
+
+  .setup-progress {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+}
+
+/* Every transition and the spinner stop when the user asks for less motion;
+   the spinner keeps a visible static mark so "working" is still legible. */
+@media (prefers-reduced-motion: reduce) {
+  .setup-card,
+  .provider-card,
+  .setup-live,
+  .setup-step-mark,
+  .setup-step-label,
+  .setup-button,
+  .provider-button,
+  .provider-pill,
+  .provider-field input,
+  .provider-field select,
+  .setup-spinner {
+    transition: none;
+    animation: none;
+  }
+
+  .setup-spinner {
+    border-color: #ece6da;
+    border-top-color: #8a5a00;
+    border-right-color: #8a5a00;
   }
 }

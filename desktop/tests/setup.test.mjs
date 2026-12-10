@@ -108,6 +108,11 @@ let Setup;
 let parseSetupStatus;
 let actionsFor;
 let SETUP_STATUSES;
+let stageFor;
+let setupProgress;
+let providerIsRelevant;
+let shouldMoveFocus;
+let focusPlanFor;
 
 before(async () => {
   React = await import("react");
@@ -118,6 +123,11 @@ before(async () => {
     parseSetupStatus,
     actionsFor,
     SETUP_STATUSES,
+    stageFor,
+    setupProgress,
+    providerIsRelevant,
+    shouldMoveFocus,
+    focusPlanFor,
   } = await import("../src/Setup.tsx"));
 });
 
@@ -234,6 +244,11 @@ function sectionByClass(renderer, className) {
 
 const setupCard = (renderer) => sectionByClass(renderer, "setup-card");
 const providerCard = (renderer) => sectionByClass(renderer, "provider-card");
+/** Absence needs a count, not the exactly-one helper above. */
+const providerCardCount = (renderer) =>
+  renderer.root.findAll(
+    (node) => node.props && node.props.className === "provider-card",
+  ).length;
 
 /** Setup copy only: the credential section deliberately carries URLs. */
 const setupText = (renderer) => renderedNodeText(setupCard(renderer));
@@ -1024,6 +1039,391 @@ describe("actionsFor", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Progress header: a step reading derived from existing state, never a new
+// field on the wire.
+// ---------------------------------------------------------------------------
+
+describe("progress header", () => {
+  const CONFIGURED = {
+    kind: "configured",
+    service: "openrouter",
+    model: "auto",
+  };
+  const EMPTY = { kind: "empty" };
+
+  it("folds the existing views into four stages", () => {
+    assert.equal(stageFor({ kind: "loading" }), "checking");
+    assert.equal(stageFor({ kind: "status", status: "choose" }), "ready");
+    assert.equal(stageFor({ kind: "status", status: "starting" }), "starting");
+    assert.equal(
+      stageFor({ kind: "unverified", reason: "transport" }),
+      "recovery",
+    );
+    for (const status of [
+      "runtime_invalid",
+      "state_invalid",
+      "setup_busy",
+      "model_access_unavailable",
+      "start_failed",
+      "save_failed",
+    ]) {
+      assert.equal(stageFor({ kind: "status", status }), "recovery", status);
+    }
+  });
+
+  it("labels the rail Provider, Start, Ready and marks where the user is", () => {
+    const choose = setupProgress({ kind: "status", status: "choose" }, EMPTY);
+    assert.deepEqual(
+      choose.steps.map((step) => step.label),
+      ["Provider", "Start", "Ready"],
+    );
+    assert.equal(choose.stage, "ready");
+    assert.equal(choose.step, 2);
+    assert.equal(choose.total, 3);
+    assert.equal(choose.caption, "Step 2 of 3 · Start");
+    // Provider is optional: Hosted never needs it.
+    assert.deepEqual(
+      choose.steps.map((step) => step.state),
+      ["optional", "current", "upcoming"],
+    );
+
+    const configured = setupProgress(
+      { kind: "status", status: "choose" },
+      CONFIGURED,
+    );
+    assert.deepEqual(
+      configured.steps.map((step) => step.state),
+      ["done", "current", "upcoming"],
+    );
+    assert.equal(configured.caption, choose.caption, "caption does not jump");
+
+    const starting = setupProgress(
+      { kind: "status", status: "starting" },
+      EMPTY,
+    );
+    assert.equal(starting.stage, "starting");
+    assert.deepEqual(
+      starting.steps.map((step) => step.state),
+      ["optional", "current", "upcoming"],
+    );
+    assert.equal(starting.caption, choose.caption);
+
+    const recovery = setupProgress(
+      { kind: "status", status: "start_failed" },
+      EMPTY,
+    );
+    assert.equal(recovery.stage, "recovery");
+    assert.equal(recovery.caption, "Recovery");
+    assert.equal(recovery.step, 2);
+    assert.deepEqual(
+      recovery.steps.map((step) => step.state),
+      ["optional", "failed", "upcoming"],
+    );
+
+    const model = setupProgress(
+      { kind: "status", status: "model_access_unavailable" },
+      EMPTY,
+    );
+    assert.deepEqual(
+      model.steps.map((step) => step.state),
+      ["failed", "failed", "upcoming"],
+      "lost model access marks the provider node too",
+    );
+
+    const unverified = setupProgress(
+      { kind: "unverified", reason: "timeout" },
+      { kind: "unavailable" },
+    );
+    assert.equal(unverified.caption, "Recovery");
+    assert.deepEqual(
+      unverified.steps.map((step) => step.state),
+      ["optional", "failed", "upcoming"],
+    );
+
+    const loading = setupProgress({ kind: "loading" }, { kind: "checking" });
+    assert.equal(loading.stage, "checking");
+    assert.equal(loading.caption, "Step 1 of 3 · Provider");
+    assert.deepEqual(
+      loading.steps.map((step) => step.state),
+      ["current", "upcoming", "upcoming"],
+    );
+  });
+
+  it("renders the caption and rail inside the setup card", async () => {
+    const { renderer } = await mountStatus("choose");
+    const card = setupCard(renderer);
+
+    assert.equal(card.props["data-setup-stage"], "ready");
+    assert.equal(card.props["data-setup-step"], 2);
+
+    const captions = card.findAll(
+      (node) => node.props && node.props["data-setup-caption"] !== undefined,
+    );
+    assert.equal(captions.length, 1);
+    assert.equal(textOf(captions[0]), "Step 2 of 3 · Start");
+
+    const steps = card.findAll(
+      (node) => node.props && node.props["data-step"] !== undefined,
+    );
+    assert.deepEqual(
+      steps.map((step) => textOf(step)),
+      ["Provider", "Start", "Ready"],
+    );
+    assert.deepEqual(
+      steps.map((step) => step.props["data-step-state"]),
+      ["optional", "current", "upcoming"],
+    );
+
+    // The caption is the announced copy; the rail is its visual companion and
+    // must not be read out twice.
+    const lists = card.findAll((node) => node.type === "ol");
+    assert.equal(lists.length, 1);
+    assert.equal(lists[0].props["aria-hidden"], "true");
+    assert.equal(liveRegion(renderer).props["data-setup-state"], "choose");
+  });
+
+  it("keeps the step reading stable from choose into starting", async () => {
+    const gate = deferred();
+    const { invoke } = makeInvoke((command) =>
+      command === "setup_choose_local" ? gate.promise : "choose",
+    );
+    const renderer = await mount({
+      invoke,
+      pollIntervalMs: 10_000,
+      maxStartingPolls: 1,
+    });
+    await flush();
+
+    const caption = () =>
+      textOf(
+        setupCard(renderer).findAll(
+          (node) =>
+            node.props && node.props["data-setup-caption"] !== undefined,
+        )[0],
+      );
+    assert.equal(caption(), "Step 2 of 3 · Start");
+
+    await act(async () => {
+      buttonByLabel(renderer, "Set up Local").props.onClick();
+    });
+    await flush();
+    await act(async () => {
+      gate.resolve("starting");
+    });
+    await flush();
+
+    assert.equal(setupState(renderer), "starting");
+    assert.equal(caption(), "Step 2 of 3 · Start");
+    assert.equal(
+      setupCard(renderer).props["data-setup-stage"],
+      "starting",
+    );
+  });
+
+  it("does not extend the live-region contract with the caption", async () => {
+    const { renderer } = await mountStatus("start_failed");
+    const live = liveRegion(renderer);
+    assert.equal(live.props.role, "alert");
+    assert.equal(textOf(live), "Kelp could not start the local runtime.");
+    assert.equal(
+      live.props["data-setup-state"],
+      "start_failed",
+      "the caption never becomes a second live region",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Progressive disclosure: the credential card appears only where it helps.
+// ---------------------------------------------------------------------------
+
+describe("progressive disclosure", () => {
+  const RELEVANT = [
+    "choose",
+    "state_invalid",
+    "model_access_unavailable",
+    "start_failed",
+    "save_failed",
+  ];
+
+  it("tracks the states that still offer a fix", () => {
+    for (const status of STATUSES) {
+      assert.equal(
+        providerIsRelevant({ kind: "status", status }),
+        RELEVANT.includes(status),
+        status,
+      );
+    }
+    assert.equal(providerIsRelevant({ kind: "loading" }), false);
+    for (const reason of ["transport", "unexpected", "timeout"]) {
+      assert.equal(providerIsRelevant({ kind: "unverified", reason }), false);
+    }
+    // Derived from the setup contract, not from a second list: the card shows
+    // exactly where Hosted is offered.
+    for (const status of STATUSES) {
+      assert.equal(
+        providerIsRelevant({ kind: "status", status }),
+        actionsFor({ kind: "status", status }).includes("use_hosted"),
+        status,
+      );
+    }
+  });
+
+  it("shows the credential card where credentials can still help", async () => {
+    for (const status of RELEVANT) {
+      const { renderer } = await mountStatus(status);
+      assert.equal(providerCardCount(renderer), 1, status);
+      assert.equal(providerCard(renderer).props["data-provider-state"], "unavailable");
+      await act(async () => renderer.unmount());
+    }
+  });
+
+  it("hides it while starting and during failures credentials cannot fix", async () => {
+    for (const status of ["starting", "runtime_invalid", "setup_busy"]) {
+      const { renderer } = await mountStatus(status, {
+        pollIntervalMs: 10_000,
+        maxStartingPolls: 1,
+      });
+      assert.equal(providerCardCount(renderer), 0, status);
+      await act(async () => renderer.unmount());
+    }
+
+    const { invoke } = makeInvoke(() => {
+      throw { message: "no transport" };
+    });
+    const renderer = await mount({ invoke });
+    await flush();
+    assert.equal(setupState(renderer), "unverified");
+    assert.equal(providerCardCount(renderer), 0);
+  });
+
+  it("still reads provider status when the card is hidden", async () => {
+    const { invoke, providerCalls } = makeInvoke((command) =>
+      command === "provider_key_status" ? { configured: false } : "starting",
+    );
+    const renderer = await mount({
+      invoke,
+      pollIntervalMs: 10_000,
+      maxStartingPolls: 1,
+    });
+    await flush();
+
+    assert.equal(providerCardCount(renderer), 0);
+    assert.deepEqual(
+      providerCalls.map((call) => call.command),
+      ["provider_key_status"],
+      "hiding the card is presentation, not a skipped check",
+    );
+    assert.ok(providerCalls.every((call) => call.args === undefined));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Recovery hierarchy: stable, ordered actions with one clear primary.
+// ---------------------------------------------------------------------------
+
+describe("recovery hierarchy", () => {
+  const RECOVERY = [
+    "runtime_invalid",
+    "setup_busy",
+    "state_invalid",
+    "model_access_unavailable",
+    "start_failed",
+    "save_failed",
+  ];
+  const ORDER = ["Retry", "Use Hosted for this launch", "Quit"];
+
+  const primaryButtons = (renderer) =>
+    setupButtonList(renderer).filter((button) =>
+      /setup-button--primary/.test(button.props.className),
+    );
+
+  it("keeps recovery actions in the same order, with Quit last", async () => {
+    for (const status of RECOVERY) {
+      const { renderer } = await mountStatus(status);
+      const rendered = labels(renderer);
+      const indexes = rendered.map((label) => ORDER.indexOf(label));
+      assert.ok(
+        indexes.every((index) => index >= 0),
+        `${status} rendered ${rendered.join(", ")}`,
+      );
+      assert.deepEqual(
+        indexes,
+        [...indexes].sort((left, right) => left - right),
+        `${status} keeps the contract order`,
+      );
+      assert.equal(rendered.at(-1), "Quit", `${status} quits last`);
+      await act(async () => renderer.unmount());
+    }
+  });
+
+  it("exposes exactly one primary per forward state", async () => {
+    const { renderer: choose } = await mountStatus("choose");
+    assert.deepEqual(primaryButtons(choose).map(textOf), ["Set up Local"]);
+
+    for (const status of RECOVERY) {
+      const { renderer } = await mountStatus(status);
+      assert.deepEqual(primaryButtons(renderer).map(textOf), ["Retry"], status);
+      assert.equal(focusPlanFor({ kind: "status", status }), "primary");
+      await act(async () => renderer.unmount());
+    }
+
+    // Starting has no forward action: the escape hatch is the only control,
+    // and it stays quiet rather than pretending to be the next step.
+    const { renderer: starting } = await mountStatus("starting", {
+      pollIntervalMs: 10_000,
+      maxStartingPolls: 1,
+    });
+    assert.deepEqual(primaryButtons(starting), []);
+    assert.deepEqual(labels(starting), ["Quit"]);
+    assert.match(
+      setupButtonList(starting)[0].props.className,
+      /setup-button--quiet/,
+    );
+  });
+
+  it("keeps Hosted secondary and Quit quiet wherever they appear", async () => {
+    for (const status of ["choose", ...RECOVERY]) {
+      const { renderer } = await mountStatus(status);
+      const hosted = setupButtonList(renderer).filter(
+        (button) => textOf(button) === "Use Hosted for this launch",
+      );
+      for (const button of hosted) {
+        assert.match(button.props.className, /setup-button--secondary/);
+        assert.doesNotMatch(button.props.className, /setup-button--primary/);
+      }
+      for (const button of setupButtonList(renderer).filter(
+        (node) => textOf(node) === "Quit",
+      )) {
+        assert.match(button.props.className, /setup-button--quiet/);
+      }
+      await act(async () => renderer.unmount());
+    }
+  });
+
+  it("reserves one caveat slot that Hosted always describes", async () => {
+    const { renderer } = await mountStatus("choose");
+    const hosted = buttonByLabel(renderer, "Continue with Hosted");
+    const described = renderer.root.findAll(
+      (node) =>
+        node.props && node.props.id === hosted.props["aria-describedby"],
+    );
+    assert.equal(described.length, 1);
+    assert.equal(described[0].props.className, "setup-note-slot");
+    assert.match(textOf(described[0]), /does not save/i);
+
+    // A state without a caveat keeps the same slot, empty: no height change.
+    const { renderer: busy } = await mountStatus("setup_busy");
+    const slots = setupCard(busy).findAll(
+      (node) => node.props && node.props.id === "setup-note",
+    );
+    assert.equal(slots.length, 1);
+    assert.equal(slots[0].props.className, "setup-note-slot");
+    assert.equal(textOf(slots[0]), "");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Copy posture: path-free, key-free, no raw transport detail
 // ---------------------------------------------------------------------------
 
@@ -1152,8 +1552,33 @@ describe("accessibility", () => {
 
     const source = read("src/Setup.tsx");
     assert.doesNotMatch(source, /autoFocus/);
-    assert.doesNotMatch(source, /\.focus\s*\(/);
-    assert.doesNotMatch(source, /document\.activeElement/);
+    // Focus is moved on purpose now, so the old "no focus calls at all" proxy
+    // is replaced by the stronger contract: exactly one guarded call site that
+    // runs after a state entry and skips fields the user is typing in.
+    const focusCalls = source.match(/\.focus\?\.\(/g) ?? [];
+    assert.equal(focusCalls.length, 1, "exactly one guarded focus call");
+    assert.match(source, /shouldMoveFocus\(\s*document\.activeElement/);
+    assert.match(source, /focusPlanFor\(view\)/);
+
+    // The guard itself: typing is never interrupted, anything else is fair game.
+    for (const tagName of ["INPUT", "SELECT", "TEXTAREA", "input"]) {
+      assert.equal(shouldMoveFocus({ tagName }), false, `${tagName} keeps focus`);
+    }
+    assert.equal(shouldMoveFocus({ tagName: "DIV", isContentEditable: true }), false);
+    assert.equal(shouldMoveFocus({ tagName: "BODY" }), true);
+    assert.equal(shouldMoveFocus({ tagName: "BUTTON" }), true);
+    assert.equal(shouldMoveFocus(null), true);
+    assert.equal(shouldMoveFocus(undefined), true);
+
+    // The heading is programmatically focusable, and recovery lands on Retry.
+    const heading = renderer.root.findAll((node) => node.type === "h1");
+    assert.equal(heading.length, 1);
+    assert.equal(heading[0].props.tabIndex, -1);
+    assert.equal(focusPlanFor({ kind: "status", status: "start_failed" }), "primary");
+    assert.equal(focusPlanFor({ kind: "unverified", reason: "timeout" }), "primary");
+    assert.equal(focusPlanFor({ kind: "status", status: "choose" }), "heading");
+    assert.equal(focusPlanFor({ kind: "status", status: "starting" }), "heading");
+    assert.equal(focusPlanFor({ kind: "loading" }), "heading");
   });
 
   it("announces every status change through the live region", async () => {
@@ -1441,5 +1866,168 @@ describe("provider credentials", () => {
     await flush();
     assert.equal(providerState(renderer), "configured");
     assert.equal(providerButtonByLabel(renderer, "Save").props.disabled, false);
+  });
+
+  it("summarises service, model and state without echoing the payload", async () => {
+    const pill = (renderer) => {
+      const matches = providerCard(renderer).findAll(
+        (node) => node.props && node.props.className === "provider-pill",
+      );
+      assert.equal(matches.length, 1, "one state pill");
+      return textOf(matches[0]);
+    };
+
+    const { renderer: empty } = await mountProvider(() => EMPTY_STATUS);
+    assert.equal(pill(empty), "Not configured");
+
+    const { renderer: configured } = await mountProvider((command) =>
+      command === "provider_key_status"
+        ? configuredStatus("openai", "gpt-4o-mini")
+        : undefined,
+    );
+    assert.equal(pill(configured), "Configured");
+    assert.match(providerText(configured), /OpenAI/);
+    assert.match(providerText(configured), /Model: gpt-4o-mini/);
+    assert.match(providerText(configured), /\*\*\*\*/);
+
+    const { renderer: broken } = await mountProvider(() => ({
+      configured: "yes",
+    }));
+    assert.equal(pill(broken), "Unavailable");
+  });
+
+  it("keeps the key out of every rendered state and clears the field", async () => {
+    const KEY = "sk-zero-9911";
+    const { renderer } = await mountProvider((command) =>
+      command === "provider_key_status"
+        ? EMPTY_STATUS
+        : configuredStatus("openrouter", "auto"),
+    );
+
+    await fillProviderField(renderer, "key", KEY);
+    assert.equal(
+      providerField(renderer, "key").props.value,
+      KEY,
+      "the field holds what was typed",
+    );
+    assert.ok(
+      !providerText(renderer).includes(KEY),
+      "the key is never copy while typing",
+    );
+
+    await fillProviderField(renderer, "model", "auto");
+    await act(async () => {
+      providerButtonByLabel(renderer, "Save").props.onClick();
+    });
+    await flush();
+
+    assert.equal(
+      providerField(renderer, "key").props.value,
+      "",
+      "the field is cleared after save",
+    );
+    assert.ok(!providerText(renderer).includes(KEY));
+    assert.ok(
+      !renderedText(renderer).includes(KEY),
+      "the key is absent from the whole window",
+    );
+    assert.match(providerText(renderer), /configured/i);
+  });
+
+  it("points the key field at the write-only note", async () => {
+    const { renderer } = await mountProvider(() => EMPTY_STATUS);
+    const key = providerField(renderer, "key");
+    assert.equal(key.props.type, "password");
+    const described = providerCard(renderer).findAll(
+      (node) => node.props && node.props.id === key.props["aria-describedby"],
+    );
+    assert.equal(described.length, 1);
+    assert.match(textOf(described[0]), /write-only/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Layout stability and motion: reserved slots, short CSS transitions, and a
+// reduced-motion opt-out. These read the stylesheet directly because the test
+// renderer has no layout engine.
+// ---------------------------------------------------------------------------
+
+describe("layout stability and motion", () => {
+  const css = read("src/setup.css");
+
+  it("reserves space for every message slot", () => {
+    for (const selector of [
+      ".setup-title",
+      ".setup-status",
+      ".setup-detail",
+      ".setup-note-slot",
+      ".provider-summary",
+    ]) {
+      const rule = css.match(
+        new RegExp(`${selector.replace(/\./g, "\\.")}\\s*\\{([^}]*)\\}`),
+      );
+      assert.ok(rule, `${selector} is declared`);
+      assert.match(rule[1], /min-height/, `${selector} reserves height`);
+    }
+  });
+
+  it("keeps one card width so the two sections line up", () => {
+    assert.match(
+      css,
+      /\.setup-card,\s*\.provider-card\s*\{[^}]*width:\s*min\(100%,\s*460px\)/,
+    );
+    assert.match(
+      css,
+      /\.setup-card\s*\{[^}]*padding:\s*clamp\(20px/,
+    );
+  });
+
+  it("anchors the stack to the top so the card never moves", () => {
+    assert.match(css, /\.setup\s*\{[^}]*height:\s*100%/);
+    assert.match(css, /\.setup\s*\{[^}]*overflow-y:\s*auto/);
+    assert.match(css, /\.setup\s*\{[^}]*flex-direction:\s*column/);
+    assert.doesNotMatch(css, /margin-top:\s*auto/);
+    assert.doesNotMatch(css, /margin-bottom:\s*auto/);
+  });
+
+  it("keeps every transition at or under 200 ms", () => {
+    const values = [...css.matchAll(/transition(?:-duration)?:\s*([^;]+);/g)].map(
+      (match) => match[1],
+    );
+    assert.ok(values.length > 0, "transitions are declared");
+    let checked = 0;
+    for (const value of values) {
+      for (const [, amount, unit] of value.matchAll(
+        /(\d+(?:\.\d+)?)(ms|s)\b/g,
+      )) {
+        const ms = unit === "s" ? Number(amount) * 1000 : Number(amount);
+        assert.ok(ms <= 200, `${ms}ms transition is longer than 200ms`);
+        checked += 1;
+      }
+    }
+    assert.ok(checked > 0, "transitions declare durations");
+  });
+
+  it("switches transitions and animations off under reduced motion", () => {
+    const block = css.match(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*)\}\s*$/,
+    );
+    assert.ok(block, "a reduced-motion block closes the stylesheet");
+    assert.match(block[1], /transition:\s*none/);
+    assert.match(block[1], /animation:\s*none/);
+    assert.match(block[1], /\.setup-spinner/, "the spinner is covered");
+    assert.match(
+      block[1],
+      /border-top-color/,
+      "the spinner keeps a static mark",
+    );
+  });
+
+  it("does not animate the live region out of legibility", () => {
+    const rule = css.match(/\.setup-live\s*\{([^}]*)\}/);
+    assert.ok(rule);
+    const transition = rule[1].match(/transition:\s*([^;]+);/);
+    assert.ok(transition, "the live line transitions");
+    assert.doesNotMatch(transition[1], /opacity|transform/);
   });
 });

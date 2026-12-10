@@ -41,11 +41,23 @@
 //   instead of overwriting the newer result. That overlap is expected, not a
 //   race the UI tries to serialize.
 //
-// Accessibility: native buttons (no focus is forced), one live region that is
-// polite for progress and assertive for failures, and a heading the window
-// landmarks point at. Actions are disabled while one is in flight — except
+// Layout and progression are derived, never invented: `stageFor` folds the
+// same view into one of four phases, `setupProgress` builds a three-node
+// Provider -> Start -> Ready rail from that phase plus the metadata-only
+// provider status, and `providerIsRelevant` reuses `actionsFor` so the
+// credential card is shown exactly where the contract still offers a fix.
+// Nothing here adds a command, a status string, or a field to either wire
+// contract; the rail is a rendering of state that already arrived.
+//
+// Accessibility: native buttons, one live region that is polite for progress
+// and assertive for failures, and a heading the window landmarks point at.
+// Focus moves to the heading when a new state is entered, or to the primary
+// recovery action when the window enters a failure state — but never while a
+// text field has focus, so typing a provider key or model is never interrupted
+// (`shouldMoveFocus`). Actions are disabled while one is in flight — except
 // Quit, which stays available unless Quit itself is in flight — and a ref
-// guard makes a programmatic duplicate click a no-op.
+// guard makes a programmatic duplicate click a no-op. All motion is CSS-only,
+// at most 200 ms, and switched off under `prefers-reduced-motion`.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -263,13 +275,176 @@ function labelFor(action: SetupAction, view: SetupView): string {
 }
 
 function variantFor(action: SetupAction): "primary" | "secondary" | "quiet" {
-  if (action === "choose_local") return "primary";
+  // Quit is always the quiet escape hatch; each state offers at most one
+  // filled primary — "Set up Local" on first run, "Retry" on recovery. Hosted
+  // stays secondary because it is the one-launch alternative, not the default.
   if (action === "quit") return "quiet";
+  if (action === "choose_local" || action === "retry") return "primary";
   return "secondary";
 }
 
 function stateKey(view: SetupView): string {
   return view.kind === "status" ? view.status : view.kind;
+}
+
+// ---------------------------------------------------------------------------
+// Progression (derived from the existing view and provider status only)
+// ---------------------------------------------------------------------------
+
+/**
+ * The window's phases, named for what the user is doing. `ready` is the
+ * `choose` state ("Kelp is ready to set up"): the card is calm and the primary
+ * action is available. `recovery` is every failure view. No new wire status is
+ * implied — this is a projection of the eight strings plus `loading` and
+ * `unverified`.
+ */
+export type SetupStage = "checking" | "ready" | "starting" | "recovery";
+
+export function stageFor(view: SetupView): SetupStage {
+  if (view.kind === "loading") return "checking";
+  if (view.kind === "unverified") return "recovery";
+  if (view.status === "choose") return "ready";
+  if (view.status === "starting") return "starting";
+  return "recovery";
+}
+
+export type SetupStepId = "provider" | "start" | "ready";
+
+export type SetupStepState =
+  | "done"
+  | "current"
+  | "upcoming"
+  | "optional"
+  | "failed";
+
+export interface SetupStep {
+  id: SetupStepId;
+  label: string;
+  state: SetupStepState;
+}
+
+export interface SetupProgress {
+  stage: SetupStage;
+  /** Visible step header, e.g. "Step 2 of 3 · Start" or "Recovery". */
+  caption: string;
+  /** 1-based index of the emphasised node (current or failed). */
+  step: number;
+  total: number;
+  steps: SetupStep[];
+}
+
+const STEP_LABELS: Record<SetupStepId, string> = {
+  provider: "Provider",
+  start: "Start",
+  ready: "Ready",
+};
+
+/**
+ * Build the three-node rail. Rules, all derived:
+ *
+ * - Provider is `done` once the metadata-only status says configured, `failed`
+ *   when the failure is specifically lost model access, `current` while the
+ *   first status read is still running, and `optional` otherwise — Hosted
+ *   never needs it, so it is never a hard prerequisite.
+ * - Start is `current` for checking/ready/starting and `failed` in recovery.
+ * - Ready is the destination. Rust closes this window on a successful start,
+ *   so this node can never be marked current here; it stays `upcoming`.
+ */
+export function setupProgress(
+  view: SetupView,
+  provider: ProviderStatus,
+): SetupProgress {
+  const stage = stageFor(view);
+  const modelAccessFailed =
+    view.kind === "status" && view.status === "model_access_unavailable";
+
+  const providerState: SetupStepState =
+    provider.kind === "configured"
+      ? "done"
+      : modelAccessFailed
+        ? "failed"
+        : stage === "checking"
+          ? "current"
+          : "optional";
+
+  const startState: SetupStepState =
+    stage === "recovery"
+      ? "failed"
+      : stage === "checking"
+        ? "upcoming"
+        : "current";
+
+  const steps: SetupStep[] = [
+    { id: "provider", label: STEP_LABELS.provider, state: providerState },
+    { id: "start", label: STEP_LABELS.start, state: startState },
+    { id: "ready", label: STEP_LABELS.ready, state: "upcoming" },
+  ];
+
+  const emphasised = steps.findIndex(
+    (step) => step.state === "current" || step.state === "failed",
+  );
+  const index = emphasised === -1 ? 0 : emphasised;
+  const caption =
+    stage === "recovery"
+      ? "Recovery"
+      : `Step ${index + 1} of ${steps.length} · ${steps[index].label}`;
+
+  return {
+    stage,
+    caption,
+    step: index + 1,
+    total: steps.length,
+    steps,
+  };
+}
+
+/**
+ * Progressive disclosure for the credential card. It is shown exactly where
+ * the setup contract still offers a path that credentials can fix — the same
+ * states that offer Hosted, which is derived from `actionsFor` so the two can
+ * never drift. A calm starting state, a bad-package failure, a busy runtime,
+ * and an unverified transport all hide it: there is nothing to type there.
+ */
+export function providerIsRelevant(view: SetupView): boolean {
+  return view.kind === "status" && actionsFor(view).includes("use_hosted");
+}
+
+// ---------------------------------------------------------------------------
+// Focus
+// ---------------------------------------------------------------------------
+
+/** The slice of `document.activeElement` the guard needs. */
+export interface ActiveElementLike {
+  tagName?: string;
+  isContentEditable?: boolean;
+}
+
+/** The slice of an element the focus helper needs. */
+export interface FocusableLike {
+  focus?: (options?: { preventScroll?: boolean }) => void;
+}
+
+/**
+ * Never move focus out of a field the user is typing in. This is the guard
+ * that makes heading-on-entry focus management safe while a key or model is
+ * being entered; it is pure so the rule is testable without a DOM.
+ */
+export function shouldMoveFocus(
+  active: ActiveElementLike | null | undefined,
+): boolean {
+  if (!active) return true;
+  if (active.isContentEditable === true) return false;
+  const tag = (active.tagName ?? "").toUpperCase();
+  return tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA";
+}
+
+/**
+ * Where focus belongs on entering a state: the primary action in recovery
+ * (so the fix is one keystroke away), the heading everywhere else (so the new
+ * status is read from the top). `unverified` is recovery: Retry is primary.
+ */
+export function focusPlanFor(view: SetupView): "heading" | "primary" {
+  return stageFor(view) === "recovery" ? "primary" : "heading";
 }
 
 /** A backgrounded window must not burn status reads; the deadline still runs. */
@@ -370,6 +545,17 @@ const SERVICE_LABELS: Record<ProviderService, string> = {
   custom: "Custom (OpenAI-compatible)",
 };
 
+/**
+ * Short state word for the credential card. Fixed strings, never derived from
+ * a payload — an unreadable status still only ever says "Unavailable".
+ */
+const PROVIDER_PILL: Record<ProviderStatus["kind"], string> = {
+  checking: "Checking",
+  empty: "Not configured",
+  configured: "Configured",
+  unavailable: "Unavailable",
+};
+
 /** Fixed, key-free copy. The only dynamic pieces are service/model strings. */
 export function providerCopy(status: ProviderStatus): string {
   if (status.kind === "checking") {
@@ -459,6 +645,12 @@ export default function Setup(props: SetupProps) {
   const providerGeneration = useRef(0);
   /** Mirrors `pending` for async code that must not wait for a render. */
   const pendingRef = useRef<SetupAction | null>(null);
+
+  /** Focus targets: the heading and whichever action is this state's primary. */
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const primaryRef = useRef<HTMLButtonElement | null>(null);
+  /** The last state focus was considered for; guards repeated effect runs. */
+  const focusedState = useRef<string | null>(null);
 
   useEffect(() => {
     alive.current = true;
@@ -772,146 +964,217 @@ export default function Setup(props: SetupProps) {
     };
   }, [view, pollIntervalMs, maxStartingPolls, startingDeadlineMs]);
 
+  const stage = stageFor(view);
+  const progress = setupProgress(view, providerStatus);
+
+  // Focus follows state entry, never the user's typing. Opening the window
+  // leaves focus alone (the first run of this effect only records the state),
+  // a field with focus blocks the move, and recovery lands on the primary
+  // action because Retry is the fix. This runs after the render that installed
+  // the new refs, so the target already exists.
+  useEffect(() => {
+    const key = stateKey(view);
+    if (focusedState.current === key) return;
+    const first = focusedState.current === null;
+    focusedState.current = key;
+    if (first) return;
+    if (typeof document === "undefined") return;
+    if (
+      !shouldMoveFocus(
+        document.activeElement as ActiveElementLike | null | undefined,
+      )
+    ) {
+      return;
+    }
+    const plan = focusPlanFor(view);
+    const target: FocusableLike | null | undefined =
+      plan === "primary"
+        ? (primaryRef.current ?? headingRef.current)
+        : headingRef.current;
+    target?.focus?.({ preventScroll: true });
+  }, [view]);
+
   const copy = setupCopy(view);
   const actions = actionsFor(view);
   const failed = copy.tone === "error";
-  const noteId = copy.note ? "setup-note" : undefined;
+  // Hosted is the only action that points at the caveat; the slot always
+  // exists, so the reference resolves in every state that offers Hosted.
+  const noteId = "setup-note";
 
   return (
     <main className="setup" aria-labelledby="setup-title">
-      <section className="setup-card">
+      <section
+        className="setup-card"
+        data-setup-stage={stage}
+        data-setup-step={progress.step}
+      >
         <p className="setup-eyebrow">Kelp</p>
-        <h1 className="setup-title" id="setup-title">
+        <h1 className="setup-title" id="setup-title" ref={headingRef} tabIndex={-1}>
           {copy.heading}
         </h1>
-        <p
-          className={`setup-live setup-live--${copy.tone}`}
-          role={failed ? "alert" : "status"}
-          aria-live={failed ? "assertive" : "polite"}
-          aria-atomic="true"
-          data-setup-state={stateKey(view)}
-        >
-          {copy.live}
-        </p>
+        <div className="setup-progress">
+          <p className="setup-caption" data-setup-caption={stage}>
+            {progress.caption}
+          </p>
+          {/* The caption carries the same information in text; the rail is the
+              visual companion, so it stays out of the accessibility tree. */}
+          <ol className="setup-steps" aria-hidden="true">
+            {progress.steps.map((step) => (
+              <li
+                key={step.id}
+                className={`setup-step setup-step--${step.state}`}
+                data-step={step.id}
+                data-step-state={step.state}
+              >
+                <span className="setup-step-mark" />
+                <span className="setup-step-label">{step.label}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+        <div className="setup-status">
+          {stage === "starting" ? (
+            <span className="setup-spinner" aria-hidden="true" />
+          ) : null}
+          <p
+            className={`setup-live setup-live--${copy.tone}`}
+            role={failed ? "alert" : "status"}
+            aria-live={failed ? "assertive" : "polite"}
+            aria-atomic="true"
+            data-setup-state={stateKey(view)}
+          >
+            {copy.live}
+          </p>
+        </div>
         <p className="setup-detail">{copy.detail}</p>
         <div className="setup-actions">
-          {actions.map((action) => (
-            <button
-              key={action}
-              type="button"
-              className={`setup-button setup-button--${variantFor(action)}`}
-              // Quit stays operable while another action is in flight (the
-              // native window controls always remain); everything else is
-              // disabled until the owning action settles.
-              disabled={
-                action === "quit" ? pending === "quit" : pending !== null
-              }
-              aria-busy={pending === action || undefined}
-              aria-describedby={action === "use_hosted" ? noteId : undefined}
-              onClick={() => {
-                void run(action);
-              }}
-            >
-              {labelFor(action, view)}
-            </button>
-          ))}
+          {actions.map((action) => {
+            const variant = variantFor(action);
+            return (
+              <button
+                key={action}
+                type="button"
+                className={`setup-button setup-button--${variant}`}
+                ref={variant === "primary" ? primaryRef : undefined}
+                // Quit stays operable while another action is in flight (the
+                // native window controls always remain); everything else is
+                // disabled until the owning action settles.
+                disabled={
+                  action === "quit" ? pending === "quit" : pending !== null
+                }
+                aria-busy={pending === action || undefined}
+                aria-describedby={action === "use_hosted" ? noteId : undefined}
+                onClick={() => {
+                  void run(action);
+                }}
+              >
+                {labelFor(action, view)}
+              </button>
+            );
+          })}
         </div>
-        {copy.note ? (
-          <p className="setup-note" id="setup-note">
-            {copy.note}
-          </p>
-        ) : null}
+        {/* The slot is always present so a state that has a caveat and one
+            that does not share the same card height. */}
+        <div className="setup-note-slot" id={noteId}>
+          {copy.note ? <p className="setup-note">{copy.note}</p> : null}
+        </div>
       </section>
 
-      <section
-        className="provider-card"
-        aria-labelledby="provider-title"
-        data-provider-state={providerStatus.kind}
-      >
-        <h2 className="provider-title" id="provider-title">
-          Provider credentials
-        </h2>
-        <p className="provider-summary">{providerCopy(providerStatus)}</p>
-        <div className="provider-fields">
-          <label className="provider-field">
-            <span>Service</span>
-            <select
-              data-provider-field="service"
-              value={providerService}
-              onChange={(event) =>
-                setProviderService(event.target.value as ProviderService)
-              }
-            >
-              {PROVIDER_SERVICES.map((service) => (
-                <option key={service} value={service}>
-                  {SERVICE_LABELS[service]}
-                </option>
-              ))}
-            </select>
-          </label>
-          {providerService === "custom" ? (
+      {providerIsRelevant(view) ? (
+        <section
+          className="provider-card"
+          aria-labelledby="provider-title"
+          data-provider-state={providerStatus.kind}
+        >
+          <div className="provider-heading">
+            <h2 className="provider-title" id="provider-title">
+              Provider credentials
+            </h2>
+            <span className="provider-pill">{PROVIDER_PILL[providerStatus.kind]}</span>
+          </div>
+          <p className="provider-summary">{providerCopy(providerStatus)}</p>
+          <div className="provider-fields">
             <label className="provider-field">
-              <span>Base URL</span>
+              <span>Service</span>
+              <select
+                data-provider-field="service"
+                value={providerService}
+                onChange={(event) =>
+                  setProviderService(event.target.value as ProviderService)
+                }
+              >
+                {PROVIDER_SERVICES.map((service) => (
+                  <option key={service} value={service}>
+                    {SERVICE_LABELS[service]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {providerService === "custom" ? (
+              <label className="provider-field">
+                <span>Base URL</span>
+                <input
+                  data-provider-field="base-url"
+                  type="url"
+                  value={customUrl}
+                  onChange={(event) => setCustomUrl(event.target.value)}
+                  autoComplete="off"
+                />
+              </label>
+            ) : null}
+            <label className="provider-field">
+              <span>Model</span>
               <input
-                data-provider-field="base-url"
-                type="url"
-                value={customUrl}
-                onChange={(event) => setCustomUrl(event.target.value)}
+                data-provider-field="model"
+                type="text"
+                value={model}
+                onChange={(event) => setModel(event.target.value)}
                 autoComplete="off"
               />
             </label>
-          ) : null}
-          <label className="provider-field">
-            <span>Model</span>
-            <input
-              data-provider-field="model"
-              type="text"
-              value={model}
-              onChange={(event) => setModel(event.target.value)}
-              autoComplete="off"
-            />
-          </label>
-          <label className="provider-field">
-            <span>API key</span>
-            <input
-              data-provider-field="key"
-              type="password"
-              value={key}
-              onChange={(event) => setKey(event.target.value)}
-              autoComplete="off"
-            />
-          </label>
-        </div>
-        <div className="provider-actions">
-          <button
-            type="button"
-            className="provider-button"
-            disabled={providerBusy || pending !== null}
-            aria-busy={providerBusy || undefined}
-            onClick={() => {
-              void saveProvider();
-            }}
-          >
-            Save
-          </button>
-          {providerStatus.kind === "configured" ? (
+            <label className="provider-field">
+              <span>API key</span>
+              <input
+                data-provider-field="key"
+                type="password"
+                value={key}
+                onChange={(event) => setKey(event.target.value)}
+                autoComplete="off"
+                aria-describedby="provider-key-note"
+              />
+            </label>
+          </div>
+          <div className="provider-actions">
             <button
               type="button"
-              className="provider-button provider-button--quiet"
+              className="provider-button provider-button--primary"
               disabled={providerBusy || pending !== null}
+              aria-busy={providerBusy || undefined}
               onClick={() => {
-                void forgetProvider();
+                void saveProvider();
               }}
             >
-              Forget
+              Save
             </button>
-          ) : null}
-        </div>
-        <p className="provider-note">
-          Keys are write-only: they are never displayed and are cleared after a
-          save.
-        </p>
-      </section>
+            {providerStatus.kind === "configured" ? (
+              <button
+                type="button"
+                className="provider-button provider-button--quiet"
+                disabled={providerBusy || pending !== null}
+                onClick={() => {
+                  void forgetProvider();
+                }}
+              >
+                Forget
+              </button>
+            ) : null}
+          </div>
+          <p className="provider-note" id="provider-key-note">
+            Keys are write-only: they are never displayed and are cleared after a
+            save.
+          </p>
+        </section>
+      ) : null}
     </main>
   );
 }
