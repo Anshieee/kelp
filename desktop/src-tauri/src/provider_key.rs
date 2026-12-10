@@ -12,6 +12,9 @@
 //! * `secret-tool` stdout/stderr are drained in bounded threads. A tool that
 //!   writes more than [`MAX_CAPTURE_BYTES`] cannot block the child or grow
 //!   memory without bound, and no captured byte is ever surfaced in an error.
+//! * Every invocation is bounded by [`DEFAULT_TIMEOUT`]. The child is reaped
+//!   with `kill()` + `wait()` on expiry, so a wedged tool can neither leave a
+//!   zombie nor block a Tauri command thread forever.
 //! * `status()` never touches the keyring. `masked` is a fixed placeholder with
 //!   no key material at all, so the serialized status is safe for the webview.
 //! * Every failure is a fixed string; the raw key is never interpolated.
@@ -25,11 +28,11 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -45,6 +48,15 @@ const MAX_KEY_BYTES: usize = 1024;
 const MAX_MODEL_BYTES: usize = 256;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_CAPTURE_BYTES: usize = 4096;
+
+/// Hard upper bound on one `secret-tool` invocation. A healthy libsecret call
+/// returns in milliseconds; the bound exists so a wedged or suspended keyring
+/// daemon cannot pin a Tauri command thread indefinitely.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Polling granularity while waiting for the child to exit. Small enough that
+/// the timeout is honoured closely, large enough to stay cheap.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Fixed, non-secret hint. It contains no key material of any kind.
 const MASKED_HINT: &str = "****";
@@ -63,6 +75,9 @@ const ERR_KEYRING_UNAVAILABLE: &str = "provider keyring tool unavailable";
 const ERR_KEYRING_STORE: &str = "failed to store provider credential";
 const ERR_KEYRING_LOAD: &str = "failed to read provider credential";
 const ERR_KEYRING_CLEAR: &str = "failed to clear provider credential";
+/// Fixed error for an invocation that exceeded its deadline. It deliberately
+/// mentions neither the captured output nor the argv of the call.
+const ERR_KEYRING_TIMEOUT: &str = "provider keyring tool timed out";
 
 /// The one seam between this store and an OS keyring. Kept small so the unit
 /// tests can exercise all state transitions without a keyring daemon.
@@ -102,17 +117,28 @@ fn capture_bounded<R: Read>(mut reader: R) -> (Vec<u8>, bool) {
     (kept, truncated)
 }
 
+/// Outcome of one bounded wait. `Timeout` and `Failed` both mean the child was
+/// already killed and reaped before this value was produced.
+enum ChildWait {
+    Exited(ExitStatus),
+    Timeout,
+    Failed,
+}
+
 /// `secret-tool` adapter. The executable is fixed to `/usr/bin/secret-tool`
 /// unless a path is injected (tests). A missing binary is a fixed error, never
 /// a panic.
 pub(crate) struct SecretTool {
     executable: PathBuf,
+    /// Per-invocation deadline. Tests inject a short value.
+    timeout: Duration,
 }
 
 impl Default for SecretTool {
     fn default() -> Self {
         Self {
             executable: PathBuf::from(SECRET_TOOL_PATH),
+            timeout: DEFAULT_TIMEOUT,
         }
     }
 }
@@ -120,13 +146,57 @@ impl Default for SecretTool {
 impl SecretTool {
     #[cfg(test)]
     fn with_path(path: PathBuf) -> Self {
-        Self { executable: path }
+        Self {
+            executable: path,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_path_and_timeout(path: PathBuf, timeout: Duration) -> Self {
+        Self {
+            executable: path,
+            timeout,
+        }
+    }
+
+    /// Wait for `child` until `deadline`, then reap it.
+    ///
+    /// `kill()` sends `SIGKILL`, which the child cannot ignore, and `wait()` is
+    /// called unconditionally afterwards so the process is reaped here rather
+    /// than lingering as a zombie under the Tauri process. The dead child closes
+    /// the pipe write ends, so the drain threads in [`Self::invoke`] reach EOF
+    /// and cannot block the caller past the deadline either.
+    fn wait_bounded(&self, child: &mut Child, deadline: Instant) -> ChildWait {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return ChildWait::Exited(status),
+                Ok(None) => {}
+                Err(_) => {
+                    // An unpollable child cannot be trusted to have exited;
+                    // kill and reap it before reporting a fixed error.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return ChildWait::Failed;
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ChildWait::Timeout;
+            }
+            thread::sleep(WAIT_POLL_INTERVAL);
+        }
     }
 
     /// Run one `secret-tool` invocation. `stdin_key` is written to the child's
     /// stdin; it is never added to `args`. `failure` is the fixed error returned
     /// for a nonzero exit or a broken stdin. `missing-binary` has its own fixed
     /// error so callers can distinguish an uninstalled tool from a failed call.
+    ///
+    /// Every path that leaves this function has waited on the child: either it
+    /// exited on its own or it was killed and reaped at the deadline. No caller
+    /// can be left holding a zombie.
     fn invoke(
         &self,
         args: &[&str],
@@ -145,6 +215,7 @@ impl SecretTool {
             .stderr(Stdio::piped());
 
         let mut child = command.spawn().map_err(|_| ERR_KEYRING_UNAVAILABLE)?;
+        let deadline = Instant::now() + self.timeout;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         // Drain concurrently: a tool that writes a lot cannot deadlock on a
@@ -158,34 +229,37 @@ impl SecretTool {
             None => (Vec::new(), false),
         });
 
+        let mut stdin_failed = false;
         if let Some(key) = stdin_key {
-            let written = match child.stdin.take() {
+            stdin_failed = match child.stdin.take() {
                 Some(mut pipe) => {
                     let result = pipe.write_all(key.as_bytes());
                     // Close before waiting so the child observes EOF.
                     drop(pipe);
-                    result
+                    result.is_err()
                 }
-                None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin unavailable")),
+                None => true,
             };
-            if written.is_err() {
-                let _ = child.wait();
-                let _ = out_thread.join();
-                let _ = err_thread.join();
-                return Err(failure);
-            }
         }
 
-        let status = child.wait().map_err(|_| ERR_KEYRING_UNAVAILABLE)?;
+        // Bounded wait. On expiry this kills and reaps the child, which also
+        // closes the pipes so the two drain threads below finish promptly.
+        let outcome = self.wait_bounded(&mut child, deadline);
         let stdout_result = out_thread.join().unwrap_or((Vec::new(), true));
         let _ = err_thread.join();
-        if !status.success() {
+
+        if stdin_failed {
+            return Err(failure);
+        }
+        match outcome {
             // A nonzero exit is always a fixed error for the operation. In
             // particular a `lookup` miss (secret-tool exits 1) fails closed
             // instead of silently pretending the key is absent.
-            return Err(failure);
+            ChildWait::Exited(status) if status.success() => Ok(stdout_result),
+            ChildWait::Exited(_) => Err(failure),
+            ChildWait::Timeout => Err(ERR_KEYRING_TIMEOUT),
+            ChildWait::Failed => Err(ERR_KEYRING_UNAVAILABLE),
         }
-        Ok(stdout_result)
     }
 }
 
@@ -780,12 +854,48 @@ mod tests {
         path
     }
 
-    /// A test-only `secret-tool` script. It records argv, reads the key from
-    /// stdin into an entry file, and can be made to fail with a marker file.
+    /// Install the fake tool's script. The bytes are written by a short-lived
+    /// child `sh`, not by this process: the test binary runs every test on its
+    /// own thread, and a write fd held here can be inherited by a concurrent
+    /// `fork`/`posix_spawn` in another test. A following `exec` of this path
+    /// then fails with `ETXTBSY` ("Text file busy"), which would surface as a
+    /// spurious keyring failure. Writing from a child leaves no write fd in
+    /// this process at all.
+    fn write_script(path: &Path, script: &str) {
+        let mut writer = Command::new("sh")
+            .arg("-c")
+            .arg(r#"cat > "$1""#)
+            .arg("sh")
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn fake tool writer");
+        writer
+            .stdin
+            .take()
+            .expect("writer stdin")
+            .write_all(script.as_bytes())
+            .expect("write fake tool");
+        assert!(
+            writer.wait().expect("wait for fake tool writer").success(),
+            "fake tool writer failed"
+        );
+    }
+
+    /// A test-only `secret-tool` script. It records argv and its own pid, reads
+    /// the key from stdin into an entry file, and can be made to fail with a
+    /// marker file. A `hang` marker containing a number of seconds switches it
+    /// into sleeping mode: it `exec`s `sleep` so the direct child of the caller
+    /// *is* the long-running process, which is what a real wedged tool looks
+    /// like from the outside and what `kill()` must reach.
     fn write_fake_tool(path: &Path) {
         let script = r#"#!/bin/sh
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 printf '%s\n' "$*" > "$DIR/last-argv"
+printf '%s\n' "$$" > "$DIR/pid"
+if [ -f "$DIR/hang" ]; then
+    exec sleep "$(cat "$DIR/hang")"
+fi
 if [ -f "$DIR/fail" ]; then exit 9; fi
 cmd="$1"
 shift
@@ -819,7 +929,7 @@ case "$cmd" in
         ;;
 esac
 "#;
-        fs::write(path, script).expect("write fake tool");
+        write_script(path, script);
         #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake tool");
     }
@@ -917,6 +1027,86 @@ esac
         );
         assert_eq!(ring.load("ollama").expect_err("lookup"), ERR_KEYRING_LOAD);
         assert_eq!(ring.clear("ollama").expect_err("clear"), ERR_KEYRING_CLEAR);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_tool_default_timeout_is_ten_seconds_and_injectable() {
+        assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(SecretTool::default().timeout, DEFAULT_TIMEOUT);
+        assert_eq!(
+            SecretTool::with_path(PathBuf::from(SECRET_TOOL_PATH)).timeout,
+            DEFAULT_TIMEOUT
+        );
+        let injected = SecretTool::with_path_and_timeout(
+            PathBuf::from(SECRET_TOOL_PATH),
+            Duration::from_millis(50),
+        );
+        assert!(injected.timeout < DEFAULT_TIMEOUT);
+    }
+
+    /// A wedged tool must not hold the calling thread past the deadline, must
+    /// be killed and reaped, and must surface only the fixed timeout error.
+    #[test]
+    fn secret_tool_times_out_and_reaps_the_child() {
+        // Small helper: the call must fail with the timeout error and stay
+        // inside the deadline (the fake tool would otherwise sleep for 5s).
+        fn bounded<T>(label: &str, call: impl FnOnce() -> Result<T, String>) -> String {
+            let started = Instant::now();
+            let error = match call() {
+                Ok(_) => panic!("{label} unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            let elapsed = started.elapsed();
+            assert_eq!(error, ERR_KEYRING_TIMEOUT, "{label}");
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "{label} was not bounded by the deadline: {elapsed:?}"
+            );
+            error
+        }
+
+        let dir = temp_dir("timeout");
+        let executable = dir.join("secret-tool");
+        write_fake_tool(&executable);
+        // Five seconds of sleep, killed at a 150ms deadline.
+        fs::write(dir.join("hang"), b"5\n").expect("hang marker");
+        let ring = SecretTool::with_path_and_timeout(executable, Duration::from_millis(150));
+
+        let store_error = bounded("store", || ring.store("openai", TEST_KEY));
+        let load_error = bounded("load", || ring.load("openai").map(|_| ()));
+        let clear_error = bounded("clear", || ring.clear("openai"));
+
+        // The fixed error carries no key, argv, or captured output.
+        for error in [store_error, load_error, clear_error] {
+            assert!(!error.contains(TEST_KEY), "timeout error echoed the key");
+            assert!(!error.contains("--label"), "timeout error echoed argv");
+            assert!(!error.contains("service"), "timeout error echoed argv");
+        }
+
+        // The key only ever travelled on stdin, and the sleeping tool never
+        // consumed it into an entry file.
+        let argv = fs::read_to_string(dir.join("last-argv")).expect("recorded argv");
+        assert!(!argv.contains(TEST_KEY), "key leaked into argv");
+        assert!(
+            !dir.join("entry-openai").exists(),
+            "timed-out store must not leave an entry"
+        );
+
+        // Reaping evidence: `kill -0` succeeds for a live process *and* for a
+        // zombie, so a failure proves the child was waited on, not leaked.
+        let pid = fs::read_to_string(dir.join("pid")).expect("recorded pid");
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "fake tool recorded no pid");
+        let probe = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid} 2>/dev/null"))
+            .status()
+            .expect("kill -0 probe");
+        assert!(
+            !probe.success(),
+            "timed-out child {pid} still exists (zombie or running)"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
