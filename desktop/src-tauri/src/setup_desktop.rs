@@ -47,6 +47,14 @@
 //! created by a `setup_status` read or `Inspect`. The key is never read from the
 //! environment or exposed to the webview.
 //!
+//! The ordinary Local launch hands the supervisor a dedicated private
+//! `local-state` leaf under Tauri's application data directory, never that
+//! shared directory itself. Tauri/WebKitGTK create the shared directory with
+//! the process umask, so on a fresh home it is `0755`, while the supervisor
+//! refuses any state root that is not a private `0700` directory. The leaf
+//! policy (create private, refuse symlinks/non-directories/foreign owners,
+//! narrow an existing wider mode) lives in the private `local_state` module.
+//!
 //! Mutating setup actions (choose, retry, hosted) are serialized by a lease
 //! held through verification and start. `setup_status` is a single atomic load
 //! and never takes the flow mutex. The package resource root is resolved again
@@ -96,6 +104,10 @@ use crate::setup_flow::{SetupAction, SetupFlow, SetupOutcome, SetupStatus};
     target_arch = "x86_64"
 ))]
 mod qualification;
+
+mod local_state;
+
+use local_state::private_local_state_root;
 
 /// What a successful Local decision hands back to the worker.
 ///
@@ -936,6 +948,12 @@ fn begin_activation<T>(state: &SetupDesktop, pending: T) -> Option<T> {
 /// Admit a guarded Local start after verification and the app data path check.
 /// The user key is read only after an explicit `ChooseLocal` consent; all
 /// verification, path, supervisor, guard, and loopback checks stay downstream.
+///
+/// `app_data_dir` is Tauri's shared application data directory. It is never
+/// passed to the supervisor: the launch uses the dedicated private leaf from
+/// `private_local_state_root`, which is created or revalidated before the
+/// configuration is built. That leaf is the only supervisor state root, so the
+/// shared webview directory can never fail the `0700` check.
 #[cfg_attr(
     all(
         feature = "local-qualification",
@@ -952,13 +970,15 @@ pub(crate) fn start_local_session(
     consent: Option<ChooseLocal>,
 ) -> Result<LocalSession, SetupStatus> {
     start_local_session_with(runtime, keys, consent, move |runtime, adapter| {
-        let config = BundledLocalConfig::new(runtime, app_data_dir.to_path_buf()).map_err(
-            |error| match error {
-                RuntimeError::MissingPython | RuntimeError::InvalidPython => error,
-                _ => RuntimeError::InvalidStateDir,
-            },
-        )?;
-        LocalSession::start_bundled(&config, LocalProviderAccess::user_key(adapter.into_access()))
+        let state_dir = private_local_state_root(app_data_dir)?;
+        let config = BundledLocalConfig::new(runtime, state_dir).map_err(|error| match error {
+            RuntimeError::MissingPython | RuntimeError::InvalidPython => error,
+            _ => RuntimeError::InvalidStateDir,
+        })?;
+        LocalSession::start_bundled(
+            &config,
+            LocalProviderAccess::user_key(adapter.into_access()),
+        )
     })
 }
 

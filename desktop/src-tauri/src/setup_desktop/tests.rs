@@ -1799,3 +1799,227 @@ fn bundled_shell_has_no_environment_authority() {
         "bundled run must precede the default selector"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Private Local supervisor state leaf
+// ---------------------------------------------------------------------------
+
+/// Serializes the tests that change the process-wide umask. Each one restores
+/// the previous value through `UmaskGuard`, so the window is a single test body.
+static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+/// Restore the process umask on drop, including on a panic.
+struct UmaskGuard(libc::mode_t);
+
+impl UmaskGuard {
+    fn set(mode: libc::mode_t) -> Self {
+        Self(unsafe { libc::umask(mode) })
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::umask(self.0);
+        }
+    }
+}
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .unwrap_or_else(|error| panic!("metadata for {path:?}: {error}"))
+        .mode()
+        & 0o7777
+}
+
+/// The shared application data directory as Tauri/WebKitGTK leave it on a fresh
+/// home with the default umask.
+fn shared_data_dir(dir: &TempDir, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let data = dir.path().join("ai.kelp.desktop");
+    fs::create_dir(&data).expect("shared app data directory");
+    fs::set_permissions(&data, fs::Permissions::from_mode(mode)).expect("shared directory mode");
+    data
+}
+
+#[test]
+fn local_state_root_is_a_private_leaf_not_the_shared_app_data_dir() {
+    let dir = TempDir::new("private leaf");
+    let data = shared_data_dir(&dir, 0o755);
+
+    let root = private_local_state_root(&data).expect("a fresh leaf under a 0755 parent");
+
+    assert_eq!(root, data.join("local-state"));
+    assert_ne!(
+        root, data,
+        "the shared webview directory is not the state root"
+    );
+    assert_eq!(mode_of(&root), 0o700, "the created leaf must be private");
+    assert_eq!(
+        mode_of(&data),
+        0o755,
+        "the shared directory keeps the mode it already had"
+    );
+}
+
+#[test]
+fn default_umask_shared_parent_creates_a_private_state_leaf() {
+    let _serialized = UMASK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = TempDir::new("default umask");
+    let _umask = UmaskGuard::set(0o022);
+    let data = dir.path().join("ai.kelp.desktop");
+    fs::create_dir(&data).expect("shared app data directory");
+    assert_eq!(
+        mode_of(&data),
+        0o755,
+        "the fixture must reproduce the default-umask shared directory"
+    );
+
+    let root = private_local_state_root(&data).expect("fresh leaf under a default-umask parent");
+
+    assert_eq!(root, data.join("local-state"));
+    assert_eq!(
+        mode_of(&root),
+        0o700,
+        "a default umask must not leave the state leaf readable by others"
+    );
+}
+
+#[test]
+fn existing_public_state_leaf_is_narrowed_to_private() {
+    let dir = TempDir::new("existing leaf");
+    let data = shared_data_dir(&dir, 0o755);
+    let leaf = data.join("local-state");
+    fs::create_dir(&leaf).expect("existing leaf");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).expect("leaf mode");
+    let sentinel = leaf.join("keep.txt");
+    fs::write(&sentinel, b"state").expect("sentinel");
+
+    let root = private_local_state_root(&data).expect("an existing owned directory is narrowed");
+
+    assert_eq!(root, leaf);
+    assert_eq!(mode_of(&root), 0o700, "the leaf must end private");
+    assert_eq!(
+        fs::read(&sentinel).expect("contents preserved"),
+        b"state",
+        "narrowing must not disturb existing contents"
+    );
+    assert_eq!(mode_of(&data), 0o755, "the parent is never modified");
+}
+
+#[test]
+fn symlinked_state_leaf_is_refused() {
+    let dir = TempDir::new("symlink leaf");
+    let data = shared_data_dir(&dir, 0o755);
+    let target = dir.path().join("elsewhere");
+    fs::create_dir(&target).expect("link target");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("target mode");
+    std::os::unix::fs::symlink(&target, data.join("local-state")).expect("leaf symlink");
+
+    assert_eq!(
+        private_local_state_root(&data),
+        Err(RuntimeError::InvalidStateDir),
+        "a symlinked leaf must be a fixed refusal"
+    );
+    assert_eq!(
+        mode_of(&target),
+        0o700,
+        "a refused leaf must not be repaired through the link"
+    );
+}
+
+#[test]
+fn non_directory_state_leaf_is_refused() {
+    let dir = TempDir::new("file leaf");
+    let data = shared_data_dir(&dir, 0o755);
+    let leaf = data.join("local-state");
+    fs::write(&leaf, b"not a directory").expect("leaf file");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o600)).expect("file mode");
+
+    assert_eq!(
+        private_local_state_root(&data),
+        Err(RuntimeError::InvalidStateDir),
+        "a non-directory leaf must be a fixed refusal"
+    );
+    assert_eq!(fs::read(&leaf).expect("still a file"), b"not a directory");
+}
+
+/// A leaf owned by another user must never be adopted or chmodded. Only a root
+/// test process can hand a directory to a foreign uid, so this test skips with
+/// a stated reason elsewhere; the refusal itself is the same fixed error.
+#[test]
+fn foreign_owned_state_leaf_is_refused() {
+    let dir = TempDir::new("foreign leaf");
+    let data = shared_data_dir(&dir, 0o755);
+    let leaf = data.join("local-state");
+    fs::create_dir(&leaf).expect("existing leaf");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).expect("leaf mode");
+
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping foreign-owner case: changing a directory owner requires root");
+        return;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(leaf.as_os_str().as_bytes()).expect("leaf name");
+    assert_eq!(unsafe { libc::chown(name.as_ptr(), 65534, 65534) }, 0);
+
+    assert_eq!(
+        private_local_state_root(&data),
+        Err(RuntimeError::InvalidStateDir),
+        "a foreign-owned leaf must be a fixed refusal"
+    );
+    assert_eq!(
+        mode_of(&leaf),
+        0o755,
+        "a foreign-owned leaf must never be chmodded"
+    );
+}
+
+/// The setup path itself must prepare the private leaf: the launcher is handed
+/// the shared application data directory, and the observable side effect of a
+/// reachable Local start is the private `local-state` leaf. With the shared
+/// directory as the state root the supervisor would refuse it and create
+/// nothing, so this is the regression this fix is pinned against.
+///
+/// The interpreter is absolute but absent, so the supervisor validates the
+/// prepared root and then fails to exec without creating a child. The status is
+/// the same bounded `start_failed` either way; only the prepared root differs.
+#[test]
+fn setup_launcher_prepares_the_private_leaf_before_spawning() {
+    let dir = TempDir::new("setup launcher leaf");
+    let data = shared_data_dir(&dir, 0o755);
+    let keys = configured_setup_keys(&dir);
+
+    let status = start_local_session(
+        data.join("bin/python3.12"),
+        &data,
+        &keys,
+        Some(ChooseLocal::new()),
+    )
+    .err()
+    .expect("an absent interpreter cannot start a Local session");
+    assert_eq!(status, SetupStatus::StartFailed);
+
+    let leaf = data.join("local-state");
+    assert_eq!(
+        mode_of(&leaf),
+        0o700,
+        "the setup path must prepare the private leaf, not the shared directory"
+    );
+    assert_eq!(
+        mode_of(&data),
+        0o755,
+        "the shared webview directory must stay the shared webview directory"
+    );
+    assert!(
+        !data.join("local-runtime-v1").exists(),
+        "no child or runtime state may exist after a refused exec"
+    );
+}
