@@ -329,6 +329,70 @@ def test_late_approval_projection_cannot_hide_a_committed_token(
         ], f"(snapshot seq, text, approval) before/during/after alias install: {trace!r}"
 
 
+def test_approval_resolution_commits_card_and_transcript_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, store, _provider = make_service(tmp_path, [])
+    with store, ChatStore(store.path) as reader:
+        state = make_live_text_state(service)
+        thread_id, message_id = state.thread_id, state.assistant_id
+        turn_id = state.turn["id"]
+        store.create_turn(
+            turn_id=turn_id, thread_id=thread_id, user_message_id=state.user_id,
+            assistant_message_id=message_id, client_turn_id="ct-live", budget={},
+        )
+        card = store.save_approval({
+            "id": "apr_pair", "thread_id": thread_id, "turn_id": turn_id,
+            "status": "pending",
+        })
+        state.blocks.append({"type": "approval", "approval": card})
+        service._handle_kernel_event(state, TokenDelta(text="ready", step=1))
+
+        transition_done = threading.Event()
+        allow_update = threading.Event()
+        original_transition = store.transition_approval
+
+        def pause_after_transition(*args: Any, **kwargs: Any) -> Any:
+            updated = original_transition(*args, **kwargs)
+            transition_done.set()
+            assert allow_update.wait(5), "reader did not release the resolution"
+            return updated
+
+        def resolve() -> tuple[dict[str, Any], bool]:
+            return service._record_resolution(
+                None, card["id"], "expired", executed=False,
+            )
+
+        def observed_pair() -> tuple[str, str]:
+            _, messages, _, _ = reader.snapshot(thread_id)
+            blocks = next(msg["blocks"] for msg in messages if msg["id"] == message_id)
+            block = next(
+                item for item in blocks
+                if item.get("type") == "approval"
+                and item["approval"]["id"] == card["id"]
+            )
+            return block["approval"]["status"], reader.get_approval(card["id"])["status"]
+
+        monkeypatch.setattr(store, "transition_approval", pause_after_transition)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            resolution = workers.submit(resolve)
+            try:
+                assert transition_done.wait(5), "approval transition did not finish"
+                # A second connection must see either the old pair or both
+                # writes. A mismatched pair means the two commits split.
+                during = observed_pair()
+            finally:
+                allow_update.set()
+            updated, applied = resolution.result(timeout=5)
+        after = observed_pair()
+
+        assert (updated["status"], applied) == ("expired", True)
+        assert during in {("pending", "pending"), ("expired", "expired")}, (
+            f"snapshot paired a split commit: {during!r}"
+        )
+        assert after == ("expired", "expired")
+
+
 @pytest.mark.parametrize("entry", ["token", "approval"])
 def test_projection_rejects_nested_write_before_lock_acquisition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str,

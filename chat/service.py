@@ -3048,44 +3048,54 @@ class ChatService:
             else APPROVAL_TRANSITIONS.get(status, ("pending",))
         )
         with self._projection_lock:
-            updated = self.store.transition_approval(
-                approval_id,
-                status,
-                allowed_from=source,
-                decided_at=decided if status in {"approved", "denied", "expired"} else None,
-                consumed_at=decided if status == "consumed" else None,
-                tenant_id=context.tenant_id,
-                skill_execution=skill_execution,
+            # A decision row and its transcript block are one state change, so
+            # the non-skill path commits them together: a snapshot reader must
+            # never pair a resolved approval with a still-pending block. A
+            # skill execution already demands its own outermost transaction.
+            transaction = (
+                self.store.transaction()
+                if skill_execution is None
+                else contextlib.nullcontext()
             )
-            if updated is None:
-                current = (
-                    self.store.get_approval(
-                        approval_id, tenant_id=context.tenant_id
-                    )
-                    or card
+            with transaction:
+                updated = self.store.transition_approval(
+                    approval_id,
+                    status,
+                    allowed_from=source,
+                    decided_at=decided if status in {"approved", "denied", "expired"} else None,
+                    consumed_at=decided if status == "consumed" else None,
+                    tenant_id=context.tenant_id,
+                    skill_execution=skill_execution,
                 )
-                return current, False
+                if updated is None:
+                    current = (
+                        self.store.get_approval(
+                            approval_id, tenant_id=context.tenant_id
+                        )
+                        or card
+                    )
+                    return current, False
 
-            if skill_execution is not None:
-                status = updated["status"]
-                decided = updated["decided_at"]
-                executed = status == "consumed"
-                card = updated
-            tool_status = {
-                "approved": "running",
-                "denied": "blocked",
-                "expired": "expired",
-            }.get(status)
-            message_id = _message_for_card(self.store, card)
-            if message_id:
-                blocks = self._live_blocks.get(message_id)
-                if blocks is not None:
-                    self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status)
-                    self.store.update_message(message_id, blocks=blocks)
-                else:
-                    blocks = self.store.get_blocks(message_id)
-                    if self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status):
+                if skill_execution is not None:
+                    status = updated["status"]
+                    decided = updated["decided_at"]
+                    executed = status == "consumed"
+                    card = updated
+                tool_status = {
+                    "approved": "running",
+                    "denied": "blocked",
+                    "expired": "expired",
+                }.get(status)
+                message_id = _message_for_card(self.store, card)
+                if message_id:
+                    blocks = self._live_blocks.get(message_id)
+                    if blocks is not None:
+                        self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status)
                         self.store.update_message(message_id, blocks=blocks)
+                    else:
+                        blocks = self.store.get_blocks(message_id)
+                        if self._apply_resolution_to_blocks(blocks, approval_id, updated, tool_status):
+                            self.store.update_message(message_id, blocks=blocks)
 
         self._emit(
             updated["thread_id"],
