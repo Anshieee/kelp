@@ -9,6 +9,10 @@
 //!
 //! * The key is passed to `secret-tool` on **stdin**, never in argv, never in an
 //!   error, never logged, and never written to disk.
+//! * `store`, `lookup`, and `clear` all carry the same even attribute list from
+//!   [`keyring_attributes`] (`application`=`kelp`, `service`=`<id>`,
+//!   `account`=`api-key`). `secret-tool` requires attribute/value pairs and exits
+//!   2 on an odd token count, so the list is built in exactly one place.
 //! * `secret-tool` stdout/stderr are drained in bounded threads. A tool that
 //!   writes more than [`MAX_CAPTURE_BYTES`] cannot block the child or grow
 //!   memory without bound, and no captured byte is ever surfaced in an error.
@@ -263,17 +267,64 @@ impl SecretTool {
     }
 }
 
+/// Number of attribute/value pairs that identify one keyring entry. The token
+/// list below is always twice this, so it can never be odd.
+const KEYRING_ATTRIBUTE_PAIRS: usize = 3;
+
+/// The label option `store` sets for the entry's desktop description. It is not
+/// an attribute: it must precede the attribute list so the pairs stay aligned.
+const STORE_LABEL_ARG: &str = "--label=Kelp";
+
+/// The exact attribute tokens every keyring invocation carries.
+///
+/// `secret-tool` takes a flat `attribute value` sequence and exits 2 with
+/// "must specify attributes and values in pairs" when the count is odd. One
+/// helper feeds `store`, `lookup`, and `clear`, so the three operations cannot
+/// drift into different lists: the (already validated) service id appears
+/// exactly once, as the value of `service`, and no key material is ever a token.
+fn keyring_attributes(service: &str) -> [&str; 2 * KEYRING_ATTRIBUTE_PAIRS] {
+    ["application", "kelp", "service", service, "account", "api-key"]
+}
+
+/// The three `secret-tool` subcommands. The verb and its argv construction live
+/// together so no operation can build a list that bypasses
+/// [`keyring_attributes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyringOp {
+    Store,
+    Lookup,
+    Clear,
+}
+
+impl KeyringOp {
+    fn verb(self) -> &'static str {
+        match self {
+            KeyringOp::Store => "store",
+            KeyringOp::Lookup => "lookup",
+            KeyringOp::Clear => "clear",
+        }
+    }
+
+    /// Exact argv for `service`: the verb, `store`'s label option when
+    /// applicable, then the shared even attribute list.
+    fn argv(self, service: &str) -> Vec<&str> {
+        let attributes = keyring_attributes(service);
+        // One verb, at most one option, plus the attribute tokens.
+        let mut argv = Vec::with_capacity(2 + attributes.len());
+        argv.push(self.verb());
+        if self == KeyringOp::Store {
+            argv.push(STORE_LABEL_ARG);
+        }
+        argv.extend_from_slice(&attributes);
+        argv
+    }
+}
+
 impl Keyring for SecretTool {
+    /// The key travels on stdin only; argv carries the shared attribute list and
+    /// nothing derived from the key.
     fn store(&self, service: &str, key: &str) -> Result<(), String> {
-        let args = [
-            "store",
-            "--label=Kelp",
-            "provider",
-            "service",
-            service,
-            "account",
-            "api-key",
-        ];
+        let args = KeyringOp::Store.argv(service);
         self.invoke(&args, Some(key), ERR_KEYRING_STORE)
             .map(|_| ())
             .map_err(str::to_string)
@@ -285,14 +336,7 @@ impl Keyring for SecretTool {
     /// being reported as `None`, so no caller can mistake a missing keyring
     /// entry for a usable configuration.
     fn load(&self, service: &str) -> Result<Option<String>, String> {
-        let args = [
-            "lookup",
-            "provider",
-            "service",
-            service,
-            "account",
-            "api-key",
-        ];
+        let args = KeyringOp::Lookup.argv(service);
         let (bytes, truncated) = self.invoke(&args, None, ERR_KEYRING_LOAD)?;
         if truncated || bytes.len() > MAX_KEY_BYTES {
             return Err(ERR_KEYRING_LOAD.to_string());
@@ -306,14 +350,7 @@ impl Keyring for SecretTool {
     }
 
     fn clear(&self, service: &str) -> Result<(), String> {
-        let args = [
-            "clear",
-            "provider",
-            "service",
-            service,
-            "account",
-            "api-key",
-        ];
+        let args = KeyringOp::Clear.argv(service);
         self.invoke(&args, None, ERR_KEYRING_CLEAR)
             .map(|_| ())
             .map_err(str::to_string)
@@ -888,6 +925,10 @@ mod tests {
     /// into sleeping mode: it `exec`s `sleep` so the direct child of the caller
     /// *is* the long-running process, which is what a real wedged tool looks
     /// like from the outside and what `kill()` must reach.
+    ///
+    /// Like the installed `/usr/bin/secret-tool`, it rejects an odd attribute
+    /// list with exit code 2 and the real tool's diagnostic. That is the guard
+    /// which keeps a malformed argv from silently passing these tests again.
     fn write_fake_tool(path: &Path) {
         let script = r#"#!/bin/sh
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -899,14 +940,23 @@ fi
 if [ -f "$DIR/fail" ]; then exit 9; fi
 cmd="$1"
 shift
+attributes=0
+previous=""
 service=""
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = "service" ]; then
-        shift
-        service="$1"
+for arg in "$@"; do
+    case "$arg" in
+        --*) continue ;;
+    esac
+    if [ "$previous" = "service" ]; then
+        service="$arg"
     fi
-    shift
+    previous="$arg"
+    attributes=$((attributes + 1))
 done
+if [ $((attributes % 2)) -ne 0 ]; then
+    printf '%s\n' "must specify attributes and values in pairs" >&2
+    exit 2
+fi
 case "$cmd" in
     store)
         cat > "$DIR/entry-$service"
@@ -978,7 +1028,7 @@ esac
         let argv = fs::read_to_string(dir.join("last-argv")).expect("recorded argv");
         assert_eq!(
             argv.trim_end(),
-            "store --label=Kelp provider service openrouter account api-key"
+            "store --label=Kelp application kelp service openrouter account api-key"
         );
         assert!(!argv.contains(TEST_KEY), "key leaked into argv");
         let entry = fs::read_to_string(dir.join("entry-openrouter")).expect("entry file");
@@ -988,10 +1038,117 @@ esac
             ring.load("openrouter").expect("lookup").as_deref(),
             Some(TEST_KEY)
         );
+        assert_eq!(
+            fs::read_to_string(dir.join("last-argv"))
+                .expect("recorded lookup argv")
+                .trim_end(),
+            "lookup application kelp service openrouter account api-key"
+        );
         ring.clear("openrouter").expect("clear");
+        assert_eq!(
+            fs::read_to_string(dir.join("last-argv"))
+                .expect("recorded clear argv")
+                .trim_end(),
+            "clear application kelp service openrouter account api-key"
+        );
         assert!(!dir.join("entry-openrouter").exists(), "entry not cleared");
         // A lookup miss is a nonzero exit and maps to the fixed error.
         assert_eq!(ring.load("openrouter").expect_err("lookup miss"), ERR_KEYRING_LOAD);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pure helper must yield a flat, even, exactly-paired list for every
+    /// operation: an odd list is what real `secret-tool` rejects with exit 2
+    /// ("must specify attributes and values in pairs").
+    #[test]
+    fn keyring_attributes_are_even_and_exactly_paired_for_every_operation() {
+        const SERVICE: &str = "openrouter";
+
+        let attributes = keyring_attributes(SERVICE);
+        assert_eq!(attributes.len(), 2 * KEYRING_ATTRIBUTE_PAIRS);
+        assert_eq!(attributes.len() % 2, 0, "attribute list must be even");
+        let pairs: Vec<(&str, &str)> = attributes.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("application", "kelp"),
+                ("service", SERVICE),
+                ("account", "api-key"),
+            ]
+        );
+
+        for op in [KeyringOp::Store, KeyringOp::Lookup, KeyringOp::Clear] {
+            let argv = op.argv(SERVICE);
+            // Everything after the verb (plus `store`'s label option) is the
+            // attribute segment, and it must be the helper's exact output.
+            let attribute_start = if op == KeyringOp::Store {
+                assert_eq!(argv[1], STORE_LABEL_ARG);
+                2
+            } else {
+                1
+            };
+            assert_eq!(argv[0], op.verb());
+            assert_eq!(&argv[attribute_start..], &attributes[..], "{op:?}");
+            let segment = &argv[attribute_start..];
+            assert_eq!(segment.len() % 2, 0, "{op:?} attribute list must be even");
+            for pair in segment.chunks_exact(2) {
+                assert!(!pair[0].is_empty() && !pair[1].is_empty(), "{op:?} empty attribute");
+            }
+            // The service id appears exactly once, and only as a value.
+            assert_eq!(
+                segment.iter().filter(|token| **token == SERVICE).count(),
+                1,
+                "{op:?} must name the service exactly once"
+            );
+            assert_eq!(
+                segment
+                    .chunks_exact(2)
+                    .filter(|pair| pair[0] == "service")
+                    .count(),
+                1,
+                "{op:?} must have exactly one service attribute"
+            );
+            // No key material in argv, and no stray `provider` token from the
+            // old malformed list.
+            assert!(
+                argv.iter().all(|token| !token.contains(TEST_KEY)),
+                "{op:?} leaked the key into argv"
+            );
+            assert!(!argv.contains(&"provider"), "{op:?} kept the stray token");
+        }
+    }
+
+    /// The fake tool must fail loudly on an odd attribute list, exactly like the
+    /// installed `/usr/bin/secret-tool`, so the malformed argv cannot come back
+    /// without turning this suite red.
+    #[test]
+    fn fake_tool_rejects_an_odd_attribute_list() {
+        let dir = temp_dir("odd-attributes");
+        let executable = dir.join("secret-tool");
+        write_fake_tool(&executable);
+
+        let ok = Command::new(&executable)
+            .args(["lookup", "application", "kelp", "service", "openai", "account", "api-key"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run fake tool with even attributes");
+        assert_eq!(ok.status.code(), Some(1), "even list must reach the lookup miss");
+
+        // The pre-fix `provider service <service> account api-key` shape.
+        let odd = Command::new(&executable)
+            .args(["lookup", "provider", "service", "openai", "account", "api-key"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run fake tool with odd attributes");
+        assert_eq!(odd.status.code(), Some(2), "odd list must be rejected");
+        assert!(
+            String::from_utf8_lossy(&odd.stderr).contains("must specify attributes and values in pairs"),
+            "fake tool must report real secret-tool's diagnostic"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
