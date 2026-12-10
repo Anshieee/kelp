@@ -167,6 +167,88 @@ fn desktop_commands_are_refused_from_the_setup_window() {
     }
 }
 
+/// The setup window is where the user saves the Local provider credential in
+/// the OS keyring, so exactly the three provider-key commands are admitted from
+/// that origin and refused from every other origin. They are not app commands:
+/// the bundled app handler set does not register them at all.
+#[test]
+fn provider_key_commands_are_dispatched_only_to_the_setup_window() {
+    for command in [
+        "provider_key_status",
+        "provider_key_save",
+        "provider_key_forget",
+    ] {
+        assert_eq!(
+            route_command(command, SETUP_LABEL),
+            Route::Setup,
+            "{command} must be available to the setup window"
+        );
+        for origin in ["main", "pet", "overlay"] {
+            assert_eq!(
+                route_command(command, origin),
+                Route::Deny,
+                "{command} must be refused from {origin}"
+            );
+        }
+    }
+
+    // The allow list is exact: no other provider-shaped name is admitted from
+    // the setup window, so this is not a blanket non-setup allow.
+    for command in [
+        "provider_key",
+        "provider_keys",
+        "provider_key_delete",
+        "provider_key_save_extra",
+        "provider_key_status_extra",
+    ] {
+        assert_eq!(route_command(command, SETUP_LABEL), Route::Deny);
+        assert_eq!(route_command(command, "main"), Route::App);
+    }
+}
+
+/// The provider commands must be registered on the setup handler set and must
+/// not appear in the app handler set. Routing alone is not enough: an
+/// unregistered command is denied by Tauri after the route says `Setup`.
+#[test]
+fn the_setup_handler_set_registers_exactly_the_provider_key_commands() {
+    let source = include_str!("../setup_desktop.rs");
+    let setup_block = handler_block(source, "let setup_invokes:", "];");
+    let app_block = handler_block(source, "let app_invokes:", "];");
+
+    for command in SETUP_PROVIDER_COMMANDS {
+        assert!(
+            setup_block.contains(command),
+            "{command} must be registered on the setup handler set"
+        );
+    }
+    assert_eq!(
+        setup_block
+            .matches("crate::provider_key::provider_key_")
+            .count(),
+        3,
+        "the setup handler set admits exactly the three provider-key commands"
+    );
+    assert!(
+        !app_block.contains("provider_key"),
+        "provider-key commands must stay unregistered for main/pet/overlay"
+    );
+    assert_eq!(
+        SETUP_PROVIDER_COMMANDS,
+        [
+            "provider_key_status",
+            "provider_key_save",
+            "provider_key_forget"
+        ],
+        "the setup allow list is exact and ordered"
+    );
+}
+
+fn handler_block<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    let start = source.find(start).expect("handler set start");
+    let end = source[start..].find(end).expect("handler set end") + start;
+    &source[start..end]
+}
+
 #[test]
 fn unknown_commands_are_denied_in_setup_and_fall_through_otherwise() {
     assert_eq!(route_command("not_a_command", SETUP_LABEL), Route::Deny);
@@ -1392,6 +1474,260 @@ fn setup_flow_returns_hosted_only_after_a_successful_verification() {
         !dir.path().join("config/local-setup.json").exists(),
         "one-launch Hosted must not write a setup marker"
     );
+}
+
+/// Helpers for the retained-consent tests.
+///
+/// They drive `SetupDesktop::decide_with` with an injected package verifier and
+/// the real `start_local_session_with` admission seam, so the fake launcher
+/// proves whether admission was reached without a package tree or a child
+/// process.
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn consent_state(dir: &TempDir) -> SetupDesktop {
+    let state = SetupDesktop::new(Box::new(|| None), Vec::new(), true);
+    state.apply_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("data")),
+    );
+    state.set_provider_keys_for_test(configured_setup_keys(dir));
+    state
+}
+
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn decide_through_admission(
+    state: &SetupDesktop,
+    action: SetupAction,
+    observed_consent: &Rc<Cell<Option<bool>>>,
+    spawns: &Rc<Cell<usize>>,
+    fail_launch: bool,
+) -> SetupOutcome<()> {
+    let observed_consent = Rc::clone(observed_consent);
+    let spawns = Rc::clone(spawns);
+    state.decide_with(
+        action,
+        |_| Ok(PathBuf::from("/verified/bin/python3.12")),
+        move |runtime, _data, keys, consent| {
+            observed_consent.set(Some(consent.is_some()));
+            start_local_session_with(runtime, keys, consent, move |_, _: UserKeyAdapter| {
+                spawns.set(spawns.get() + 1);
+                if fail_launch {
+                    Err(RuntimeError::SidecarStart)
+                } else {
+                    Ok(())
+                }
+            })
+        },
+    )
+}
+
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn status_of(outcome: SetupOutcome<()>) -> SetupStatus {
+    match outcome {
+        SetupOutcome::Status(status) => status,
+        SetupOutcome::Local(_) => panic!("expected a bounded status, got a Local session"),
+        SetupOutcome::Hosted => panic!("expected a bounded status, got Hosted"),
+    }
+}
+
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn describe(outcome: &SetupOutcome<()>) -> String {
+    match outcome {
+        SetupOutcome::Status(status) => format!("status {status:?}"),
+        SetupOutcome::Local(_) => "a Local session".to_owned(),
+        SetupOutcome::Hosted => "Hosted".to_owned(),
+    }
+}
+
+/// An explicit Local choice that fails must still be retryable without a second
+/// explicit choice: `Retry` reuses the retained consent, so admission reaches
+/// the launcher instead of denying with `model_access_unavailable`.
+#[test]
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn retry_after_a_local_intent_failure_carries_consent_into_admission() {
+    let dir = TempDir::new("retry local consent");
+    let state = consent_state(&dir);
+    let observed = Rc::new(Cell::new(None));
+    let spawns = Rc::new(Cell::new(0));
+
+    // The explicit Local choice admits exactly one (fake) spawn and then fails,
+    // so no marker is written and the surface offers Retry.
+    let outcome =
+        decide_through_admission(&state, SetupAction::ChooseLocal, &observed, &spawns, true);
+    assert_eq!(
+        observed.get(),
+        Some(true),
+        "an explicit ChooseLocal must carry consent"
+    );
+    assert_eq!(
+        spawns.get(),
+        1,
+        "the admitted choice attempts exactly one spawn"
+    );
+    assert_eq!(status_of(outcome), SetupStatus::StartFailed);
+    assert!(
+        !dir.path().join("config/local-setup.json").exists(),
+        "a failed start must not write the remembered marker"
+    );
+    assert!(
+        state.local_choice_retained(),
+        "the explicit Local choice must survive the failed start"
+    );
+
+    // Retry reuses that retained choice. Without it the admission authority
+    // refuses with model_access_unavailable before the launcher and spawns
+    // nothing.
+    let outcome = decide_through_admission(&state, SetupAction::Retry, &observed, &spawns, true);
+    assert_eq!(
+        observed.get(),
+        Some(true),
+        "Retry after a Local intent must reuse the explicit consent"
+    );
+    assert_eq!(
+        spawns.get(),
+        2,
+        "Retry must reach admission rather than deny with model_access_unavailable"
+    );
+    assert_eq!(status_of(outcome), SetupStatus::StartFailed);
+}
+
+/// Hosted and Quit both drop the retained Local choice. A later Retry still
+/// re-runs the pending flow intent, but with no consent, so admission refuses
+/// before any spawn.
+#[test]
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn retry_after_hosted_or_quit_has_no_local_consent() {
+    // Hosted explicitly replaces the pending Local intent.
+    let dir = TempDir::new("hosted drops consent");
+    let state = consent_state(&dir);
+    let observed = Rc::new(Cell::new(None));
+    let spawns = Rc::new(Cell::new(0));
+    let outcome =
+        decide_through_admission(&state, SetupAction::ChooseLocal, &observed, &spawns, true);
+    assert_eq!(status_of(outcome), SetupStatus::StartFailed);
+    assert!(state.local_choice_retained());
+
+    let hosted = state.decide_with(
+        SetupAction::UseHosted,
+        |_| Ok(PathBuf::from("/verified/bin/python3.12")),
+        |_, _, _, _| -> Result<(), SetupStatus> { panic!("Hosted must not launch Local") },
+    );
+    assert_eq!(describe(&hosted), "Hosted");
+    assert!(
+        !state.local_choice_retained(),
+        "an explicit Hosted choice must drop the retained Local choice"
+    );
+
+    let outcome = decide_through_admission(&state, SetupAction::Retry, &observed, &spawns, true);
+    assert_eq!(
+        observed.get(),
+        Some(false),
+        "Retry after Hosted must not invent consent"
+    );
+    assert_eq!(
+        spawns.get(),
+        1,
+        "no second spawn may happen without consent"
+    );
+    assert_eq!(
+        status_of(outcome),
+        SetupStatus::ModelAccessUnavailable,
+        "admission must refuse the consentless retry"
+    );
+
+    // Quit is terminal and also drops it.
+    let dir = TempDir::new("quit drops consent");
+    let state = consent_state(&dir);
+    let observed = Rc::new(Cell::new(None));
+    let spawns = Rc::new(Cell::new(0));
+    let outcome =
+        decide_through_admission(&state, SetupAction::ChooseLocal, &observed, &spawns, true);
+    assert_eq!(status_of(outcome), SetupStatus::StartFailed);
+    assert!(state.local_choice_retained());
+    assert!(state.commit_quit());
+
+    assert!(
+        !state.local_choice_retained(),
+        "a committed Quit must drop the retained Local choice"
+    );
+    let outcome = decide_through_admission(&state, SetupAction::Retry, &observed, &spawns, true);
+    assert_eq!(
+        observed.get(),
+        Some(false),
+        "Retry after Quit must not invent consent"
+    );
+    assert_eq!(spawns.get(), 1, "no spawn may happen after Quit");
+    assert_eq!(status_of(outcome), SetupStatus::ModelAccessUnavailable);
+}
+
+/// Status reads and a fresh Inspect never create consent: only an explicit
+/// `ChooseLocal` can, and nothing here may reach a launcher.
+#[test]
+#[cfg(not(all(
+    feature = "local-qualification",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+fn status_and_inspect_never_grant_local_consent() {
+    let dir = TempDir::new("inspect no consent");
+    let state = consent_state(&dir);
+    assert!(!state.local_choice_retained());
+    assert_eq!(
+        state.status(),
+        SetupStatus::Starting,
+        "the status command is a pure atomic read"
+    );
+    assert!(!state.local_choice_retained());
+
+    // A fresh Inspect opens the store, finds no marker, and offers the
+    // first-run choice without inventing consent.
+    let inspected = state.decide_with(
+        SetupAction::Inspect,
+        |_| Ok(PathBuf::from("/verified/bin/python3.12")),
+        |_, _, _, _| -> Result<(), SetupStatus> { panic!("Inspect must not launch Local") },
+    );
+    assert_eq!(describe(&inspected), "status Choose");
+    assert!(
+        !state.local_choice_retained(),
+        "Inspect must never create consent"
+    );
+
+    // A Retry with nothing failed and nothing chosen is still the first-run
+    // choice: no launcher runs and no consent exists.
+    let observed = Rc::new(Cell::new(None));
+    let spawns = Rc::new(Cell::new(0));
+    let outcome = decide_through_admission(&state, SetupAction::Retry, &observed, &spawns, true);
+    assert_eq!(status_of(outcome), SetupStatus::Choose);
+    assert_eq!(
+        observed.get(),
+        None,
+        "a first-run Retry must not reach the admission seam"
+    );
+    assert_eq!(spawns.get(), 0);
+    assert!(!state.local_choice_retained());
 }
 
 /// Structural guard: the bundled shell must not read the backend selector, the

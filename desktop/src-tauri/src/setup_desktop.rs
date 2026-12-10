@@ -9,8 +9,11 @@
 //!   then always opens one dedicated `setup` window. A bad package opens the
 //!   same window and reports `runtime_invalid`; it never starts a backend.
 //! * The setup window owns no chat bridge, pet, overlay, global shortcut, or
-//!   pointer poll. App commands are refused from it at the invoke boundary,
-//!   and setup commands are refused from every other window.
+//!   pointer poll. App commands are refused from it at the invoke boundary, and
+//!   setup commands are refused from every other window. The provider-key
+//!   commands (`provider_key_status`, `provider_key_save`,
+//!   `provider_key_forget`) are the only non-`setup_` commands the setup
+//!   webview may invoke; they are refused from main/pet/overlay.
 //! * Main/pet/overlay are created from the original Tauri window configs,
 //!   hidden, and shown only after every window and shared effect is installed.
 //!   The setup window is then destroyed, so a chat transport cannot be swapped
@@ -39,7 +42,9 @@
 //! calls the backend selector or the environment-selected Local configuration,
 //! and it ignores `APPDIR`/`APPIMAGE` when resolving resources. The Rust-owned
 //! Local admission source is the user's OS-keyring credential: an explicit
-//! `ChooseLocal` action is the only consent, and the key is never read from the
+//! `ChooseLocal` action is the only consent, retained across a failed start so
+//! `Retry` reuses it, dropped by `UseHosted` or a committed Quit, and never
+//! created by a `setup_status` read or `Inspect`. The key is never read from the
 //! environment or exposed to the webview.
 //!
 //! Mutating setup actions (choose, retry, hosted) are serialized by a lease
@@ -164,14 +169,32 @@ pub(crate) enum Route {
     Deny,
 }
 
+/// The provider-key commands the setup surface may use.
+///
+/// The setup window owns the first-run provider credential form, so it must be
+/// able to read, save, and forget the keyring-backed credential. This is an
+/// exact allow list: no other non-`setup_` command is admitted from the setup
+/// webview, and these three names are refused from every other origin.
+pub(crate) const SETUP_PROVIDER_COMMANDS: [&str; 3] = [
+    "provider_key_status",
+    "provider_key_save",
+    "provider_key_forget",
+];
+
+fn is_setup_provider_command(command: &str) -> bool {
+    SETUP_PROVIDER_COMMANDS.contains(&command)
+}
+
 /// Route by command name and originating window label.
 ///
-/// `setup_` is dispatched only to the setup window; every other command is
-/// refused from the setup window even during the activation transition. The
-/// setup/app handler sets are disjoint, so this is a dispatch and a denial, not
-/// a second command surface.
+/// `setup_` and the exact [`SETUP_PROVIDER_COMMANDS`] set are dispatched only to
+/// the setup window; every other command is refused from the setup window even
+/// during the activation transition. The setup/app handler sets are disjoint, so
+/// this is a dispatch and a denial, not a second command surface: the provider
+/// commands are registered on the setup handler only and are denied (not
+/// forwarded) from main/pet/overlay.
 pub(crate) fn route_command(command: &str, origin: &str) -> Route {
-    if command.starts_with("setup_") {
+    if command.starts_with("setup_") || is_setup_provider_command(command) {
         if origin == SETUP_LABEL {
             Route::Setup
         } else {
@@ -422,6 +445,17 @@ struct SetupDesktop {
     verified_initial: bool,
     can_inspect: AtomicBool,
     gate: ActionGate,
+    /// Retained explicit Local choice for the ordinary bundled admission path.
+    /// Set only by `ChooseLocal`, cleared by `UseHosted` or a committed Quit.
+    /// `Retry` reuses it so a failed Local intent can be retried without a
+    /// second explicit choice; `Inspect` and status reads never create it.
+    /// The private qualification path tracks its own sign-in intent instead.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    local_choice: AtomicBool,
     resolver: ResourceResolver,
     flow: Mutex<Option<SetupFlow>>,
     data_dir: Mutex<Option<PathBuf>>,
@@ -471,6 +505,12 @@ impl SetupDesktop {
             verified_initial,
             can_inspect: AtomicBool::new(false),
             gate: ActionGate::default(),
+            #[cfg(not(all(
+                feature = "local-qualification",
+                target_os = "linux",
+                target_arch = "x86_64"
+            )))]
+            local_choice: AtomicBool::new(false),
             resolver,
             flow: Mutex::new(None),
             data_dir: Mutex::new(None),
@@ -598,6 +638,14 @@ impl SetupDesktop {
                     target_arch = "x86_64"
                 ))]
                 self.qualification.cancel_pending_attempt();
+                // A committed Quit drops the retained Local choice, so nothing
+                // can inherit a consenting intent after the user stopped setup.
+                #[cfg(not(all(
+                    feature = "local-qualification",
+                    target_os = "linux",
+                    target_arch = "x86_64"
+                )))]
+                self.local_choice.store(false, Ordering::Release);
                 return true;
             }
         }
@@ -649,8 +697,9 @@ impl SetupDesktop {
             app.path().app_config_dir().ok(),
             app.path().app_data_dir().ok(),
         );
-        // The bundled shell manages this state too, but registers no key
-        // commands: it is consumed only by the Rust admission authority.
+        // The bundled shell manages this state too. It is the state the setup
+        // window's provider-key commands read and write, and the same handle the
+        // Rust admission authority consults for a Local launch.
         // The private qualification path keeps its original startup sequence.
         #[cfg(not(all(
             feature = "local-qualification",
@@ -689,24 +738,20 @@ impl SetupDesktop {
         }
     }
 
-    /// Run one serialized decision. The flow mutex is held across verification
-    /// and the guarded start; `status()` never takes it. Verification is
-    /// always the first thing the flow does, so a config/data error can never
-    /// mask `runtime_invalid`.
+    /// Verify and run one serialized decision.
+    ///
+    /// The ordinary bundled build delegates to [`Self::decide_with`] so the
+    /// admission inputs are testable. The private qualification opt-in keeps its
+    /// original worker-thread sequence unchanged.
     fn decide(&self, action: SetupAction) -> SetupOutcome<GuardedLocal> {
-        // Resolve once per action: a repaired/replaced package root must be
-        // observed by Retry, not hidden behind a startup-time path.
-        let resource_dir = self.resolve_resource_dir();
-        let data_dir = self.data_dir.lock().ok().and_then(|slot| slot.clone());
-
-        let mut flow_slot = match lock_flow(&self.flow) {
-            Some(slot) => slot,
-            None => return blocked_state_outcome(resource_dir.as_deref()),
-        };
-        let Some(flow) = flow_slot.as_mut() else {
-            drop(flow_slot);
-            return blocked_state_outcome(resource_dir.as_deref());
-        };
+        #[cfg(not(all(
+            feature = "local-qualification",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )))]
+        {
+            self.decide_with(action, verify_runtime_root, start_local_session)
+        }
 
         #[cfg(all(
             feature = "local-qualification",
@@ -714,6 +759,20 @@ impl SetupDesktop {
             target_arch = "x86_64"
         ))]
         {
+            // Resolve once per action: a repaired/replaced package root must be
+            // observed by Retry, not hidden behind a startup-time path.
+            let resource_dir = self.resolve_resource_dir();
+            let data_dir = self.data_dir.lock().ok().and_then(|slot| slot.clone());
+
+            let mut flow_slot = match lock_flow(&self.flow) {
+                Some(slot) => slot,
+                None => return blocked_state_outcome(resource_dir.as_deref()),
+            };
+            let Some(flow) = flow_slot.as_mut() else {
+                drop(flow_slot);
+                return blocked_state_outcome(resource_dir.as_deref());
+            };
+
             let qualification = &self.qualification;
             let phase = &self.phase;
             let gate = &self.gate;
@@ -735,25 +794,110 @@ impl SetupDesktop {
                 |prepared| qualification::arm_attempt(prepared),
             )
         }
-        #[cfg(not(all(
-            feature = "local-qualification",
-            target_os = "linux",
-            target_arch = "x86_64"
-        )))]
-        {
-            // A missing store is not a reason to launch: fail closed before
-            // any keyring read or supervisor spawn.
-            let keys = self.provider_keys();
-            let consent = (action == SetupAction::ChooseLocal).then(ChooseLocal::new);
-            flow.run(
-                action,
-                || verify_runtime_root(resource_dir.as_deref()),
-                move |runtime| {
-                    let data_dir = data_dir.as_deref().ok_or(SetupStatus::StateInvalid)?;
-                    let keys = keys.ok_or(SetupStatus::ModelAccessUnavailable)?;
-                    start_local_session(runtime, data_dir, &keys, consent)
-                },
-            )
+    }
+
+    /// The ordinary bundled decision with an injected package verifier and Local
+    /// launcher.
+    ///
+    /// Production passes [`verify_runtime_root`] and [`start_local_session`];
+    /// tests pass fakes so the exact admission inputs (consent included) are
+    /// observable without an extracted package tree or a child process.
+    ///
+    /// The flow mutex is held across verification and the guarded start;
+    /// `status()` never takes it. Verification is always the first thing the
+    /// flow does, so a config/data error can never mask `runtime_invalid`.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    fn decide_with<T>(
+        &self,
+        action: SetupAction,
+        verify: impl FnOnce(Option<&Path>) -> Result<PathBuf, ()>,
+        launch: impl FnOnce(
+            PathBuf,
+            &Path,
+            &ProviderKeys,
+            Option<ChooseLocal>,
+        ) -> Result<T, SetupStatus>,
+    ) -> SetupOutcome<T> {
+        // Record the user's explicit mode choice before any state is opened: an
+        // explicit Local choice survives a failed start so Retry reuses it,
+        // Hosted drops it, and neither Inspect nor a status read creates it.
+        self.record_mode_choice(action);
+        let consent = self.consent_for(action);
+
+        // Resolve once per action: a repaired/replaced package root must be
+        // observed by Retry, not hidden behind a startup-time path.
+        let resource_dir = self.resolve_resource_dir();
+        let data_dir = self.data_dir.lock().ok().and_then(|slot| slot.clone());
+
+        let mut flow_slot = match lock_flow(&self.flow) {
+            Some(slot) => slot,
+            None => return blocked_state_outcome(resource_dir.as_deref()),
+        };
+        let Some(flow) = flow_slot.as_mut() else {
+            drop(flow_slot);
+            return blocked_state_outcome(resource_dir.as_deref());
+        };
+
+        // A missing store is not a reason to launch: fail closed before any
+        // keyring read or supervisor spawn.
+        let keys = self.provider_keys();
+        flow.run(
+            action,
+            move || verify(resource_dir.as_deref()),
+            move |runtime| {
+                let data_dir = data_dir.as_deref().ok_or(SetupStatus::StateInvalid)?;
+                let keys = keys.ok_or(SetupStatus::ModelAccessUnavailable)?;
+                launch(runtime, data_dir, &keys, consent)
+            },
+        )
+    }
+
+    /// Track the user's explicit mode choice. Only an explicit `ChooseLocal`
+    /// creates the retained Local choice; `UseHosted` drops it. `Inspect`,
+    /// status reads, and an implicit `Retry` are not choices and never create
+    /// it.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    fn record_mode_choice(&self, action: SetupAction) {
+        match action {
+            SetupAction::ChooseLocal => self.local_choice.store(true, Ordering::Release),
+            SetupAction::UseHosted => self.local_choice.store(false, Ordering::Release),
+            SetupAction::Inspect | SetupAction::Retry => {}
+        }
+    }
+
+    /// True while an explicit Local choice is still the pending intent.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    fn local_choice_retained(&self) -> bool {
+        self.local_choice.load(Ordering::Acquire)
+    }
+
+    /// The consent handed to the admission authority for this action.
+    ///
+    /// Only an explicit `ChooseLocal` creates consent; `Retry` reuses the
+    /// retained explicit choice it is retrying. `Inspect` and `UseHosted` never
+    /// produce one.
+    #[cfg(not(all(
+        feature = "local-qualification",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    fn consent_for(&self, action: SetupAction) -> Option<ChooseLocal> {
+        match action {
+            SetupAction::ChooseLocal => Some(ChooseLocal::new()),
+            SetupAction::Retry if self.local_choice_retained() => Some(ChooseLocal::new()),
+            _ => None,
         }
     }
 
@@ -1485,8 +1629,10 @@ fn create_setup_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// The only backend bridge from the recovered setup surface. All five setup
-/// commands are argument-free from the webview; Tauri injects app/state.
+/// The only backend bridge from the recovered setup surface. The five setup
+/// commands are argument-free from the webview; Tauri injects app/state. The
+/// three provider-key commands are registered on this handler too, so the
+/// first-run credential form works in this window and nowhere else.
 #[tauri::command]
 fn setup_status(state: State<'_, SetupDesktop>) -> SetupStatus {
     state.status()
@@ -1632,7 +1778,10 @@ pub(crate) fn run() {
         setup_choose_local,
         setup_retry,
         setup_use_hosted,
-        setup_quit
+        setup_quit,
+        crate::provider_key::provider_key_status,
+        crate::provider_key::provider_key_save,
+        crate::provider_key::provider_key_forget
     ];
 
     let app = match tauri::Builder::default()
@@ -1683,8 +1832,8 @@ pub(crate) fn run() {
                 target_arch = "x86_64"
             )))]
             if let Some(keys) = state.provider_keys() {
-                // Managed state for completeness of the bundled surface; no
-                // provider-key command is registered on this handler set.
+                // The setup window's provider-key commands require this managed
+                // state; the same handle is the worker's admission authority.
                 app.manage(keys);
             }
             create_setup_window(&handle)?;
