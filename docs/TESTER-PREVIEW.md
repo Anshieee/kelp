@@ -7,9 +7,9 @@ as a finished product.
 ## What you get
 
 - `Kelp-x86_64.AppImage`, 173,398,520 bytes, SHA-256
-  `1d2743590e72966215b0205c08bd52a66b7fe28e7ea282a955954910764cc6fa`.
+  `cfaf28e16470f9b4188d2a36d30c12ab8a53e54ac3781ba564f3f91b2b13180e`.
 - The Kelp desktop shell built from the integrated `feat/linux-preview-product`
-  branch at commit `113af58`, with the `local-dev` feature.
+  branch at commit `dd31f50`, with the `local-dev` feature.
 - The guarded Local chat path. Hosted services are not part of this preview.
 - The private setup/recovery shell is present only in bundled-runtime builds.
   This preview uses the `local-dev` fixture, so first launch goes to the app
@@ -44,6 +44,8 @@ as a finished product.
   Sway runs passed. The final run recorded wrapper PID 55, Kelp main PID 86,
   Python child 161, sidecar port 33959, wrapper exit 0, child reaped, port
   closed, and Stop plus history reopen in `main.json` (`journey-VrteSq`).
+
+- Latest AppImage wrapper journey on `cfaf28e1…180e` passed: `main.json` ok, Stop and history recorded, wrapper exit 0, child reaped, port closed (`journey-JagpEp`).
 
 ## Prerequisites
 
