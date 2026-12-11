@@ -22,7 +22,13 @@ function InlineCode({ children }: { children: ReactNode }) {
         color: kelp.codeText,
         fontFamily: MONO,
         fontSize: "0.92em",
-        whiteSpace: "break-word",
+        display: "inline-block",
+        maxWidth: "100%",
+        minWidth: 0,
+        overflowX: "auto",
+        whiteSpace: "nowrap",
+        verticalAlign: "bottom",
+        scrollbarWidth: "thin",
       }}
     >
       {children}
@@ -134,7 +140,15 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
           px: 1.75,
           minWidth: 0,
           maxWidth: "100%",
-          overflowX: "auto",
+          overflowX: "scroll",
+          overscrollBehaviorX: "contain",
+          scrollbarWidth: "thin",
+          "&::-webkit-scrollbar": { height: 8 },
+          "&::-webkit-scrollbar-thumb": {
+            borderRadius: 4,
+            backgroundColor: kelp.codeBorder,
+          },
+          "&::-webkit-scrollbar-track": { backgroundColor: "transparent" },
           whiteSpace: "pre",
           fontFamily: MONO,
           fontSize: 12,
@@ -250,7 +264,7 @@ export function Markdown({ text }: { text: string }) {
       i += 1;
     }
     blocks.push(
-      <Typography key={`p-${key++}`} variant="body1" sx={{ my: 0.5, lineHeight: 1.6 }}>
+      <Typography key={`p-${key++}`} variant="body1" sx={{ my: 0.5, lineHeight: 1.6, overflowWrap: "anywhere" }}>
         {renderInline(paragraph.join(" "), `p-${key}`)}
       </Typography>,
     );
