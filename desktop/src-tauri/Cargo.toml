@@ -53,6 +53,13 @@ sha2 = "0.10"
 # offline research launcher's dev-dependency edge.
 tokio = { version = "1", features = ["test-util"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dev-dependencies]
+libc = "0.2"
+sha2 = "0.10"
+# Same paused-clock edge the qualification async tests need; mirrored from the
+# x86_64 stanza so the test target compiles on aarch64 too.
+tokio = { version = "1", features = ["test-util"] }
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
