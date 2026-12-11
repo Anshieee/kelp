@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Box, Link, Typography } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 
@@ -29,6 +29,12 @@ function InlineCode({ children }: { children: ReactNode }) {
         whiteSpace: "nowrap",
         verticalAlign: "bottom",
         scrollbarWidth: "thin",
+        "&::-webkit-scrollbar": { height: 6 },
+        "&::-webkit-scrollbar-thumb": {
+          borderRadius: 3,
+          backgroundColor: kelp.textMuted,
+        },
+        "&::-webkit-scrollbar-track": { backgroundColor: "transparent" },
       }}
     >
       {children}
@@ -96,11 +102,27 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 
 function CodeBlock({ code, language }: { code: string; language?: string }) {
   const kelp = useTheme().kelp;
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const [overflowing, setOverflowing] = useState(false);
+  useEffect(() => {
+    const element = preRef.current;
+    if (!element) return;
+    const check = () => setOverflowing(element.scrollWidth > element.clientWidth + 1);
+    check();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(check);
+    observer?.observe(element);
+    window.addEventListener("resize", check);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", check);
+    };
+  }, [code, language]);
   return (
     <Box
       sx={{
         my: 1,
         minWidth: 0,
+        position: "relative",
         maxWidth: { xs: "100%", md: "none" },
         width: { xs: "100%", md: "min(760px, calc(100% + 168px))" },
         ml: { md: "-84px" },
@@ -133,6 +155,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
       ) : null}
       <Box
         component="pre"
+        ref={preRef}
         sx={{
           m: 0,
           pt: 1,
@@ -140,15 +163,18 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
           px: 1.75,
           minWidth: 0,
           maxWidth: "100%",
-          overflowX: "scroll",
+          overflowX: "auto",
           overscrollBehaviorX: "contain",
           scrollbarWidth: "thin",
           "&::-webkit-scrollbar": { height: 8 },
           "&::-webkit-scrollbar-thumb": {
             borderRadius: 4,
-            backgroundColor: kelp.codeBorder,
+            backgroundColor: kelp.textMuted,
           },
-          "&::-webkit-scrollbar-track": { backgroundColor: "transparent" },
+          "&::-webkit-scrollbar-thumb:hover": {
+            backgroundColor: kelp.textSecondary,
+          },
+          "&::-webkit-scrollbar-track": { backgroundColor: kelp.codeSurface },
           whiteSpace: "pre",
           fontFamily: MONO,
           fontSize: 12,
@@ -158,6 +184,20 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
       >
         <code>{code}</code>
       </Box>
+      {overflowing ? (
+        <Box
+          aria-hidden="true"
+          sx={{
+            position: "absolute",
+            top: language ? 31 : 0,
+            right: 0,
+            bottom: 0,
+            width: 24,
+            pointerEvents: "none",
+            background: `linear-gradient(to right, transparent, ${kelp.codeSurface} 85%)`,
+          }}
+        />
+      ) : null}
     </Box>
   );
 }
