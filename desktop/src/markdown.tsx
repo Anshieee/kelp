@@ -95,7 +95,9 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
       sx={{
         my: 1,
         minWidth: 0,
-        maxWidth: "100%",
+        maxWidth: { xs: "100%", md: "none" },
+        width: { xs: "100%", md: "min(760px, calc(100% + 168px))" },
+        ml: { md: "-84px" },
         borderRadius: "25px",
         border: `1px solid ${kelp.codeBorder}`,
         bgcolor: kelp.codeSurface,
