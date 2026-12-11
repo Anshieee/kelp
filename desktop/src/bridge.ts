@@ -203,6 +203,8 @@ export const bridge = {
 
   serverUrl: () => call<string>("bridge_server_url"),
 
+  serverStatus: () => call<{ url: string; source: string }>("bridge_server_status"),
+
   signIn: (bearer: string, deviceLabel: string) =>
     call<unknown>("bridge_sign_in", { bearer, deviceLabel }),
 

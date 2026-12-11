@@ -228,10 +228,20 @@ fn hosted_origin_accepts_only_canonical_https_spellings() {
 }
 
 #[test]
-fn hosted_cleartext_loopback_is_explicit_and_debug_only() {
-    let origin = hosted::HostedOrigin::parse_with_cleartext("http://127.0.0.1:8000", true)
-        .expect("debug loopback origin");
-    assert_eq!(origin.as_str(), "http://127.0.0.1:8000");
+fn hosted_cleartext_is_loopback_only() {
+    for raw in [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://[::1]:8000",
+    ] {
+        let origin = hosted::HostedOrigin::parse(raw).expect("loopback cleartext origin");
+        assert_eq!(origin.as_str(), raw);
+        assert!(origin.is_local_runtime(), "loopback must report Local: {raw:?}");
+        assert!(
+            origin.url_for("/api/healthz").is_some(),
+            "loopback origin must build its own URL: {raw:?}"
+        );
+    }
 
     assert_eq!(
         hosted::HostedOrigin::parse_with_cleartext("http://127.0.0.1:8000", false),
@@ -240,25 +250,23 @@ fn hosted_cleartext_loopback_is_explicit_and_debug_only() {
 
     for raw in [
         "http://127.0.0.1",
-        "http://localhost:8000",
         "http://127.0.0.2:8000",
         "http://0.0.0.0:8000",
         "http://127.0.0.1:80",
         "http://kelp.example.com:8000",
     ] {
         assert!(
-            hosted::HostedOrigin::parse_with_cleartext(raw, true).is_err(),
-            "accepted cleartext origin {raw:?}"
+            hosted::HostedOrigin::parse(raw).is_err(),
+            "accepted non-loopback cleartext origin {raw:?}"
         );
     }
+
+    let hosted = hosted::HostedOrigin::parse("https://kelp.example.com").expect("hosted origin");
+    assert!(!hosted.is_local_runtime());
 
     // The compiled default must always parse under its own build policy.
     let default = hosted::HostedOrigin::parse(DEFAULT_SERVER).expect("build default origin");
     assert_eq!(default.as_str(), DEFAULT_SERVER);
-    assert_eq!(
-        hosted::HostedOrigin::parse("http://127.0.0.1:8000").is_ok(),
-        cfg!(debug_assertions)
-    );
 }
 
 #[test]

@@ -405,6 +405,25 @@ fn csrf_header(csrf: Option<&str>) -> Option<HeaderValue> {
     csrf.and_then(|value| credential_header(value, MAX_CSRF_LEN))
 }
 
+/// Environment variable the launcher uses to hand Rust the owner bearer for a
+/// loopback Local server. Read at request time, never stored, never logged.
+const LOCAL_OWNER_TOKEN_ENV: &str = "KELP_LOCAL_OWNER_TOKEN";
+
+/// Shown when a loopback Local server is targeted without a launch token.
+const LOCAL_OWNER_TOKEN_MISSING: &str =
+    "Kelp has no local owner token. Relaunch with KELP_LOCAL_OWNER_TOKEN set.";
+
+/// The Local owner bearer, if the launcher provided one.
+fn local_owner_bearer() -> Option<HeaderValue> {
+    let raw = std::env::var(LOCAL_OWNER_TOKEN_ENV).ok()?;
+    bearer_authorization(raw.trim())
+}
+
+/// True when the request target is the loopback Local server.
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
+}
+
 /// Build the `Authorization: Bearer …` value from an untrusted token. The
 /// token itself is validated first; the prefix adds the one permitted space.
 fn bearer_authorization(bearer: &str) -> Option<HeaderValue> {
@@ -804,6 +823,14 @@ impl HostedBridge {
         Ok(self.lock_session()?.generation)
     }
 
+    /// A loopback cleartext origin is the packaged Local runtime: it behaves
+    /// like Local in the UI while still using this bridge's owner-token HTTP.
+    fn local_runtime(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(hosted::HostedOrigin::is_local_runtime)
+    }
+
     fn session_for_generation(
         &self,
         expected: u64,
@@ -1104,12 +1131,35 @@ impl Bridge {
         }
     }
 
+    fn local_runtime(&self) -> bool {
+        self.is_local() || self.hosted().is_some_and(|hosted| hosted.local_runtime())
+    }
+
     fn backend_name(&self) -> &'static str {
-        if self.is_local() {
+        if self.local_runtime() {
             "local"
         } else {
             "hosted"
         }
+    }
+
+    /// Resolve the generation fence for one command. A true Local bridge has
+    /// none. The packaged loopback runtime and the public health probe may use
+    /// the committed generation when the caller has no fence yet; every other
+    /// Hosted command still requires the renderer to supply it.
+    fn command_generation(
+        &self,
+        value: Option<&Value>,
+        allow_current: bool,
+    ) -> Result<Option<u64>, ApiError> {
+        if self.is_local() {
+            return Ok(None);
+        }
+        let hosted = self.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
+        if value.is_none() && (allow_current || hosted.local_runtime()) {
+            return Ok(Some(hosted.generation()?));
+        }
+        Ok(Some(parse_expected_generation(value)?))
     }
 
     fn server_label(&self) -> &str {
@@ -1190,6 +1240,7 @@ fn check_api_route(method: &reqwest::Method, path: &str) -> Result<(), ApiError>
         return Err(ApiError::transport("Unsupported bridge request"));
     }
     let allowed = match (method.as_str(), path) {
+        ("GET", "/api/healthz") => true,
         ("GET", "/api/threads") => true,
         ("POST", "/api/threads") => true,
         // `GET /api/auth/session` is handled by bridge_sign_in, not bridge_api,
@@ -1332,16 +1383,29 @@ impl Bridge {
             .url_for(path)
             .ok_or_else(ApiError::hosted_unconfigured)?;
         let deadline = Instant::now() + hosted::REST_TIMEOUT;
-        let mut request = client.request(method.clone(), url);
+        let mut request = client.request(method.clone(), url.clone());
 
+        // Rust is not a browser: it supplies the same-origin proof itself. The
+        // loopback local profile requires exactly one Origin on every request,
+        // GETs included, so the header is sent unconditionally.
+        request = request.header(reqwest::header::ORIGIN, origin.as_str());
         if method != reqwest::Method::GET {
-            // Rust is not a browser: it supplies the same-origin proof itself.
             // The double-submit half is sent only when a committed session has
             // a CSRF value; an unsigned bridge omits the header rather than
             // sending an empty one.
-            request = request.header(reqwest::header::ORIGIN, origin.as_str());
             if let Some(csrf) = csrf_header(csrf) {
                 request = request.header("X-CSRF-Token", csrf);
+            }
+        }
+        // The Local profile authenticates every request with the owner bearer and
+        // never accepts a session cookie. A loopback target without the token
+        // fails loudly rather than going out unauthenticated.
+        if is_loopback_url(&url) {
+            match local_owner_bearer() {
+                Some(value) => {
+                    request = request.header(reqwest::header::AUTHORIZATION, value);
+                }
+                None => return Err(ApiError::transport(LOCAL_OWNER_TOKEN_MISSING)),
             }
         }
         if let Some(payload) = body {
@@ -1722,6 +1786,20 @@ pub fn bridge_server_url(bridge: State<'_, Bridge>) -> String {
     bridge.server_label().to_string()
 }
 
+/// Report the Hosted address together with where it came from, so the webview
+/// never presents a build default as a configured server.
+#[tauri::command]
+pub fn bridge_server_status(bridge: State<'_, Bridge>) -> Value {
+    let configured = matches!(
+        std::env::var(SERVER_ENV),
+        Ok(ref value) if !value.trim().is_empty()
+    );
+    json!({
+        "url": bridge.server_label(),
+        "source": if configured { "configured" } else { "default" },
+    })
+}
+
 /// The one authoritative backend label. Local never reports a URL or port.
 #[tauri::command]
 pub fn bridge_backend(bridge: State<'_, Bridge>) -> String {
@@ -1784,6 +1862,7 @@ pub async fn bridge_sign_in(
         deadline,
         client
             .post(url.clone())
+            .header(reqwest::header::ORIGIN, origin.as_str())
             .header(reqwest::header::AUTHORIZATION, authorization)
             .json(&json!({ "device_label": device_label }))
             .send(),
@@ -1908,11 +1987,8 @@ pub async fn bridge_api(
     body: Option<Value>,
     expected_generation: Option<Value>,
 ) -> Result<Value, ApiError> {
-    let expected = if bridge.is_local() {
-        None
-    } else {
-        Some(parse_expected_generation(expected_generation.as_ref())?)
-    };
+    let health_probe = method.eq_ignore_ascii_case("GET") && path == "/api/healthz";
+    let expected = bridge.command_generation(expected_generation.as_ref(), health_probe)?;
     let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
         .map_err(|_| ApiError::transport("Unsupported method"))?;
     if method != reqwest::Method::GET
@@ -1962,11 +2038,7 @@ pub async fn bridge_open_stream(
     after: u64,
     expected_generation: Option<Value>,
 ) -> Result<(), ApiError> {
-    let expected = if bridge.is_local() {
-        None
-    } else {
-        Some(parse_expected_generation(expected_generation.as_ref())?)
-    };
+    let expected = bridge.command_generation(expected_generation.as_ref(), false)?;
     if !is_id_segment(&thread_id) {
         return Err(ApiError::transport("Unsupported bridge request"));
     }
@@ -2029,7 +2101,23 @@ pub async fn bridge_open_stream(
             )
         };
         let deadline = Instant::now() + hosted::STREAM_HEADER_TIMEOUT;
-        let request = client.get(url).header("Accept", "text/event-stream").send();
+        let mut stream_request = client
+            .get(url.clone())
+            .header(reqwest::header::ORIGIN, url.origin().ascii_serialization())
+            .header("Accept", "text/event-stream");
+        if is_loopback_url(&url) {
+            match local_owner_bearer() {
+                Some(value) => {
+                    stream_request =
+                        stream_request.header(reqwest::header::AUTHORIZATION, value);
+                }
+                None => {
+                    finish();
+                    return;
+                }
+            }
+        }
+        let request = stream_request.send();
 
         // The header phase is cancellable and bounded. The body is long-lived
         // only after a success response actually arrives.
@@ -2137,7 +2225,9 @@ pub fn bridge_close_stream(
         bridge.close_local_stream(&thread_id);
         return Ok(());
     }
-    let expected = parse_expected_generation(expected_generation.as_ref())?;
+    let expected = bridge
+        .command_generation(expected_generation.as_ref(), false)?
+        .ok_or_else(ApiError::hosted_generation_required)?;
     let hosted = bridge.hosted().ok_or_else(ApiError::hosted_unconfigured)?;
     hosted.close_stream(&bridge.streams, &thread_id, expected)
 }

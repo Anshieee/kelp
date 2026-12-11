@@ -15,10 +15,6 @@ import {
   Drawer,
   IconButton,
   InputBase,
-  List,
-  ListItemButton,
-  ListItemText,
-  ListSubheader,
   Stack,
   Tab,
   Tabs,
@@ -26,9 +22,11 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
+import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
+import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
+import EditRoundedIcon from "@mui/icons-material/EditRounded";
 import MicRoundedIcon from "@mui/icons-material/MicRounded";
 import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
 import ReplayRoundedIcon from "@mui/icons-material/ReplayRounded";
@@ -37,12 +35,13 @@ import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
 import SettingsRoundedIcon from "@mui/icons-material/SettingsRounded";
 import SmartToyRoundedIcon from "@mui/icons-material/SmartToyRounded";
 import StopRoundedIcon from "@mui/icons-material/StopRounded";
+import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 
 import { MessageBody, MessagePlaceholder, type ComputerCardHost } from "./Blocks";
 import ComputerPane from "./ComputerPane";
 import { computerCardAnchors } from "./chatEvents";
 import { buttonStatusLabel } from "./computerViewer";
-import { type Message, type Thread } from "./bridge";
+import { type Message } from "./bridge";
 import { useChat, useChatDraft, type SignOutNoticeCode } from "./useChat";
 import { useViewer } from "./useViewer";
 
@@ -55,8 +54,6 @@ const SUGGESTIONS = [
   "Plan my week around three deadlines",
 ];
 
-const DAY = 86_400_000;
-
 // Fixed copy for the two Hosted sign-out warnings. The bridge never supplies
 // this text, so no IPC error, server body, or credential detail can reach it.
 // The copy also stays distinct from a sign-in failure, which keeps the
@@ -68,28 +65,15 @@ const SIGN_OUT_NOTICE: Record<SignOutNoticeCode, string> = {
     "Kelp could not confirm this sign-out completed. Treat the previous session as still active; signing in again does not revoke it.",
 };
 
-function groupByDay(threads: Thread[]) {
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
-  const buckets = new Map<string, Thread[]>();
-  for (const thread of threads) {
-    const updated = new Date(thread.updated_at).getTime();
-    const age = startOfToday.getTime() - updated;
-    const label =
-      updated >= startOfToday.getTime()
-        ? "Today"
-        : age < DAY
-          ? "Yesterday"
-          : age < 7 * DAY
-            ? "Previous 7 days"
-            : "Older";
-    const bucket = buckets.get(label) ?? [];
-    bucket.push(thread);
-    buckets.set(label, bucket);
-  }
-  return ["Today", "Yesterday", "Previous 7 days", "Older"]
-    .filter((label) => buckets.has(label))
-    .map((label) => ({ label, threads: buckets.get(label)! }));
+function relativeAge(iso?: string): string {
+  if (!iso) return "";
+  const diff = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(diff) || diff < 0) return "";
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 60) return minutes <= 1 ? "now" : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
 }
 
 export default function App() {
@@ -108,8 +92,18 @@ export default function App() {
   // toggle can never hide both the chat surface and the unmounted pane.
   const [computerPanelOpen, setComputerPanelOpen] = useState(false);
   const computerOpen = hosted && computerPanelOpen;
+  const [threadFilter, setThreadFilter] = useState("");
+  const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const groups = useMemo(() => groupByDay(chat.threads), [chat.threads]);
+  const visibleThreads = useMemo(() => {
+    const query = threadFilter.trim().toLowerCase();
+    if (!query) return chat.threads;
+    return chat.threads.filter((thread) =>
+      (thread.title || "Untitled").toLowerCase().includes(query));
+  }, [chat.threads, threadFilter]);
+  // A settled conversation has no turn running. Only the selected thread can
+  // be running, so at most one is subtracted from the listed conversations.
+  const settledCount = Math.max(0, chat.threads.length - (chat.busy ? 1 : 0));
 
   // One card per session, anchored to the first call that mentioned it.
   const cardAnchors = useMemo(() => computerCardAnchors(chat.messages), [chat.messages]);
@@ -214,23 +208,62 @@ export default function App() {
           },
         }}
       >
-        <Stack direction="row" alignItems="center" spacing={1} sx={{ px: 2, pt: 2, pb: 1 }}>
+        <Stack direction="row" alignItems="center" spacing={0.5} sx={{ px: 2, pt: 2, pb: 1 }}>
           <Typography variant="h6" sx={{ letterSpacing: "-0.03em" }}>
             kelp
           </Typography>
+          <Box sx={{ flex: 1 }} />
+          <Tooltip title="Search">
+            <IconButton
+              size="small"
+              aria-label="Search conversations"
+              onClick={() => searchRef.current?.focus()}
+              sx={{ color: "text.secondary" }}
+            >
+              <SearchRoundedIcon fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="New chat">
+            <span>
+              <IconButton
+                size="small"
+                aria-label="New chat"
+                onClick={() => void chat.newChat()}
+                disabled={chat.phase !== "ready" || chat.actionsBlocked}
+                sx={{ color: "text.primary" }}
+              >
+                <EditRoundedIcon fontSize="small" />
+              </IconButton>
+            </span>
+          </Tooltip>
         </Stack>
 
-        <Box sx={{ px: 1.5, pb: 1 }}>
-          <Button
-            fullWidth
-            aria-label="New chat"
-            startIcon={<AddRoundedIcon />}
-            onClick={() => void chat.newChat()}
-            disabled={chat.phase !== "ready" || chat.actionsBlocked}
-            sx={{ justifyContent: "flex-start", color: "text.primary" }}
+        <Box sx={{ px: 1.5, pb: 1.25 }}>
+          <Box
+            sx={{
+              display: "flex",
+              alignItems: "center",
+              gap: 0.75,
+              height: 32,
+              px: 1,
+              borderRadius: "9px",
+              bgcolor: "background.paper",
+              border: "1px solid",
+              borderColor: "divider",
+            }}
           >
-            New chat
-          </Button>
+            <SearchRoundedIcon sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0 }} />
+            <InputBase
+              inputRef={searchRef}
+              value={threadFilter}
+              onChange={(event) => setThreadFilter(event.target.value)}
+              placeholder="Search"
+              sx={{ flex: 1, fontSize: 13, color: "text.primary" }}
+            />
+            <IconButton size="small" aria-label="Filter conversations" sx={{ p: 0.25, color: "text.secondary" }}>
+              <TuneRoundedIcon sx={{ fontSize: 15 }} />
+            </IconButton>
+          </Box>
         </Box>
 
         <Box sx={{ flex: 1, overflowY: "auto", px: 1 }}>
@@ -238,68 +271,101 @@ export default function App() {
             <Stack sx={{ alignItems: "center", pt: 3 }}>
               <CircularProgress size={20} />
             </Stack>
-          ) : groups.length === 0 ? (
+          ) : visibleThreads.length === 0 ? (
             <Typography variant="body2" color="text.secondary" sx={{ px: 1.5, pt: 1 }}>
-              No conversations yet.
+              {threadFilter.trim() ? "No matching conversations." : "No conversations yet."}
             </Typography>
           ) : (
-            groups.map((group) => (
-              <List
-                key={group.label}
-                dense
-                subheader={
-                  <ListSubheader
-                    disableSticky
+            <>
+              <Stack direction="row" alignItems="center" spacing={0.75} sx={{ px: 1, pt: 0.75, pb: 0.75 }}>
+                <Box sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: "primary.main" }} />
+                <Typography sx={{ fontSize: 12, fontWeight: 600, color: "text.primary" }}>
+                  Kelp
+                </Typography>
+                <Box sx={{ flex: 1 }} />
+                <Typography sx={{ fontSize: 11, color: "text.secondary" }}>
+                  {relativeAge(visibleThreads[0]?.updated_at)}
+                </Typography>
+              </Stack>
+              {visibleThreads.map((thread) => {
+                const active = thread.id === chat.activeId;
+                return (
+                  <Box
+                    key={thread.id}
+                    role="button"
+                    aria-label={thread.title === "New chat" ? "Open New chat" : undefined}
+                    aria-disabled={chat.actionsBlocked || undefined}
+                    onClick={() => {
+                      if (!chat.actionsBlocked) void chat.openThread(thread.id);
+                    }}
                     sx={{
-                      background: "transparent",
-                      fontSize: 11,
-                      fontWeight: 600,
-                      letterSpacing: "0.06em",
-                      textTransform: "uppercase",
-                      color: "text.secondary",
+                      px: 1,
+                      py: 0.6,
+                      mb: 0.25,
+                      borderRadius: "10px",
+                      cursor: chat.actionsBlocked ? "default" : "pointer",
+                      bgcolor: active ? "background.paper" : "transparent",
+                      border: "1px solid",
+                      borderColor: active ? "divider" : "transparent",
+                      boxShadow: active ? "0 1px 2px rgba(16,24,40,0.07)" : "none",
+                      "&:hover": { bgcolor: active ? "background.paper" : "action.hover" },
                     }}
                   >
-                    {group.label}
-                  </ListSubheader>
-                }
-              >
-                {group.threads.map((thread) => (
-                  <ListItemButton
-                    key={thread.id}
-                    aria-label={thread.title === "New chat" ? "Open New chat" : undefined}
-                    selected={thread.id === chat.activeId}
-                    disabled={chat.actionsBlocked}
-                    onClick={() => void chat.openThread(thread.id)}
-                    sx={{ borderRadius: 2, mb: 0.25 }}
-                  >
-                    <ListItemText
-                      primary={thread.title || "Untitled"}
-                      primaryTypographyProps={{ noWrap: true, fontSize: 14 }}
-                    />
-                  </ListItemButton>
-                ))}
-              </List>
-            ))
+                    <Stack direction="row" alignItems="center" spacing={0.75}>
+                      <Box
+                        sx={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: "50%",
+                          flexShrink: 0,
+                          bgcolor: active ? "primary.main" : "text.disabled",
+                        }}
+                      />
+                      <Typography noWrap sx={{ fontSize: 13, color: "text.primary", flex: 1 }}>
+                        {thread.title || "Untitled"}
+                      </Typography>
+                    </Stack>
+                    <Stack direction="row" alignItems="center" spacing={0.4} sx={{ pl: 1.75, mt: 0.2 }}>
+                      <CloudRoundedIcon sx={{ fontSize: 12, color: "text.secondary" }} />
+                      <Typography sx={{ fontSize: 10.5, color: "text.secondary" }}>Kelp VM</Typography>
+                    </Stack>
+                  </Box>
+                );
+              })}
+            </>
           )}
         </Box>
 
         <Divider />
-        {hosted && (
-          <Box sx={{ p: 1.5 }}>
-            <Button
-              fullWidth
-              startIcon={<SettingsRoundedIcon />}
-              onClick={() => {
-                // The viewer's socket must not outlive the session it belongs to.
-                viewer.disconnect();
-                void chat.signOut();
-              }}
-              sx={{ justifyContent: "flex-start", color: "text.secondary" }}
+        <Stack direction="row" alignItems="center" spacing={0.5} sx={{ px: 1.5, height: 36 }}>
+          <Typography sx={{ fontSize: 11, color: "text.secondary" }}>Settled</Typography>
+          <Typography sx={{ fontSize: 11, fontWeight: 600, color: "text.primary" }}>{settledCount}</Typography>
+          <ChevronRightRoundedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
+          <Box sx={{ flex: 1 }} />
+          <Tooltip title={hosted ? "Sign out" : "Settings"}>
+            <IconButton
+              size="small"
+              aria-label={hosted ? "Sign out" : "Settings"}
+              onClick={
+                hosted
+                  ? () => {
+                      // The viewer's socket must not outlive the session it belongs to.
+                      viewer.disconnect();
+                      void chat.signOut();
+                    }
+                  : undefined
+              }
+              sx={{ color: "text.secondary" }}
             >
-              Sign out
-            </Button>
-          </Box>
-        )}
+              <SettingsRoundedIcon sx={{ fontSize: 16 }} />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="More">
+            <IconButton size="small" aria-label="More" sx={{ color: "text.secondary" }}>
+              <MoreHorizRoundedIcon sx={{ fontSize: 16 }} />
+            </IconButton>
+          </Tooltip>
+        </Stack>
       </Drawer>
 
       <Box sx={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
@@ -477,7 +543,13 @@ export default function App() {
                   submit();
                 }
               }}
-              placeholder={chat.activeId ? "Ask Kelp…" : "Start a new chat first"}
+              placeholder={
+                chat.activeId
+                  ? chat.messages.length === 0
+                    ? `Ask Kelp… e.g. ${SUGGESTIONS[0]}`
+                    : "Ask Kelp…"
+                  : "Start a new chat first"
+              }
               disabled={!chat.activeId}
               multiline
               maxRows={6}

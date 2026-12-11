@@ -558,10 +558,13 @@ export function useChat() {
     const { threadId, generation } = item;
     if (!threadId || !isCurrent(item)) return Promise.resolve(null);
     if (item.opening) {
-      // A terminal event may beat a delayed native command reply. An
-      // explicit Retry in that interval must reopen once the old IPC settles,
-      // not just join the already-ended attempt.
-      return item.interrupted ? item.opening.then(() => connectSelection(item, refreshSnapshot)) : item.opening;
+      // A terminal event may beat a delayed native command reply, and an
+      // explicit open may ask for a snapshot while an earlier attempt is still
+      // settling. Chain that work after the old IPC instead of dropping it.
+      if (refreshSnapshot || item.interrupted) {
+        return item.opening.then(() => connectSelection(item, refreshSnapshot));
+      }
+      return item.opening;
     }
     if (item.ready && !refreshSnapshot) return Promise.resolve(item.target);
     const authorityEpoch = authEpoch.current;
@@ -653,6 +656,9 @@ export function useChat() {
       } catch (error) {
         if (!generationFailure(error, generation) && valid()) {
           if (startedRegistration) item.armed = false;
+          // Release the in-flight latch before publishing the terminal state,
+          // so the recovery effect can arm the next attempt.
+          item.opening = null;
           setStreamState("error");
           fail(error);
         }
@@ -664,13 +670,71 @@ export function useChat() {
     return run;
   }, [closeOtherStream, confirmReadiness, fail, generationFailure, isCurrent, nativeTransition, sameGeneration]);
 
+  // A dropped stream is terminal in the native bridge, so recover it here
+  // instead of waiting for a window focus. The selection keeps its resume
+  // watermarks; connect() re-registers from them rather than forcing a
+  // snapshot. One timer owns the next attempt, and every guard is re-checked
+  // when it fires because the selection is mutated in place.
+  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectTries = useRef(0);
+  const reconnectThread = useRef<string | null>(null);
+  const reconnectOpenedAt = useRef<number | null>(null);
+
+  // Only a selection change (or unmount) cancels the pending attempt. Terminal
+  // state churn for the same selection must not postpone it.
+  useEffect(() => () => {
+    if (reconnectTimer.current !== null) {
+      clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
+    }
+  }, [selection]);
+
+  useEffect(() => {
+    if (streamState === "open") {
+      reconnectOpenedAt.current = Date.now();
+      if (reconnectTimer.current !== null) {
+        clearTimeout(reconnectTimer.current);
+        reconnectTimer.current = null;
+      }
+      return;
+    }
+    if ((streamState !== "error" && streamState !== "closed") || !selection?.threadId) return;
+    const item = selection;
+    if (reconnectThread.current !== item.threadId) {
+      reconnectThread.current = item.threadId;
+      reconnectTries.current = 0;
+      reconnectOpenedAt.current = null;
+    }
+    if (reconnectTimer.current !== null) return;
+    if (explicitLogout.current || !isCurrent(item) || !sameGeneration(item.generation) || item.ready) return;
+    // Only an open that stayed open earns a fresh backoff ladder.
+    if (reconnectOpenedAt.current !== null && Date.now() - reconnectOpenedAt.current >= 10_000) {
+      reconnectTries.current = 0;
+    }
+    reconnectOpenedAt.current = null;
+    const arm = () => {
+      const delay = Math.min(10000, 1000 * 2 ** Math.min(reconnectTries.current, 4));
+      reconnectTimer.current = setTimeout(() => {
+        reconnectTimer.current = null;
+        if (explicitLogout.current || selectionRef.current !== item ||
+            !isCurrent(item) || !sameGeneration(item.generation) || item.ready) return;
+        reconnectTries.current = Math.min(reconnectTries.current + 1, 4);
+        // Wait out an in-flight open instead of dropping the only attempt.
+        if (item.opening || (item.armed && item.registrationAck)) { arm(); return; }
+        void connect(item);
+      }, delay);
+    };
+    arm();
+  }, [connect, isCurrent, sameGeneration, selection, streamState]);
+
   const openThread = useCallback((threadId: string) => {
     if (!canWork() || !canUseRenderedActions() || !threadId) return Promise.resolve(null);
     const current = selectionRef.current;
-    // Explicit healthy history selection is a refresh, not a shortcut to its
-    // cached target. Lost-stream recovery resumes the required watermark.
+    // An explicit open always refreshes the snapshot, including a same-ID
+    // reopen after a lost stream. connect() keeps the existing watermarks for
+    // the re-registration that follows the snapshot.
     return current?.threadId === threadId
-      ? connect(current, current.ready || current.catchUpThrough !== null)
+      ? connect(current, true)
       : connect(reserveSelection(threadId));
   }, [canWork, canUseRenderedActions, connect, reserveSelection]);
 
@@ -794,12 +858,16 @@ export function useChat() {
     if (!isTauri()) return;
     let disposed = false;
     let attempt: { ready: Promise<boolean>; stop: () => void } | null = null;
-    const matching = ({ threadId, sessionGeneration }: ChatEvent | StreamState) => {
+    const matching = (payload: ChatEvent | StreamState) => {
       const item = selectionRef.current;
+      if (!item || item.threadId !== payload.threadId || !canReadProjection()) return null;
       // Same-generation same-ID replay is deduplicated by the independent
       // watermarks. No Hosted frame may borrow the renderer's current stamp.
-      return item?.armed && item.threadId === threadId && canReadProjection() &&
-        (modeRef.current === "local" || sessionGeneration === item.generation) ? item : null;
+      if (modeRef.current !== "local" && payload.sessionGeneration !== item.generation) return null;
+      // An open proves its registration is live even if a superseded terminal
+      // already disarmed the selection; terminal states still require the arm.
+      const reopening = "state" in payload && payload.state === "open";
+      return item.armed || reopening ? item : null;
     };
 
     const apply = (payload: ChatEvent) => {
@@ -859,8 +927,16 @@ export function useChat() {
     const applyState = (payload: StreamState) => {
       const item = matching(payload);
       if (!item) return;
+      if (payload.state === "open") {
+        // A terminal from a superseded registration may have disarmed us; the
+        // open frame is proof that this registration now owns the thread.
+        item.armed = true;
+        setStreamState("open");
+        // The stream failure is over. Leave server errors and sign-out notices.
+        setFailure((previous) => previous?.code === "stream_error" ? null : previous);
+        return;
+      }
       setStreamState(payload.state);
-      if (payload.state === "open") return;
       // Revoke dispatch on a terminal notification, even if it overtakes the
       // open reply. The transcript, watermarks and known Stop remain available.
       item.armed = false;

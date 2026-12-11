@@ -1,0 +1,8 @@
+[Desktop Entry]
+Categories={{categories}}
+Exec=/usr/bin/kelp-launcher
+StartupWMClass=kelp-desktop
+Icon={{icon}}
+Name={{name}}
+Terminal=false
+Type=Application

@@ -2,9 +2,11 @@
 //! framing.
 //!
 //! The Hosted backend address comes from `KELP_SERVER_URL`. It is parsed once,
-//! strictly, into a [`HostedOrigin`]: `https` plus a canonical DNS/IPv4 host
-//! and an optional explicit port. In debug builds only, the one cleartext form
-//! `http://127.0.0.1:<port>` is accepted so `make serve` keeps working. The
+//! strictly, into a [`HostedOrigin`]: `https` plus a canonical DNS/IPv4/IPv6 host
+//! and an optional explicit port. Plain `http` is accepted only for the
+//! loopback literals `127.0.0.1`, `::1` and `localhost`, in debug and release
+//! alike, so a packaged tester build can talk to the local server without the
+//! compile-time `local-dev` feature. Any other cleartext host is refused. The
 //! parser never trims, lowercases, percent-decodes, or otherwise normalizes
 //! its input: a spelling that a URL parser would silently rewrite (uppercase
 //! host, `:443`, a path, userinfo, a query, a fragment, a trailing dot) is
@@ -39,8 +41,13 @@ pub(super) const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound for one incomplete Hosted SSE frame held across reads.
 pub(super) const STREAM_FRAME_LIMIT: usize = 1024 * 1024;
 
-/// The only cleartext host a debug build accepts.
-const DEBUG_CLEARTEXT_HOST: &str = "127.0.0.1";
+/// The only cleartext hosts this bridge accepts. This is the single place the
+/// loopback decision is made, shared by origin parsing and runtime Local mode.
+const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
+
+fn is_loopback_host(host: &str) -> bool {
+    LOOPBACK_HOSTS.contains(&host)
+}
 
 /// Why a configured Hosted address is not usable. No variant carries the raw
 /// override, so neither `Display` nor `Debug` can expose it.
@@ -72,15 +79,15 @@ pub(super) struct HostedOrigin {
 }
 
 impl HostedOrigin {
-    /// Parse the configured value as this build accepts it.
+    /// Parse the configured value as this build accepts it. Cleartext is
+    /// limited to the loopback literals by the host check below, so a release
+    /// package can reach the local server without the compile-time feature.
     pub(super) fn parse(raw: &str) -> Result<Self, HostedOriginError> {
-        Self::parse_with_cleartext(raw, cfg!(debug_assertions))
+        Self::parse_with_cleartext(raw, true)
     }
 
-    /// Parse with an explicit cleartext policy, so both builds are testable.
-    ///
-    /// `allow_cleartext_loopback` corresponds to `debug_assertions` in
-    /// production; tests exercise both branches.
+    /// Parse with an explicit policy for loopback cleartext, so the stricter
+    /// refusal is testable. Non-loopback cleartext is always refused.
     pub(super) fn parse_with_cleartext(
         raw: &str,
         allow_cleartext_loopback: bool,
@@ -107,9 +114,6 @@ impl HostedOrigin {
         if scheme != "https" && scheme != "http" {
             return Err(HostedOriginError::NotCanonical);
         }
-        if scheme == "http" && !allow_cleartext_loopback {
-            return Err(HostedOriginError::CleartextDenied);
-        }
         // A path, userinfo, query, or fragment would make the origin
         // ambiguous; `//` and `@` have no place in a canonical authority.
         if authority.is_empty()
@@ -117,14 +121,29 @@ impl HostedOrigin {
             || authority.contains('@')
             || authority.contains('?')
             || authority.contains('#')
-            || authority.matches(':').count() > 1
         {
             return Err(HostedOriginError::NotCanonical);
         }
 
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(parse_port(port)?)),
-            None => (authority, None),
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            // Bracketed IPv6. Only the loopback literal is admitted by the
+            // host check below; the canonical text keeps its brackets.
+            let (host, suffix) = rest.split_once(']').ok_or(HostedOriginError::NotCanonical)?;
+            let port = match suffix {
+                "" => None,
+                _ => Some(parse_port(
+                    suffix.strip_prefix(':').ok_or(HostedOriginError::NotCanonical)?,
+                )?),
+            };
+            (host, port)
+        } else {
+            if authority.matches(':').count() > 1 {
+                return Err(HostedOriginError::NotCanonical);
+            }
+            match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(parse_port(port)?)),
+                None => (authority, None),
+            }
         };
         if !is_canonical_host(host) {
             return Err(HostedOriginError::NotCanonical);
@@ -139,7 +158,13 @@ impl HostedOrigin {
                 }
             }
             "http" => {
-                if host != DEBUG_CLEARTEXT_HOST || port.is_none() || port == Some(80) {
+                // The one cleartext exception: a loopback literal. Every other
+                // http host fails closed, and the opt-in still gates the
+                // loopback form for the stricter test policy.
+                if !is_loopback_host(host) || !allow_cleartext_loopback {
+                    return Err(HostedOriginError::CleartextDenied);
+                }
+                if port.is_none() || port == Some(80) {
                     return Err(HostedOriginError::NotCanonical);
                 }
             }
@@ -147,9 +172,10 @@ impl HostedOrigin {
         }
 
         let scheme: &'static str = if scheme == "https" { "https" } else { "http" };
+        let display_host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
         let text = match port {
-            Some(port) => format!("{scheme}://{host}:{port}"),
-            None => format!("{scheme}://{host}"),
+            Some(port) => format!("{scheme}://{display_host}:{port}"),
+            None => format!("{scheme}://{display_host}"),
         };
         Ok(Self {
             scheme,
@@ -162,6 +188,12 @@ impl HostedOrigin {
     /// The canonical `scheme://host[:port]` spelling.
     pub(super) fn as_str(&self) -> &str {
         &self.text
+    }
+
+    /// True for the loopback cleartext target that must behave like Local:
+    /// same label, same UI wording, same owner-token authentication.
+    pub(super) fn is_local_runtime(&self) -> bool {
+        self.scheme == "http" && is_loopback_host(&self.host)
     }
 
     /// Build one origin-form request URL and re-check that the URL parser did
@@ -180,8 +212,16 @@ impl HostedOrigin {
             return None;
         }
         let url = Url::parse(&format!("{}{}", self.text, path)).ok()?;
+        // IPv6 hosts may be reported with or without their URL brackets.
+        let host_matches = url.host_str().is_some_and(|actual| {
+            actual == self.host
+                || actual
+                    .strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    == Some(self.host.as_str())
+        });
         if url.scheme() != self.scheme
-            || url.host_str() != Some(self.host.as_str())
+            || !host_matches
             || url.port() != self.port
             || !url.username().is_empty()
             || url.password().is_some()
@@ -212,6 +252,10 @@ fn parse_port(text: &str) -> Result<u16, HostedOriginError> {
 /// parser would keep: no uppercase, no trailing dot, no empty or hyphen-edge
 /// label, and a dotted-quad is a valid IPv4 literal.
 fn is_canonical_host(host: &str) -> bool {
+    // The loopback literals are exact spellings, including bare IPv6 ::1.
+    if is_loopback_host(host) {
+        return true;
+    }
     if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;
     }

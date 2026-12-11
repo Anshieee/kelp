@@ -11,8 +11,11 @@ export const theme = createTheme({
   },
   shape: { borderRadius: 14 },
   typography: {
+    fontSize: 13,
+    body1: { fontSize: 13, lineHeight: 1.45 },
+    body2: { fontSize: 13, lineHeight: 1.45 },
     fontFamily:
-      '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+      '"Inter", "Lato", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
     h4: { fontWeight: 600, letterSpacing: "-0.02em" },
     h5: { fontWeight: 600, letterSpacing: "-0.02em" },
     h6: { fontWeight: 600 },
