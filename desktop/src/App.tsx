@@ -319,6 +319,9 @@ export default function App() {
               placeholder="Search"
               sx={{ flex: 1, fontSize: 13, color: "text.primary" }}
             />
+            <Typography sx={{ fontSize: 9.5, color: "text.secondary", border: `1px solid ${tokens.hairlineBorder}`, borderRadius: "4px", px: 0.4, lineHeight: 1.5 }}>
+              ⌘K
+            </Typography>
             <IconButton size="small" aria-label="Filter conversations" sx={{ p: 0.25, color: "text.secondary" }}>
               <TuneRoundedIcon sx={{ fontSize: 15 }} />
             </IconButton>
@@ -337,14 +340,11 @@ export default function App() {
           ) : (
             <>
               <Stack direction="row" alignItems="center" spacing={0.75} sx={{ px: 1, pt: 0.75, pb: 0.75 }}>
-                <Box sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: tokens.textMuted }} />
-                <Typography sx={{ fontSize: 12, fontWeight: 600, color: "text.primary" }}>
-                  Kelp
+                <Typography sx={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: "text.secondary" }}>
+                  Threads
                 </Typography>
+                <Typography sx={{ fontSize: 11, color: "text.secondary" }}>{visibleThreads.length}</Typography>
                 <Box sx={{ flex: 1 }} />
-                <Typography sx={{ fontSize: 11, color: "text.secondary" }}>
-                  {relativeAge(visibleThreads[0]?.updated_at)}
-                </Typography>
               </Stack>
               {visibleThreads.map((thread) => {
                 const active = thread.id === chat.activeId;
@@ -359,7 +359,7 @@ export default function App() {
                     }}
                     sx={{
                       px: 1,
-                      py: 0.6,
+                      py: 0.7,
                       mb: 0.25,
                       borderRadius: "10px",
                       cursor: chat.actionsBlocked ? "default" : "pointer",
@@ -386,13 +386,25 @@ export default function App() {
                           bgcolor: active ? tokens.accent : tokens.textMuted,
                         }}
                       />
-                      <Typography noWrap sx={{ fontSize: 13, color: "text.primary", flex: 1 }}>
+                      <Typography noWrap sx={{ fontSize: 13, color: "text.primary", flex: 1, minWidth: 0 }}>
                         {thread.title || "Untitled"}
                       </Typography>
+                      <Typography sx={{ fontSize: 10.5, color: "text.secondary", flexShrink: 0 }}>
+                        {relativeAge(thread.updated_at)}
+                      </Typography>
                     </Stack>
-                    <Stack direction="row" alignItems="center" spacing={0.4} sx={{ pl: 1.75, mt: 0.2 }}>
-                      <CloudRoundedIcon sx={{ fontSize: 12, color: "text.secondary" }} />
-                      <Typography sx={{ fontSize: 10.5, color: "text.secondary" }}>Kelp VM</Typography>
+                    <Stack direction="row" alignItems="center" spacing={0.4} sx={{ pl: 1.75, mt: 0.2, minWidth: 0 }}>
+                      <CloudRoundedIcon sx={{ fontSize: 12, color: "text.secondary", flexShrink: 0 }} />
+                      <Typography
+                        noWrap
+                        sx={{ fontSize: 10.5, color: "text.secondary", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
+                      >
+                        Kelp VM
+                      </Typography>
+                      <Box sx={{ flex: 1 }} />
+                      <Typography sx={{ fontSize: 10, color: "text.secondary", flexShrink: 0, whiteSpace: "nowrap" }}>
+                        {thread.message_count ?? 0} {(thread.message_count ?? 0) === 1 ? "msg" : "msgs"}
+                      </Typography>
                     </Stack>
                   </Box>
                 );
@@ -440,6 +452,9 @@ export default function App() {
           spacing={1}
           sx={{ px: 3, py: 1.5, borderBottom: `1px solid ${tokens.hairlineBorder}` }}
         >
+          <Typography variant="subtitle1" noWrap sx={{ flex: 1, fontWeight: 600 }}>
+            {chat.activeThread?.title ?? "New chat"}
+          </Typography>
           <Tabs
             value={hosted && computerOpen ? "computer" : "chat"}
             onChange={(_, value: "chat" | "computer") => {
@@ -470,13 +485,6 @@ export default function App() {
               />
             )}
           </Tabs>
-          {!computerOpen ? (
-            <Typography variant="subtitle1" noWrap sx={{ flex: 1, fontWeight: 600 }}>
-              {chat.activeThread?.title ?? "New chat"}
-            </Typography>
-          ) : (
-            <Box sx={{ flex: 1 }} />
-          )}
           {localMode && (
             <Chip size="small" variant="outlined" label="Local (developer)" />
           )}
