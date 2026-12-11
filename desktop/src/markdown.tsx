@@ -163,7 +163,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
           px: 1.75,
           minWidth: 0,
           maxWidth: "100%",
-          overflowX: "auto",
+          overflowX: overflowing ? "scroll" : "hidden",
           overscrollBehaviorX: "contain",
           scrollbarWidth: "thin",
           "&::-webkit-scrollbar": { height: 8 },
