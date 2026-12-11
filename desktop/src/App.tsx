@@ -80,6 +80,18 @@ function relativeAge(iso?: string): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+/** A finished assistant row with no usable content is a failed reply. */
+function isFailedReply(message: Message): boolean {
+  return (
+    message.role === "assistant" &&
+    !message.superseded_by &&
+    message.status !== "streaming" &&
+    message.status !== "pending" &&
+    (message.status === "error" ||
+      (message.blocks.length === 0 && (message.sources?.length ?? 0) === 0))
+  );
+}
+
 export default function App() {
   const chat = useChat();
   const { mode, toggle, tokens } = useKelpTheme();
@@ -110,6 +122,18 @@ export default function App() {
   // A settled conversation has no turn running. Only the selected thread can
   // be running, so at most one is subtracted from the listed conversations.
   const settledCount = Math.max(0, chat.threads.length - (chat.busy ? 1 : 0));
+
+  // Only the newest reply can be retried. If it succeeded, older failures stay
+  // historical and buttonless; server-side retry also only accepts the latest
+  // turn.
+  const retryTurnId = useMemo(() => {
+    for (let index = chat.messages.length - 1; index >= 0; index -= 1) {
+      const message = chat.messages[index];
+      if (message.role !== "assistant" || message.superseded_by) continue;
+      return isFailedReply(message) ? message.turn_id ?? null : null;
+    }
+    return null;
+  }, [chat.messages]);
 
   // One card per session, anchored to the first call that mentioned it.
   const cardAnchors = useMemo(() => computerCardAnchors(chat.messages), [chat.messages]);
@@ -523,7 +547,9 @@ export default function App() {
                   message={message}
                   onDecide={hosted && !chat.actionsBlocked && !chat.lifecyclePending ? chat.decide : undefined}
                   onRetry={
-                    message.turn_id && !retriedTurns.has(message.turn_id)
+                    message.turn_id &&
+                    message.turn_id === retryTurnId &&
+                    !retriedTurns.has(message.turn_id)
                       ? retryMessage
                       : undefined
                   }
@@ -769,13 +795,7 @@ function MessageRow({
     .join(" ")
     .trim();
   const bubbleRadius = bodyText.length <= 72 && !bodyText.includes("\n") ? "10px" : "14px";
-  const failed =
-    message.role === "assistant" &&
-    !message.superseded_by &&
-    message.status !== "streaming" &&
-    message.status !== "pending" &&
-    (message.status === "error" ||
-      (message.blocks.length === 0 && (message.sources?.length ?? 0) === 0));
+  const failed = isFailedReply(message);
   // A message can carry only tool, approval, or artifact blocks — no text — so
   // "thinking…" is only right when there is genuinely nothing to render yet.
   const renderable =
