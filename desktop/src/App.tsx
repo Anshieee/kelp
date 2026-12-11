@@ -22,11 +22,14 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
+import { useTheme } from "@mui/material/styles";
 import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
 import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
 import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
+import DarkModeRoundedIcon from "@mui/icons-material/DarkModeRounded";
 import EditRoundedIcon from "@mui/icons-material/EditRounded";
+import LightModeRoundedIcon from "@mui/icons-material/LightModeRounded";
 import MicRoundedIcon from "@mui/icons-material/MicRounded";
 import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
 import ReplayRoundedIcon from "@mui/icons-material/ReplayRounded";
@@ -43,6 +46,7 @@ import { computerCardAnchors } from "./chatEvents";
 import { buttonStatusLabel } from "./computerViewer";
 import { type Message } from "./bridge";
 import { useChat, useChatDraft, type SignOutNoticeCode } from "./useChat";
+import { useKelpTheme } from "./ThemeShell";
 import { useViewer } from "./useViewer";
 
 const DRAWER_WIDTH = 280;
@@ -78,6 +82,7 @@ function relativeAge(iso?: string): string {
 
 export default function App() {
   const chat = useChat();
+  const { mode, toggle, tokens } = useKelpTheme();
   // Rust is the authority on the mode; null while looking up and after an
   // unusable answer. Only a confirmed hosted backend gets auth and the viewer.
   const hosted = chat.mode === "hosted";
@@ -183,6 +188,7 @@ export default function App() {
 
   const canSend = chat.phase === "ready" && !chat.actionsBlocked && Boolean(chat.sendTarget && draft.trim()) &&
     !chat.busy && !chat.dispatchPending;
+  const hasDraft = draft.trim().length > 0;
   const submit = () => {
     if (canSend) void submitDraft(chat.sendTarget);
   };
@@ -201,8 +207,8 @@ export default function App() {
           "& .MuiDrawer-paper": {
             width: DRAWER_WIDTH,
             boxSizing: "border-box",
-            borderRight: "1px solid rgba(25,24,23,0.08)",
-            background: "#F6F3EC",
+            borderRight: `1px solid ${tokens.hairlineBorder}`,
+            background: tokens.sidebarSurface,
             display: "flex",
             flexDirection: "column",
           },
@@ -213,6 +219,20 @@ export default function App() {
             kelp
           </Typography>
           <Box sx={{ flex: 1 }} />
+          <Tooltip
+            title={mode === "dark" ? "Light" : "Dark"}
+            placement="left"
+            enterDelay={400}
+          >
+            <IconButton
+              size="small"
+              aria-label="Toggle theme"
+              onClick={toggle}
+              sx={{ color: "text.secondary" }}
+            >
+              {mode === "dark" ? <LightModeRoundedIcon fontSize="small" /> : <DarkModeRoundedIcon fontSize="small" />}
+            </IconButton>
+          </Tooltip>
           <Tooltip title="Search">
             <IconButton
               size="small"
@@ -250,6 +270,7 @@ export default function App() {
               bgcolor: "background.paper",
               border: "1px solid",
               borderColor: "divider",
+              "&:focus-within": { borderColor: tokens.focusRing },
             }}
           >
             <SearchRoundedIcon sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0 }} />
@@ -278,7 +299,7 @@ export default function App() {
           ) : (
             <>
               <Stack direction="row" alignItems="center" spacing={0.75} sx={{ px: 1, pt: 0.75, pb: 0.75 }}>
-                <Box sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: "primary.main" }} />
+                <Box sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: tokens.textMuted }} />
                 <Typography sx={{ fontSize: 12, fontWeight: 600, color: "text.primary" }}>
                   Kelp
                 </Typography>
@@ -304,11 +325,17 @@ export default function App() {
                       mb: 0.25,
                       borderRadius: "10px",
                       cursor: chat.actionsBlocked ? "default" : "pointer",
-                      bgcolor: active ? "background.paper" : "transparent",
+                      bgcolor: active ? tokens.selectedRowSurface : "transparent",
                       border: "1px solid",
-                      borderColor: active ? "divider" : "transparent",
-                      boxShadow: active ? "0 1px 2px rgba(16,24,40,0.07)" : "none",
-                      "&:hover": { bgcolor: active ? "background.paper" : "action.hover" },
+                      borderColor: active ? tokens.hairlineBorder : "transparent",
+                      boxShadow: active
+                        ? mode === "dark"
+                          ? `inset 2px 0 0 ${tokens.accent}, 0 8px 22px rgba(0,0,0,0.35)`
+                          : `inset 2px 0 0 ${tokens.accent}, 0 1px 2px rgba(16,24,40,0.07)`
+                        : "none",
+                      "&:hover": {
+                        bgcolor: active ? tokens.selectedRowSurface : "action.hover",
+                      },
                     }}
                   >
                     <Stack direction="row" alignItems="center" spacing={0.75}>
@@ -318,7 +345,7 @@ export default function App() {
                           height: 6,
                           borderRadius: "50%",
                           flexShrink: 0,
-                          bgcolor: active ? "primary.main" : "text.disabled",
+                          bgcolor: active ? tokens.accent : tokens.textMuted,
                         }}
                       />
                       <Typography noWrap sx={{ fontSize: 13, color: "text.primary", flex: 1 }}>
@@ -373,7 +400,7 @@ export default function App() {
           direction="row"
           alignItems="center"
           spacing={1}
-          sx={{ px: 3, py: 1.5, borderBottom: "1px solid rgba(25,24,23,0.08)" }}
+          sx={{ px: 3, py: 1.5, borderBottom: `1px solid ${tokens.hairlineBorder}` }}
         >
           <Tabs
             value={hosted && computerOpen ? "computer" : "chat"}
@@ -473,7 +500,7 @@ export default function App() {
           </Alert>
         )}
 
-        <Box sx={{ flex: 1, overflowY: "auto", px: 3, py: 3 }}>
+        <Box sx={{ flex: 1, overflowY: "auto", px: 3, py: 3, scrollbarGutter: "stable both-edges" }}>
           {chat.messages.length > 0 ? (
             <Stack spacing={2.5} sx={{ maxWidth: 760, mx: "auto" }}>
               {chat.messages.map((message) => (
@@ -507,6 +534,19 @@ export default function App() {
                     onClick={() => {
                       setDraft(suggestion);
                     }}
+                    sx={{
+                      borderColor: tokens.hairlineBorder,
+                      bgcolor: tokens.raisedSurface,
+                      color: tokens.textPrimary,
+                      "& .MuiChip-label": { color: tokens.textPrimary },
+                      "&:hover": { bgcolor: "action.hover", borderColor: tokens.textMuted },
+                      "&.Mui-disabled": {
+                        opacity: 1,
+                        borderColor: tokens.hairlineBorder,
+                        color: tokens.textSecondary,
+                        "& .MuiChip-label": { color: tokens.textSecondary },
+                      },
+                    }}
                   />
                 ))}
               </Stack>
@@ -522,11 +562,20 @@ export default function App() {
             sx={{
               maxWidth: 760,
               mx: "auto",
-              border: "1px solid rgba(25,24,23,0.12)",
+              border: `1px solid ${tokens.hairlineBorder}`,
               borderRadius: 4,
               px: 1.5,
               py: 1,
-              background: "#FFFFFF",
+              background: tokens.raisedSurface,
+              boxShadow: mode === "dark" ? "0 10px 30px rgba(0,0,0,0.35)" : "none",
+              transition: "border-color 140ms ease, box-shadow 140ms ease",
+              "&:focus-within": {
+                borderColor: tokens.focusRing,
+                boxShadow:
+                  mode === "dark"
+                    ? `0 0 0 3px ${tokens.focusRing}2E, 0 10px 30px rgba(0,0,0,0.35)`
+                    : `0 0 0 3px ${tokens.focusRing}24`,
+              },
             }}
           >
             <Tooltip title="Attach a file">
@@ -546,7 +595,7 @@ export default function App() {
               placeholder={
                 chat.activeId
                   ? chat.messages.length === 0
-                    ? `Ask Kelp… e.g. ${SUGGESTIONS[0]}`
+                    ? "Ask Kelp… e.g. Sort my inbox"
                     : "Ask Kelp…"
                   : "Start a new chat first"
               }
@@ -571,7 +620,7 @@ export default function App() {
                 aria-label="Stop"
                 disabled={chat.actionsBlocked}
                 onClick={() => void chat.stop()}
-                sx={{ background: "rgba(25,24,23,0.08)" }}
+                sx={{ background: "action.hover", color: "text.secondary" }}
               >
                 <StopRoundedIcon fontSize="small" />
               </IconButton>
@@ -582,10 +631,14 @@ export default function App() {
                 onClick={submit}
                 disabled={!canSend}
                 sx={{
-                  background: "primary.main",
-                  color: "primary.contrastText",
-                  "&:hover": { background: "primary.dark" },
-                  "&.Mui-disabled": { background: "rgba(25,24,23,0.08)" },
+                  background: hasDraft ? tokens.accent : "action.hover",
+                  color: hasDraft ? tokens.accentContrast : tokens.textMuted,
+                  "&:hover": { background: hasDraft ? tokens.accent : "action.selected" },
+                  "&.Mui-disabled": {
+                    background: hasDraft ? tokens.accent : "action.hover",
+                    color: hasDraft ? tokens.accentContrast : tokens.textMuted,
+                    opacity: hasDraft ? 0.7 : 1,
+                  },
                 }}
               >
                 <ArrowUpwardRoundedIcon fontSize="small" />
@@ -699,30 +752,54 @@ function MessageRow({
   computer?: ComputerCardHost;
 }) {
   const mine = message.role === "user";
+  const theme = useTheme();
+  const kelp = theme.kelp;
+  const bodyText = message.blocks
+    .map((block) => (block.type === "text" ? block.text ?? "" : ""))
+    .join(" ")
+    .trim();
+  const bubbleRadius = bodyText.length <= 72 && !bodyText.includes("\n") ? "10px" : "14px";
   // A message can carry only tool, approval, or artifact blocks — no text — so
   // "thinking…" is only right when there is genuinely nothing to render yet.
   const renderable =
     message.blocks.some((block) => (block.type === "text" ? Boolean(block.text) : true)) ||
     (message.sources?.length ?? 0) > 0;
   return (
-    <Stack direction={mine ? "row-reverse" : "row"} spacing={1.5} alignItems="flex-start">
+    <Stack
+      direction={mine ? "row-reverse" : "row"}
+      spacing={1.5}
+      alignItems="flex-start"
+      justifyContent="center"
+    >
       <Avatar
         sx={{
           width: 30,
           height: 30,
-          bgcolor: mine ? "rgba(25,24,23,0.08)" : "primary.main",
-          color: mine ? "text.primary" : "primary.contrastText",
+          bgcolor: mine ? kelp.hairlineBorder : kelp.textSecondary,
+          color: mine ? "text.primary" : kelp.appBackground,
         }}
       >
         {mine ? "A" : <SmartToyRoundedIcon sx={{ fontSize: 18 }} />}
       </Avatar>
       <Box
         sx={{
-          maxWidth: "76%",
+          maxWidth: "min(76%, 490px)",
+          minWidth: 0,
           px: 2,
           py: 1.25,
-          borderRadius: 3,
-          background: mine ? "rgba(214,232,216,0.7)" : "transparent",
+          borderRadius: bubbleRadius,
+          // Tail corner: the corner nearest the avatar stays tight, while the
+          // body radius is capped so a one-line bubble is not a capsule.
+          borderTopRightRadius: mine ? "4px" : bubbleRadius,
+          borderTopLeftRadius: mine ? bubbleRadius : "4px",
+          background:
+            theme.palette.mode === "dark"
+              ? mine
+                ? kelp.selectedRowSurface
+                : "transparent"
+              : mine
+                ? "rgba(214,232,216,0.7)"
+                : "transparent",
         }}
       >
         {renderable ? (
@@ -731,6 +808,9 @@ function MessageRow({
           <MessagePlaceholder message={message} />
         )}
       </Box>
+      {/* Balances the avatar gutter on the other side so the text column,
+          not the avatar+text pair, is what sits on the pane's centre line. */}
+      <Box aria-hidden sx={{ width: 42, flexShrink: 0 }} />
     </Stack>
   );
 }

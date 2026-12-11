@@ -21,6 +21,16 @@ export async function openFullApp(): Promise<void> {
   await hideOverlay();
 }
 
+/** Open an http(s) link in the system browser, never in the app window. */
+export async function openExternal(url: string): Promise<void> {
+  if (!/^https?:\/\//i.test(url)) return;
+  if (!isTauri()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await call("open_external", { url });
+}
+
 /**
  * Resize and re-park in one step. Rust owns the placement so the panel keeps
  * its bottom edge on the orb while it grows upward.

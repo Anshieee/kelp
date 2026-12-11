@@ -27,6 +27,10 @@ import { isTauri } from "./tauri";
 
 export type Phase = "loading" | "signed-out" | "ready" | "error";
 
+/** A live turn may go this long without any content or lifecycle frame before
+ *  the client declares it failed and gives the composer back. */
+const TURN_SILENCE_TIMEOUT_MS = 120_000;
+
 // The composer can only pass a token minted for its exact selection. Thread
 // ids alone would let a handler captured in A post into a later A after A→B→A.
 declare const sendTargetBrand: unique symbol;
@@ -184,6 +188,10 @@ export function useChat() {
   const emptyCreateTargetRef = useRef<EmptyCreateTarget | null>(null);
   const [dispatchPending, setDispatchPending] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
+  const messagesRef = useRef<Message[]>([]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const [streamState, setStreamState] = useState<string>("closed");
   const [busy, setBusy] = useState(false);
   const [turnId, setTurnId] = useState<string | null>(null);
@@ -191,6 +199,39 @@ export function useChat() {
   const [lifecyclePending, setLifecyclePending] = useState(false);
 
   const selectionRef = useRef<Selection | null>(null);
+
+  const failTurn = useCallback((item: Selection, code: string, message: string) => {
+    item.busy = false;
+    item.pending = false;
+    setBusy(false);
+    setTurnStatus("error");
+    if (selectionRef.current === item) setDispatchPending(false);
+    setFailure({ status: 0, code, message, retryable: true });
+    const ended = item.turnId;
+    if (ended === null) return;
+    setMessages((current) => {
+      let touched = false;
+      const next = current.map((entry) => {
+        if (entry.role !== "assistant" || entry.turn_id !== ended || entry.status === "error") return entry;
+        touched = true;
+        return { ...entry, status: "error" };
+      });
+      return touched ? next : current;
+    });
+  }, []);
+
+  // The single turn watchdog: any transcript update restarts it, and a
+  // finished turn drops `busy` so it cannot fire. A silent turn is failed
+  // locally, which restores Send and offers the turn retry.
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => {
+      const item = selectionRef.current;
+      if (!item?.busy) return;
+      failTurn(item, "turn_timeout", "The reply failed: the server went quiet. Retry the turn.");
+    }, TURN_SILENCE_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [busy, failTurn, messages, turnId]);
   const listenReady = useRef<(() => Promise<boolean>) | null>(null);
   const nativeTail = useRef<Promise<void>>(Promise.resolve());
   const registration = useRef<{ threadId: string; generation: HostedGeneration | undefined } | null>(null);
@@ -870,6 +911,24 @@ export function useChat() {
       return item.armed || reopening ? item : null;
     };
 
+    const turnsWithContent = new Set<string>();
+    const hasContentForTurn = (turn: string | null) => {
+      if (turn === null) return true;
+      if (turnsWithContent.has(turn)) return true;
+      return messagesRef.current.some((entry) =>
+        entry.role === "assistant" && entry.turn_id === turn &&
+        (entry.blocks.length > 0 || (entry.sources?.length ?? 0) > 0));
+    };
+    const isContentEvent = (payload: ChatEvent) => {
+      const type = payload.event ?? String(payload.data?.type ?? "");
+      if (type === "message_created") {
+        const message = payload.data?.message as Message | undefined;
+        return Boolean(message && (message.blocks.length > 0 || (message.sources?.length ?? 0) > 0));
+      }
+      if (type === "token_delta") return Boolean(payload.data?.text);
+      return type !== "thread_updated" && type !== "turn_started" && type !== "turn_finished";
+    };
+
     const apply = (payload: ChatEvent) => {
       const item = matching(payload);
       if (!item || item.transcriptCursor === null || item.lifecycleCursor === null) return;
@@ -885,6 +944,9 @@ export function useChat() {
       const project = seq === null || seq > item.transcriptCursor;
       const lifecycle = seq === null ? item.catchUpThrough === null : seq > item.lifecycleCursor;
       if (!project && !lifecycle) return;
+      if (item.turnId !== null) {
+        if (project && isContentEvent(payload)) turnsWithContent.add(item.turnId);
+      }
 
       // Blocks (text, tool calls, approvals, artifacts, sources) are projected
       // only beyond the snapshot watermark; lifecycle catch-up may replay
@@ -904,10 +966,16 @@ export function useChat() {
         setBusy(true);
         setTurnStatus(null);
         setTurnId(item.turnId);
+        if (item.turnId !== null) turnsWithContent.delete(item.turnId);
       } else if (lifecycle && type === "turn_finished") {
+        const ended = item.turnId;
         item.busy = false;
         setBusy(false);
-        setTurnStatus(String(data.message_status ?? data.reason ?? "") || null);
+        if (!hasContentForTurn(ended)) {
+          failTurn(item, "empty_reply", "The reply failed: the server returned no content. Retry the turn.");
+        } else {
+          setTurnStatus(String(data.message_status ?? data.reason ?? "") || null);
+        }
         void refreshThreads(true);
       } else if (lifecycle && type === "thread_updated") {
         void refreshThreads(true);
@@ -944,6 +1012,9 @@ export function useChat() {
       item.registrationAck = false;
       item.interrupted = true;
       setSendTarget(null);
+      item.busy = false;
+      setBusy(false);
+      setTurnStatus("error");
       setFailure({
         status: payload.status ?? 0,
         code: "stream_error",

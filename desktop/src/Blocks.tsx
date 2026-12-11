@@ -4,6 +4,7 @@ import ComputerCard from "./ComputerCard";
 import type { ViewerStatus } from "./computerViewer";
 import type { Approval, Message, Source } from "./bridge";
 import { isApprovalBlock, isArtifactBlock, isToolBlock, type ToolBlock } from "./chatEvents";
+import { Markdown } from "./markdown";
 
 const TOOL_STATUS: Record<string, string> = {
   running: "running…",
@@ -213,11 +214,14 @@ export function MessageBody({
       {message.blocks.map((block, index) => {
         if (block.type === "text") {
           const text = block.text ?? "";
-          return text ? (
+          if (!text) return null;
+          return message.role === "assistant" ? (
+            <Markdown key={index} text={text} />
+          ) : (
             <Typography key={index} variant="body1" sx={{ whiteSpace: "pre-wrap" }}>
               {text}
             </Typography>
-          ) : null;
+          );
         }
         if (isToolBlock(block)) return <ToolRow key={index} block={block} computer={computer} />;
         if (isApprovalBlock(block)) {
@@ -251,8 +255,8 @@ export function MessagePlaceholder({ message }: { message: Message }) {
   }
   if (message.status === "complete") {
     return (
-      <Typography variant="caption" color="text.secondary">
-        No reply.
+      <Typography variant="caption" color="error">
+        The reply failed: no content was returned. Retry the turn.
       </Typography>
     );
   }

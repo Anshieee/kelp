@@ -527,3 +527,147 @@ body {
     border-right-color: #8a5a00;
   }
 }
+
+/* Dark setup follows the same semantic variables the app theme publishes.
+   Light keeps every rule above; only the surfaces and semantic roles below
+   change, so the two windows agree without duplicating the layout. */
+[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+[data-theme="dark"] body {
+  background: var(--kelp-app-background);
+  color: var(--kelp-text-primary);
+}
+
+[data-theme="dark"] .setup-card {
+  background: var(--kelp-raised-surface);
+  border-color: var(--kelp-hairline-border);
+  box-shadow: none;
+}
+
+[data-theme="dark"] .provider-card {
+  background: var(--kelp-sidebar-surface);
+  border-color: var(--kelp-hairline-border);
+  box-shadow: none;
+}
+
+[data-theme="dark"] .setup-eyebrow,
+[data-theme="dark"] .setup-caption,
+[data-theme="dark"] .setup-live,
+[data-theme="dark"] .setup-detail,
+[data-theme="dark"] .setup-note,
+[data-theme="dark"] .provider-summary,
+[data-theme="dark"] .provider-field,
+[data-theme="dark"] .provider-note,
+[data-theme="dark"] .provider-button--quiet {
+  color: var(--kelp-text-secondary);
+}
+
+[data-theme="dark"] .setup-step {
+  color: var(--kelp-text-muted);
+}
+
+[data-theme="dark"] .setup-step-mark {
+  background: var(--kelp-raised-surface);
+  border-color: var(--kelp-hairline-border);
+}
+
+[data-theme="dark"] .setup-step--done,
+[data-theme="dark"] .setup-step--current,
+[data-theme="dark"] .setup-step--done .setup-step-mark,
+[data-theme="dark"] .setup-step--current .setup-step-mark {
+  color: var(--kelp-accent);
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+}
+
+[data-theme="dark"] .setup-step--current .setup-step-mark {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--kelp-accent) 22%, transparent);
+}
+
+[data-theme="dark"] .setup-step--failed,
+[data-theme="dark"] .setup-step--failed .setup-step-mark,
+[data-theme="dark"] .setup-live--error {
+  color: #e39a8d;
+  background: #e39a8d;
+  border-color: #e39a8d;
+}
+
+[data-theme="dark"] .setup-live--busy {
+  color: #d6b36a;
+}
+
+[data-theme="dark"] .setup-button--primary,
+[data-theme="dark"] .provider-button--primary {
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+  color: var(--kelp-accent-contrast);
+}
+
+[data-theme="dark"] .setup-button--primary:hover:not(:disabled),
+[data-theme="dark"] .provider-button--primary:hover:not(:disabled) {
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+  filter: brightness(1.08);
+}
+
+[data-theme="dark"] .setup-button--secondary {
+  background: transparent;
+  border-color: var(--kelp-hairline-border);
+  color: var(--kelp-text-primary);
+}
+
+[data-theme="dark"] .setup-button--secondary:hover:not(:disabled) {
+  border-color: var(--kelp-text-muted);
+}
+
+[data-theme="dark"] .setup-button--quiet:hover:not(:disabled),
+[data-theme="dark"] .provider-button--quiet:hover:not(:disabled) {
+  color: var(--kelp-text-primary);
+}
+
+[data-theme="dark"] .setup-button:focus-visible,
+[data-theme="dark"] .provider-button:focus-visible,
+[data-theme="dark"] .provider-field input:focus-visible,
+[data-theme="dark"] .provider-field select:focus-visible,
+[data-theme="dark"] .setup-title:focus-visible {
+  outline-color: var(--kelp-focus-ring);
+}
+
+[data-theme="dark"] .provider-pill {
+  background: transparent;
+  border-color: var(--kelp-hairline-border);
+  color: var(--kelp-text-secondary);
+}
+
+[data-theme="dark"] .provider-card[data-provider-state="configured"] .provider-pill {
+  color: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+  background: transparent;
+}
+
+[data-theme="dark"] .provider-card[data-provider-state="unavailable"] .provider-pill {
+  color: #e39a8d;
+  border-color: #e39a8d;
+  background: transparent;
+}
+
+[data-theme="dark"] .provider-field input,
+[data-theme="dark"] .provider-field select {
+  background: var(--kelp-raised-surface);
+  border-color: var(--kelp-hairline-border);
+  color: var(--kelp-text-primary);
+}
+
+[data-theme="dark"] .provider-field input:hover,
+[data-theme="dark"] .provider-field select:hover {
+  border-color: var(--kelp-text-muted);
+}
+
+[data-theme="dark"] .setup-spinner {
+  border-color: var(--kelp-hairline-border);
+  border-top-color: #d6b36a;
+  border-right-color: #d6b36a;
+}
+

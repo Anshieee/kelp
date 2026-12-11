@@ -1,9 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { ThemeProvider } from "@mui/material/styles";
 
 import OverlayPanel from "./OverlayPanel";
-import { theme } from "./theme";
+import { ThemeShell } from "./ThemeShell";
 
 const host = document.getElementById("root");
 if (!host) throw new Error("missing #root");
@@ -12,8 +11,8 @@ if (!host) throw new Error("missing #root");
 // which would fill the transparent window. The reset lives in overlay.html.
 createRoot(host).render(
   <StrictMode>
-    <ThemeProvider theme={theme}>
+    <ThemeShell baseline={false}>
       <OverlayPanel />
-    </ThemeProvider>
+    </ThemeShell>
   </StrictMode>,
 );

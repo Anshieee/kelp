@@ -61,6 +61,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { initThemeMode } from "./themeMode";
+
+// The setup window is plain CSS, so it follows the same stored/OS theme by
+// publishing the semantic palette as CSS variables before the first render.
+initThemeMode();
+
 import { isTauri } from "./tauri";
 
 /**

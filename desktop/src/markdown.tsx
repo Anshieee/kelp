@@ -1,0 +1,257 @@
+import type { ReactNode } from "react";
+import { Box, Link, Typography } from "@mui/material";
+import { useTheme } from "@mui/material/styles";
+
+import { openExternal } from "./tauri";
+
+const MONO = '"SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace';
+const INLINE_PATTERN =
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_|\[[^\]\n]+\]\([^)\s]+\))/g;
+
+function InlineCode({ children }: { children: ReactNode }) {
+  const kelp = useTheme().kelp;
+  return (
+    <Box
+      component="code"
+      sx={{
+        px: 0.5,
+        py: 0.1,
+        borderRadius: "4px",
+        border: `1px solid ${kelp.codeBorder}`,
+        bgcolor: kelp.inlineCodeSurface,
+        color: kelp.codeText,
+        fontFamily: MONO,
+        fontSize: "0.92em",
+        whiteSpace: "break-word",
+      }}
+    >
+      {children}
+    </Box>
+  );
+}
+
+function renderInline(text: string, keyPrefix: string): ReactNode[] {
+  // A numeric marker glued to its content ("1.If", "1)**bold**") still reads
+  // as a marker. Keep one real space in the DOM and add a small explicit gap,
+  // because the font's normal space is visually tight at heading sizes. A
+  // decimal ("1.2") is untouched.
+  let markerNode: ReactNode = null;
+  const marker = /^(\d+[.)])(\s*)(?=\D)/.exec(text);
+  if (marker) {
+    markerNode = (
+      <span key={`${keyPrefix}-marker`} style={{ marginRight: "0.25em" }}>
+        {marker[1]}
+      </span>
+    );
+    text = ` ${text.slice(marker[0].length)}`;
+  }
+  const nodes: ReactNode[] = [];
+  const pattern = new RegExp(INLINE_PATTERN.source, "g");
+  let last = 0;
+  let index = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) nodes.push(text.slice(last, match.index));
+    const token = match[0];
+    const key = `${keyPrefix}-${index++}`;
+    if (token.startsWith("`")) {
+      nodes.push(<InlineCode key={key}>{token.slice(1, -1)}</InlineCode>);
+    } else if (token.startsWith("**") || token.startsWith("__")) {
+      nodes.push(<strong key={key}>{renderInline(token.slice(2, -2), key)}</strong>);
+    } else if (token.startsWith("*") || token.startsWith("_")) {
+      nodes.push(<em key={key}>{renderInline(token.slice(1, -1), key)}</em>);
+    } else {
+      const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
+      const href = link?.[2] ?? "";
+      if (link && /^https?:\/\//i.test(href)) {
+        nodes.push(
+          <Link
+            key={key}
+            href={href}
+            underline="hover"
+            onClick={(event) => {
+              event.preventDefault();
+              void openExternal(href);
+            }}
+            sx={{ color: "primary.main", cursor: "pointer" }}
+          >
+            {renderInline(link[1], key)}
+          </Link>,
+        );
+      } else {
+        nodes.push(token);
+      }
+    }
+    last = match.index + token.length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return markerNode ? [markerNode, ...nodes] : nodes;
+}
+
+function CodeBlock({ code, language }: { code: string; language?: string }) {
+  const kelp = useTheme().kelp;
+  return (
+    <Box
+      sx={{
+        my: 1,
+        minWidth: 0,
+        maxWidth: "100%",
+        borderRadius: "25px",
+        border: `1px solid ${kelp.codeBorder}`,
+        bgcolor: kelp.codeSurface,
+        overflow: "hidden",
+      }}
+    >
+      {language ? (
+        <Box
+          sx={{
+            display: "flex",
+            alignItems: "center",
+            minHeight: 30,
+            pt: 1,
+            pb: 0.5,
+            px: 1.75,
+            bgcolor: kelp.inlineCodeSurface,
+            borderBottom: `1px solid ${kelp.codeBorder}`,
+            color: kelp.textSecondary,
+            fontSize: 10.5,
+            fontWeight: 600,
+            letterSpacing: "0.04em",
+            textTransform: "uppercase",
+          }}
+        >
+          {language}
+        </Box>
+      ) : null}
+      <Box
+        component="pre"
+        sx={{
+          m: 0,
+          pt: 1,
+          pb: 1.75,
+          px: 1.75,
+          minWidth: 0,
+          maxWidth: "100%",
+          overflowX: "auto",
+          whiteSpace: "pre",
+          fontFamily: MONO,
+          fontSize: 12,
+          lineHeight: 1.55,
+          color: kelp.codeText,
+        }}
+      >
+        <code>{code}</code>
+      </Box>
+    </Box>
+  );
+}
+
+function MarkdownList({
+  ordered,
+  items,
+  keyPrefix,
+}: {
+  ordered: boolean;
+  items: string[];
+  keyPrefix: string;
+}) {
+  const Tag = ordered ? "ol" : "ul";
+  return (
+    <Box
+      component={Tag}
+      sx={{
+        my: 0.75,
+        pl: 2.75,
+        "& li": { mb: 0.35, pl: 0.25 },
+        "& li::marker": { color: "text.secondary" },
+      }}
+    >
+      {items.map((item, index) => (
+        <li key={`${keyPrefix}-${index}`}>{renderInline(item, `${keyPrefix}-${index}`)}</li>
+      ))}
+    </Box>
+  );
+}
+
+const isBlockStart = (line: string) =>
+  /^\s*```/.test(line) || /^#{1,3}\s+/.test(line) || /^\s*[-*+]\s+/.test(line) ||
+  /^\s*\d+[.)](?:\s+|(?=[^\d\s]))/.test(line);
+
+/**
+ * Small markdown renderer for assistant replies: headings 1-3, emphasis,
+ * inline code, fenced code, lists and http(s) links. Deliberately not a full
+ * CommonMark implementation; it lives alone so a real renderer can replace it.
+ */
+export function Markdown({ text }: { text: string }) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: ReactNode[] = [];
+  let i = 0;
+  let key = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const fence = /^\s*```([\w.+-]*)\s*$/.exec(line);
+    if (fence) {
+      const code: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push(<CodeBlock key={`code-${key++}`} code={code.join("\n")} language={fence[1]} />);
+      continue;
+    }
+    const heading = /^(#{1,3})\s+(.+)$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      blocks.push(
+        <Typography
+          key={`h-${key++}`}
+          component={`h${level}` as "h1" | "h2" | "h3"}
+          sx={{
+            mt: level === 1 ? 1.5 : 1.25,
+            mb: 0.5,
+            fontSize: [19, 16, 14][level - 1],
+            fontWeight: 600,
+            lineHeight: 1.3,
+            letterSpacing: level === 1 ? "-0.02em" : undefined,
+          }}
+        >
+          {renderInline(heading[2], `h-${key}`)}
+        </Typography>,
+      );
+      i += 1;
+      continue;
+    }
+    const unordered = /^\s*[-*+]\s+/.exec(line);
+    const ordered = /^\s*\d+[.)](?:\s+|(?=[^\d\s]))/.exec(line);
+    if (unordered || ordered) {
+      const items: string[] = [];
+      const marker = ordered ? /^\s*\d+[.)](?:\s+|(?=[^\d\s]))/ : /^\s*[-*+]\s+/;
+      while (i < lines.length && marker.test(lines[i])) {
+        items.push(lines[i].replace(marker, ""));
+        i += 1;
+      }
+      blocks.push(
+        <MarkdownList key={`list-${key++}`} ordered={Boolean(ordered)} items={items} keyPrefix={`list-${key}`} />,
+      );
+      continue;
+    }
+    const paragraph = [line];
+    i += 1;
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+      paragraph.push(lines[i]);
+      i += 1;
+    }
+    blocks.push(
+      <Typography key={`p-${key++}`} variant="body1" sx={{ my: 0.5, lineHeight: 1.6 }}>
+        {renderInline(paragraph.join(" "), `p-${key}`)}
+      </Typography>,
+    );
+  }
+  return <Box sx={{ minWidth: 0, maxWidth: "100%" }}>{blocks}</Box>;
+}

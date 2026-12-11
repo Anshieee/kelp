@@ -244,6 +244,30 @@ fn open_main(app: tauri::AppHandle) {
         .build();
 }
 
+/// Open one validated http(s) link in the system browser. The webview never
+/// navigates itself: markdown links call this command instead of following href.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let link = url.trim();
+    if link.len() > 2048
+        || !(link.starts_with("http://") || link.starts_with("https://"))
+        || link.bytes().any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err("unsupported link".into());
+    }
+    #[cfg(target_os = "linux")]
+    let child = std::process::Command::new("xdg-open").arg(link).spawn();
+    #[cfg(target_os = "macos")]
+    let child = std::process::Command::new("open").arg(link).spawn();
+    #[cfg(target_os = "windows")]
+    let child = std::process::Command::new("cmd")
+        .args(["/C", "start", "", link])
+        .spawn();
+    child
+        .map(|_| ())
+        .map_err(|_| "could not open link".to_string())
+}
+
 /// Debug scaffold: ask the main window to fabricate an inline computer card.
 ///
 /// The webview gates this behind `import.meta.env.DEV`, so a release build
@@ -552,6 +576,7 @@ fn run_hosted() {
             toggle_overlay,
             resize_overlay,
             open_main,
+            open_external,
             debug_computer_card,
             bridge::bridge_server_url,
             bridge::bridge_server_status,
@@ -600,6 +625,7 @@ fn run_local() {
             toggle_overlay,
             resize_overlay,
             open_main,
+            open_external,
             debug_computer_card,
             bridge::bridge_server_url,
             bridge::bridge_server_status,
