@@ -103,18 +103,31 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 function CodeBlock({ code, language }: { code: string; language?: string }) {
   const kelp = useTheme().kelp;
   const preRef = useRef<HTMLPreElement | null>(null);
-  const [overflowing, setOverflowing] = useState(false);
+  const [indicator, setIndicator] = useState({ overflowing: false, left: 0, width: 0 });
   useEffect(() => {
     const element = preRef.current;
     if (!element) return;
-    const check = () => setOverflowing(element.scrollWidth > element.clientWidth + 1);
-    check();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(check);
+    const read = () => {
+      const scrollWidth = element.scrollWidth;
+      const clientWidth = element.clientWidth;
+      const isOverflowing = scrollWidth > clientWidth + 1;
+      const width = isOverflowing
+        ? Math.min(100, Math.max(8, (clientWidth / scrollWidth) * 100))
+        : 0;
+      const left = isOverflowing
+        ? Math.min(100 - width, (element.scrollLeft / scrollWidth) * 100)
+        : 0;
+      setIndicator({ overflowing: isOverflowing, left, width });
+    };
+    read();
+    element.addEventListener("scroll", read, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(read);
     observer?.observe(element);
-    window.addEventListener("resize", check);
+    window.addEventListener("resize", read);
     return () => {
+      element.removeEventListener("scroll", read);
       observer?.disconnect();
-      window.removeEventListener("resize", check);
+      window.removeEventListener("resize", read);
     };
   }, [code, language]);
   return (
@@ -163,18 +176,10 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
           px: 1.75,
           minWidth: 0,
           maxWidth: "100%",
-          overflowX: overflowing ? "scroll" : "hidden",
+          overflowX: indicator.overflowing ? "scroll" : "hidden",
           overscrollBehaviorX: "contain",
-          scrollbarWidth: "thin",
-          "&::-webkit-scrollbar": { height: 8 },
-          "&::-webkit-scrollbar-thumb": {
-            borderRadius: 4,
-            backgroundColor: kelp.textMuted,
-          },
-          "&::-webkit-scrollbar-thumb:hover": {
-            backgroundColor: kelp.textSecondary,
-          },
-          "&::-webkit-scrollbar-track": { backgroundColor: kelp.codeSurface },
+          scrollbarWidth: "none",
+          "&::-webkit-scrollbar": { display: "none" },
           whiteSpace: "pre",
           fontFamily: MONO,
           fontSize: 12,
@@ -184,7 +189,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
       >
         <code>{code}</code>
       </Box>
-      {overflowing ? (
+      {indicator.overflowing ? (
         <Box
           aria-hidden="true"
           sx={{
@@ -197,6 +202,33 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
             background: `linear-gradient(to right, transparent, ${kelp.codeSurface} 85%)`,
           }}
         />
+      ) : null}
+      {indicator.overflowing ? (
+        <Box
+          aria-hidden="true"
+          sx={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: 3,
+            zIndex: 1,
+            pointerEvents: "none",
+            bgcolor: kelp.hairlineBorder,
+          }}
+        >
+          <Box
+            sx={{
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              left: `${indicator.left}%`,
+              width: `${indicator.width}%`,
+              borderRadius: 2,
+              bgcolor: kelp.textPrimary,
+            }}
+          />
+        </Box>
       ) : null}
     </Box>
   );
