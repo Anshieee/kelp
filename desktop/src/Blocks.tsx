@@ -218,7 +218,17 @@ export function MessageBody({
           return message.role === "assistant" ? (
             <Markdown key={index} text={text} />
           ) : (
-            <Typography key={index} variant="body1" sx={{ whiteSpace: "pre-wrap" }}>
+            <Typography
+              key={index}
+              variant="body1"
+              sx={{
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                wordBreak: "break-word",
+                minWidth: 0,
+                maxWidth: "100%",
+              }}
+            >
               {text}
             </Typography>
           );
