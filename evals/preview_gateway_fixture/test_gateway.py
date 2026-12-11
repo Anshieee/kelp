@@ -18,8 +18,12 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
-from gateway import (
+# `unittest discover -s evals/preview_gateway_fixture` puts this directory on
+# sys.path; the fixture is deliberately not a package, so mypy cannot resolve
+# the module and treats these names as Any (as it always has here).
+from gateway import (  # type: ignore[import-not-found]
     Gateway,
     Reservation,
     StoreFailure,
@@ -1867,7 +1871,7 @@ class GatewayTest(unittest.TestCase):
 
     def test_free_only_requires_explicit_bounded_request_limits(self) -> None:
         zero_prices = {self.MODEL: 0}
-        missing = [
+        missing: list[tuple[str, dict[str, Any]]] = [
             ("missing both", {}),
             ("missing global", {"free_account_limit": 2}),
             ("missing account", {"free_global_limit": 2}),
@@ -1892,7 +1896,7 @@ class GatewayTest(unittest.TestCase):
                         **limits,
                     )
 
-        paid_limits = [
+        paid_limits: list[tuple[str, dict[str, Any]]] = [
             ("paid account", {"free_account_limit": 2}),
             ("paid global", {"free_global_limit": 2}),
             ("paid both", {"free_account_limit": 2, "free_global_limit": 2}),
@@ -1911,12 +1915,13 @@ class GatewayTest(unittest.TestCase):
             ("free_global_limit", "free_global_request_limit", "free_account_limit"),
         )
         for field_name, message, other_name in cases:
+            limits: dict[str, Any] = {field_name: exact_maximum, other_name: 2}
             with self.subTest(field=field_name):
                 with self.assertRaisesRegex(ValueError, message):
                     self.make_gateway(
                         prices={self.MODEL: 0},
                         allow_positive=False,
-                        **{field_name: exact_maximum, other_name: 2},
+                        **limits,
                     )
 
     def test_free_request_limits_both_at_maximum_still_reserve(self) -> None:

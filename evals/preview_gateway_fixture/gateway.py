@@ -26,7 +26,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeGuard
 
 _ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 _MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -150,7 +150,7 @@ class _ParsedRequest:
     text: str = field(repr=False)
 
 
-def _is_int(value: object) -> bool:
+def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
