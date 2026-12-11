@@ -679,7 +679,13 @@ fn unguarded_control_interpreter_is_refused_and_reaped() {
 }
 
 const LOCAL_TURN_TEXT: &str = "rust-local-runtime-turn";
-const LOCAL_PROVIDER_TEXT: &str = "synthetic-rust-local-text-9f3a";
+// The reply ends in a character no configured value contains. Local's
+// per-launch owner/CSRF/session values are random hex, so a reply ending in a
+// hex character would, at random, end on the start of one; the model-output
+// filter then withholds that tail and marks it `[redacted]` (#88). Ending on
+// `.` keeps this exact-text assertion deterministic. The marker itself is
+// covered by tests/test_text_filter.py and tests/test_kernel_loop.py.
+const LOCAL_PROVIDER_TEXT: &str = "synthetic-rust-local-text-9f3a.";
 
 #[derive(Clone, Debug)]
 struct ProviderRequest {
@@ -864,7 +870,7 @@ fn provider_sse() -> Vec<u8> {
     ));
     body.push_str(&format!(
         "data: {}\n\n",
-        provider_chunk(json!({"content": "text-9f3a"}), None)
+        provider_chunk(json!({"content": "text-9f3a."}), None)
     ));
     body.push_str(&format!(
         "data: {}\n\n",

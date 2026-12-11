@@ -25,6 +25,7 @@ from chat.tool_projection import ToolProjection
 from kernel import CallableToolExecutor, RegistryToolExecutor, ToolCall, TurnBudget
 from kernel.events import TokenDelta, ToolCallFinished, ToolCallStarted
 from kernel.provider import ProviderFailure, StreamEnd, TextDelta, ToolCallReady, UsageReport
+from kernel.text_filter import REDACTION_MARKER
 from skills.builtin.docs_answer.handler import ARTIFACT_UNAVAILABLE_MESSAGE
 from skills.context import ApprovalRequest
 from skills.loader import SkillRegistry
@@ -4660,6 +4661,70 @@ def test_configured_value_carry_survives_a_tool_step_without_being_stored(
         continuation = json.dumps(provider.requests[1].messages)
         assert secret not in continuation
         assert prefix not in continuation
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("owner_head", "reply"),
+    [
+        ("a", f"synthetic-rust-local-text-9f3{REDACTION_MARKER}"),
+        ("3a", f"synthetic-rust-local-text-9f{REDACTION_MARKER}"),
+        ("9f3a", f"synthetic-rust-local-text-{REDACTION_MARKER}"),
+        ("b", "synthetic-rust-local-text-9f3a"),
+    ],
+    ids=["a", "3a", "9f3a", "no-carry"],
+)
+def test_withheld_value_prefix_is_marked_in_stream_storage_and_replay(
+    tmp_path: Path, owner_head: str, reply: str
+) -> None:
+    # Local passes its per-launch owner/CSRF/session hex values as scrub
+    # values; fixed stand-ins make the withheld prefix deterministic.
+    scrub = ((owner_head + "0" * 64)[:64], "5" * 32, "7" * 64)
+    scripts = [
+        [
+            TextDelta("synthetic-rust-local-"),
+            TextDelta("text-9f3a"),
+            UsageReport(10, 5, 15),
+            StreamEnd("stop"),
+        ],
+        text_script("follow up"),
+    ]
+    service, store, provider = make_service(tmp_path, scripts, scrub_values=scrub)
+    try:
+        thread = service.create_thread()
+
+        async def scenario() -> dict[str, Any]:
+            first = await send_and_wait(
+                service, thread["id"], "hello", client_turn_id="ct-marker-1"
+            )
+            await send_and_wait(
+                service, thread["id"], "again", client_turn_id="ct-marker-2"
+            )
+            return first
+
+        first = asyncio.run(scenario())
+
+        assert store.get_turn(first["turn_id"])["reason"] == "stop"
+        assistant = store.get_message(first["assistant_message_id"])
+        assert assistant["blocks"] == [{"type": "text", "text": reply}]
+        events = store.events_after(thread["id"])
+        streamed = "".join(
+            event["text"]
+            for event in events
+            if event["type"] == "token_delta"
+            and event["turn_id"] == first["turn_id"]
+        )
+        assert streamed == reply
+        dumped = json.dumps(events)
+        for value in scrub:
+            assert value not in dumped
+        # The marked reply is ordinary history for the next request.
+        assert provider.requests[1].messages == [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": "again"},
+        ]
     finally:
         store.close()
 

@@ -367,9 +367,15 @@ consumes an approval).
   `provider_error`. A trusted set outside the filter's count/size caps refuses
   the turn before any provider request. There is no inline replacement and no
   match source or offset in an error. This does not detect unconfigured,
-  rotated, differently-encoded, or cross-turn values, and an unresolved prefix
-  withheld at a normal stop/cancel/error is dropped rather than shown. Without
-  configured values the loop keeps its raw direct-caller behavior.
+  rotated, differently-encoded, or cross-turn values. An unresolved prefix is
+  never shown: at a normal end of turn (`stop` or `length`) the reply instead
+  ends with the fixed `[redacted]` marker, in the stream and the stored
+  message alike. The marker is omitted, and the prefix silently dropped, only
+  when a configured value could itself be completed by it (a value inside
+  `[redacted]` or ending with a prefix of it). At a cancel, error, or budget
+  stop the prefix is dropped without a marker; that turn is already marked as
+  stopped or failed. Without configured values the loop keeps its raw
+  direct-caller behavior.
 
 ---
 

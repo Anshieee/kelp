@@ -23,6 +23,19 @@ replacement string could itself be a configured value. ``close()`` is terminal
 for normal, error, and cancellation paths: it drops the unresolved carry,
 is idempotent, and makes later feeds inert.
 
+``finish()`` is the normal-end-of-turn variant of ``close()``. It is equally
+terminal and never releases the carry, but when a nonempty carry is withheld
+it returns the fixed ``REDACTION_MARKER`` so the caller can append it instead
+of silently ending the text early. The marker is fixed and carries no length,
+offset, or content of the withheld text. It is returned only when the
+configured set makes it provably safe to append after any emitted text: no
+value is a substring of the marker, and no value ends with a non-empty prefix
+of the marker. Any occurrence of a value in ``emitted + marker`` that touches
+the marker would need one of those two shapes, and the emitted text itself
+never holds a complete value. If the configured set fails that check,
+``finish()`` returns ``""`` and the carry is dropped exactly as ``close()``
+does.
+
 The overlap rule matters. If a shorter value completes *inside* a longer value
 that started earlier and is still unresolved, the boundary is the longer
 candidate's start, not the shorter match's start. For example, with values
@@ -74,6 +87,7 @@ __all__ = [
     "MAX_TOTAL_CHARS",
     "MAX_VALUES",
     "MAX_VALUE_CHARS",
+    "REDACTION_MARKER",
     "UnsupportedTextFilterConfiguration",
 ]
 
@@ -84,6 +98,11 @@ __all__ = [
 MAX_VALUES: Final = 64
 MAX_VALUE_CHARS: Final = 4096
 MAX_TOTAL_CHARS: Final = 16384
+
+#: Appended by the caller after ``finish()`` reports withheld text at a normal
+#: end of turn. It matches the ``[redacted]`` wording used by the chat
+#: scrubbers so a reader sees one redaction convention.
+REDACTION_MARKER: Final = "[redacted]"
 
 _CONFIG_ERROR = "unsupported text filter configuration"
 
@@ -139,6 +158,20 @@ class ConfiguredTextFilter:
             unique.append(value)
         empty = not unique
 
+        # The marker is only ever appended after emitted text, and emitted
+        # text never holds a complete value. A value occurrence that touches
+        # the marker therefore either starts inside it (the value is a
+        # substring of the marker) or starts in emitted text and ends inside
+        # it (the value ends with a non-empty prefix of the marker). Ruling out
+        # both shapes once here makes the marker safe after any emitted text.
+        marker_prefixes = tuple(
+            REDACTION_MARKER[:end] for end in range(1, len(REDACTION_MARKER) + 1)
+        )
+        marker_safe = not any(
+            value in REDACTION_MARKER or value.endswith(marker_prefixes)
+            for value in unique
+        )
+
         transitions: list[dict[str, int]] = [{}]
         failure: list[int] = [0]
         depth: list[int] = [0]
@@ -179,6 +212,7 @@ class ConfiguredTextFilter:
         self._depth = tuple(depth)
         self._matches = tuple(matches)
         self._empty = empty
+        self._marker_safe = marker_safe
         self._state = 0
         self._carry = ""
         self._matched = False
@@ -239,6 +273,20 @@ class ConfiguredTextFilter:
         self._closed = True
         self._state = 0
         self._carry = ""
+
+    def finish(self) -> str:
+        """Terminate at a normal end of turn, marking withheld text.
+
+        Returns ``REDACTION_MARKER`` when a nonempty carry is withheld and the
+        configured set cannot be completed by the marker, otherwise ``""``.
+        The carry itself is never returned. Like ``close()`` this is terminal
+        and idempotent: after a match, ``close()``, or an earlier ``finish()``
+        there is no carry, so it returns ``""``.
+        """
+
+        withheld = bool(self._carry)
+        self.close()
+        return REDACTION_MARKER if withheld and self._marker_safe else ""
 
     def _advance(self, state: int, character: str) -> int:
         transitions = self._transitions

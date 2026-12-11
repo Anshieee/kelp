@@ -25,7 +25,10 @@ Contract highlights (KEL-6 / P0-1):
   fixed non-retryable ``provider_error``. An unsupported trusted value set is
   refused before any provider request. Without a factory the loop keeps its raw
   direct-caller behavior. One filter instance is created per turn and carried
-  across step and tool boundaries; an unresolved prefix is never flushed.
+  across step and tool boundaries; an unresolved prefix is never flushed. At a
+  normal end of turn the filter's fixed redaction marker, if it reports one, is
+  emitted as the final ``TokenDelta`` in place of the withheld prefix, so the
+  truncation is visible in the stream and the stored message.
 - Every turn writes one usage record (tokens in/out, estimated cost, outcome).
 """
 
@@ -211,7 +214,10 @@ class TextFilter(Protocol):
     before yielding a ``TokenDelta``, so a matched turn can settle without the
     offending text reaching the assistant continuation, persistence, a share,
     or a later request. ``close`` is terminal for every exit path and drops any
-    unresolved carry instead of flushing it.
+    unresolved carry instead of flushing it. ``finish`` is called first at a
+    normal end of turn only: it is equally terminal and never flushes the
+    carry, but returns a fixed, content-free marker (or ``""``) that the loop
+    emits as the last text so withheld output is not silently cut off.
 
     The factory is trusted in-process code, typically a closure over the
     service's existing configured values. It is called once per turn before any
@@ -223,6 +229,8 @@ class TextFilter(Protocol):
     def matched(self) -> bool: ...
 
     def feed(self, text: str) -> str: ...
+
+    def finish(self) -> str: ...
 
     def close(self) -> None: ...
 
@@ -502,6 +510,7 @@ class AgentLoop:
                     if (
                         candidate is None
                         or not callable(getattr(candidate, "feed", None))
+                        or not callable(getattr(candidate, "finish", None))
                         or not callable(getattr(candidate, "close", None))
                     ):
                         raise TypeError("unusable text filter")
@@ -725,6 +734,14 @@ class AgentLoop:
                     break
 
                 if not pending:
+                    if text_filter is not None:
+                        # Normal end of turn. A withheld possible-value prefix
+                        # is never released; the filter returns a fixed marker
+                        # instead so the reply does not end silently short.
+                        marker = text_filter.finish()
+                        if marker:
+                            content_parts.append(marker)
+                            yield events.TokenDelta(text=marker, step=steps)
                     final_message = "".join(content_parts)
                     reason = "length" if finish_reason == "length" else "stop"
                     break
@@ -838,10 +855,11 @@ class AgentLoop:
             raise
         finally:
             if text_filter is not None:
-                # Terminal on every path, including normal end of turn, a
-                # budget stop, cancellation, a provider exception, and a
-                # consumer close. An unresolved prefix is dropped, never
-                # flushed as if it were complete text.
+                # Terminal on every path, including normal end of turn (where
+                # ``finish`` already ran and this is a no-op), a budget stop,
+                # cancellation, a provider exception, and a consumer close. An
+                # unresolved prefix is dropped, never flushed as if it were
+                # complete text.
                 text_filter.close()
             if not recorded:
                 # The turn ended before the normal accounting path.
