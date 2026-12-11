@@ -485,14 +485,19 @@ export default function App() {
               />
             )}
           </Tabs>
-          {localMode && (
-            <Chip size="small" variant="outlined" label="Local (developer)" />
-          )}
+          <Stack
+            direction="row"
+            alignItems="center"
+            spacing={0.5}
+            sx={{ border: `1px solid ${tokens.hairlineBorder}`, borderRadius: 999, px: 1, py: 0.2 }}
+          >
+            <Box sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: chat.streamState === "open" ? "success.main" : "warning.main" }} />
+            <Typography sx={{ fontSize: 10.5, color: "text.secondary" }}>
+              {localMode ? "Local" : hosted ? "Hosted" : "Checking"} · {chat.streamState === "open" ? "live" : chat.streamState}
+            </Typography>
+          </Stack>
           {!computerOpen && (
             <>
-              <Typography variant="caption" color="text.secondary">
-                {chat.streamState === "open" ? "live" : chat.streamState}
-              </Typography>
               <Tooltip title="Search">
                 <IconButton size="small">
                   <SearchRoundedIcon fontSize="small" />
@@ -679,12 +684,20 @@ export default function App() {
                 <StopRoundedIcon fontSize="small" />
               </IconButton>
             ) : (
-              <IconButton
+              <Button
                 size="small"
                 aria-label="Send"
                 onClick={submit}
                 disabled={!canSend}
+                endIcon={<ArrowUpwardRoundedIcon sx={{ fontSize: 16 }} />}
                 sx={{
+                  minWidth: 72,
+                  height: 30,
+                  px: 1.25,
+                  borderRadius: "999px",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  textTransform: "none",
                   background: hasDraft ? tokens.accent : "action.hover",
                   color: hasDraft ? tokens.accentContrast : tokens.textMuted,
                   "&:hover": { background: hasDraft ? tokens.accent : "action.selected" },
@@ -695,8 +708,8 @@ export default function App() {
                   },
                 }}
               >
-                <ArrowUpwardRoundedIcon fontSize="small" />
-              </IconButton>
+                Send
+              </Button>
             )}
           </Stack>
 
