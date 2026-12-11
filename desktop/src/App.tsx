@@ -98,6 +98,7 @@ export default function App() {
   const [computerPanelOpen, setComputerPanelOpen] = useState(false);
   const computerOpen = hosted && computerPanelOpen;
   const [threadFilter, setThreadFilter] = useState("");
+  const [retriedTurns, setRetriedTurns] = useState<Set<string>>(() => new Set());
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   const visibleThreads = useMemo(() => {
@@ -191,6 +192,19 @@ export default function App() {
   const hasDraft = draft.trim().length > 0;
   const submit = () => {
     if (canSend) void submitDraft(chat.sendTarget);
+  };
+  const retryMessage = (targetTurnId: string) => {
+    // Hide the affordance as soon as the retry is accepted; the old message is
+    // superseded server-side. A refused retry puts it back.
+    setRetriedTurns((current) => new Set(current).add(targetTurnId));
+    void chat.retry(targetTurnId).then((result) => {
+      if (result === "accepted") return;
+      setRetriedTurns((current) => {
+        const next = new Set(current);
+        next.delete(targetTurnId);
+        return next;
+      });
+    });
   };
   // While a Hosted sign-out receipt is outstanding the dialog keeps the
   // pasted bearer: a new sign-in is refused until the revocation settles, and
@@ -508,6 +522,12 @@ export default function App() {
                   key={message.id}
                   message={message}
                   onDecide={hosted && !chat.actionsBlocked && !chat.lifecyclePending ? chat.decide : undefined}
+                  onRetry={
+                    message.turn_id && !retriedTurns.has(message.turn_id)
+                      ? retryMessage
+                      : undefined
+                  }
+                  retryDisabled={!chat.sendTarget || chat.dispatchPending}
                   computer={computerCards}
                 />
               ))}
@@ -646,20 +666,6 @@ export default function App() {
             )}
           </Stack>
 
-          {chat.turnStatus &&
-            ["error", "stopped", "interrupted"].includes(chat.turnStatus) && (
-              <Stack direction="row" justifyContent="center" sx={{ mt: 1 }}>
-                <Button
-                  size="small"
-                  startIcon={<ReplayRoundedIcon />}
-                  disabled={!chat.sendTarget || chat.dispatchPending}
-                  onClick={() => void chat.retry()}
-                >
-                  Try again
-                </Button>
-              </Stack>
-            )}
-
           <Typography variant="caption" align="center" display="block" sx={{ mt: 1, color: "text.secondary" }}>
             Connected to the Kelp server through the desktop bridge.
           </Typography>
@@ -745,10 +751,14 @@ export default function App() {
 function MessageRow({
   message,
   onDecide,
+  onRetry,
+  retryDisabled,
   computer,
 }: {
   message: Message;
   onDecide?: (id: string, decision: "approve" | "deny") => void;
+  onRetry?: (turnId: string) => void;
+  retryDisabled?: boolean;
   computer?: ComputerCardHost;
 }) {
   const mine = message.role === "user";
@@ -759,6 +769,13 @@ function MessageRow({
     .join(" ")
     .trim();
   const bubbleRadius = bodyText.length <= 72 && !bodyText.includes("\n") ? "10px" : "14px";
+  const failed =
+    message.role === "assistant" &&
+    !message.superseded_by &&
+    message.status !== "streaming" &&
+    message.status !== "pending" &&
+    (message.status === "error" ||
+      (message.blocks.length === 0 && (message.sources?.length ?? 0) === 0));
   // A message can carry only tool, approval, or artifact blocks — no text — so
   // "thinking…" is only right when there is genuinely nothing to render yet.
   const renderable =
@@ -783,7 +800,7 @@ function MessageRow({
       </Avatar>
       <Box
         sx={{
-          maxWidth: "min(76%, 490px)",
+          maxWidth: "min(100%, 592px)",
           minWidth: 0,
           px: 2,
           py: 1.25,
@@ -807,6 +824,18 @@ function MessageRow({
         ) : (
           <MessagePlaceholder message={message} />
         )}
+        {failed && onRetry && message.turn_id ? (
+          <Button
+            size="small"
+            color="inherit"
+            startIcon={<ReplayRoundedIcon />}
+            disabled={retryDisabled}
+            onClick={() => onRetry(message.turn_id!)}
+            sx={{ mt: 1, px: 0.5 }}
+          >
+            Try again
+          </Button>
+        ) : null}
       </Box>
       {/* Balances the avatar gutter on the other side so the text column,
           not the avatar+text pair, is what sits on the pane's centre line. */}

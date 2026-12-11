@@ -1364,9 +1364,11 @@ export function useChat() {
     }
   }, [canUseRenderedActions, fail, generationFailure, isCurrent, isStale, selection, turnId]);
 
-  const retry = useCallback(async () => {
-    if (!canUseRenderedActions() || !selection || !turnId || selection.turnId !== turnId) return;
-    return dispatch(selection, () => retryTurn(turnId, selection.generation));
+  const retry = useCallback(async (targetTurnId?: string) => {
+    const id = targetTurnId ?? turnId;
+    if (!canUseRenderedActions() || !selection || !id) return;
+    if (targetTurnId === undefined && selection.turnId !== turnId) return;
+    return dispatch(selection, () => retryTurn(id, selection.generation));
   }, [canUseRenderedActions, dispatch, selection, turnId]);
 
   const decide = useCallback(
