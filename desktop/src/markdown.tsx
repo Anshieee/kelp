@@ -133,7 +133,8 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
   return (
     <Box
       sx={{
-        my: 1,
+        mt: 2,
+        mb: 1,
         minWidth: 0,
         position: "relative",
         maxWidth: { xs: "100%", md: "none" },
@@ -151,7 +152,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
             display: "flex",
             alignItems: "center",
             minHeight: 30,
-            pt: 1,
+            pt: 0.75,
             pb: 0.5,
             px: 1.75,
             bgcolor: kelp.inlineCodeSurface,
@@ -171,8 +172,8 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
         ref={preRef}
         sx={{
           m: 0,
-          pt: 1,
-          pb: 1.75,
+          pt: 0.75,
+          pb: 1.25,
           px: 1.75,
           minWidth: 0,
           maxWidth: "100%",
@@ -248,7 +249,8 @@ function MarkdownList({
     <Box
       component={Tag}
       sx={{
-        my: 0.75,
+        mt: 2,
+        mb: 1,
         pl: 2.75,
         "& li": { mb: 0.35, pl: 0.25 },
         "& li::marker": { color: "text.secondary" },
@@ -301,8 +303,8 @@ export function Markdown({ text }: { text: string }) {
           key={`h-${key++}`}
           component={`h${level}` as "h1" | "h2" | "h3"}
           sx={{
-            mt: level === 1 ? 1.5 : 1.25,
-            mb: 0.5,
+            mt: 2,
+            mb: 1,
             fontSize: [19, 16, 14][level - 1],
             fontWeight: 600,
             lineHeight: 1.3,
@@ -336,7 +338,7 @@ export function Markdown({ text }: { text: string }) {
       i += 1;
     }
     blocks.push(
-      <Typography key={`p-${key++}`} variant="body1" sx={{ my: 0.5, lineHeight: 1.6, overflowWrap: "anywhere" }}>
+      <Typography key={`p-${key++}`} variant="body1" sx={{ mt: 2, mb: 1, lineHeight: 1.6, overflowWrap: "anywhere" }}>
         {renderInline(paragraph.join(" "), `p-${key}`)}
       </Typography>,
     );
