@@ -296,9 +296,17 @@ export default function App() {
                 aria-label="New chat"
                 onClick={() => void chat.newChat()}
                 disabled={chat.phase !== "ready" || chat.actionsBlocked}
-                sx={{ color: "text.primary" }}
+                sx={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: "8px",
+                  bgcolor: tokens.accent,
+                  color: tokens.accentContrast,
+                  "&:hover": { bgcolor: tokens.accent },
+                  "&.Mui-disabled": { bgcolor: "action.hover", color: "text.disabled" },
+                }}
               >
-                <EditRoundedIcon fontSize="small" />
+                <EditRoundedIcon sx={{ fontSize: 16 }} />
               </IconButton>
             </span>
           </Tooltip>
