@@ -92,6 +92,15 @@ function isFailedReply(message: Message): boolean {
   );
 }
 
+/** Clock time for a message row; older snapshots simply omit the field. */
+function messageTime(message: Message): string {
+  const created = (message as Message & { created_at?: string }).created_at;
+  if (!created) return "";
+  const date = new Date(created);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 export default function App() {
   const chat = useChat();
   const { mode, toggle, tokens } = useKelpTheme();
@@ -822,26 +831,32 @@ function MessageRow({
   const renderable =
     message.blocks.some((block) => (block.type === "text" ? Boolean(block.text) : true)) ||
     (message.sources?.length ?? 0) > 0;
+  const time = messageTime(message);
   return (
-    <Stack
-      direction={mine ? "row-reverse" : "row"}
-      spacing={1.5}
-      alignItems="flex-start"
-      justifyContent="center"
-    >
-      <Avatar
-        sx={{
-          width: 30,
-          height: 30,
-          bgcolor: mine ? kelp.hairlineBorder : kelp.textSecondary,
-          color: mine ? "text.primary" : kelp.appBackground,
-        }}
-      >
-        {mine ? "A" : <SmartToyRoundedIcon sx={{ fontSize: 18 }} />}
-      </Avatar>
+    <Box sx={{ display: "flex", flexDirection: "column", alignItems: mine ? "flex-end" : "flex-start" }}>
+      <Stack direction={mine ? "row-reverse" : "row"} spacing={1} alignItems="center">
+        <Avatar
+          sx={{
+            width: 30,
+            height: 30,
+            bgcolor: mine ? kelp.hairlineBorder : kelp.textSecondary,
+            color: mine ? "text.primary" : kelp.appBackground,
+          }}
+        >
+          {mine ? "A" : <SmartToyRoundedIcon sx={{ fontSize: 18 }} />}
+        </Avatar>
+        <Typography sx={{ fontSize: 12, fontWeight: 500 }}>
+          {mine ? "You" : "Kelp"}
+        </Typography>
+        {time ? (
+          <Typography sx={{ fontSize: 10.5, color: "text.secondary" }}>{time}</Typography>
+        ) : null}
+      </Stack>
       <Box
         sx={{
-          maxWidth: "min(100%, 592px)",
+          maxWidth: "min(calc(100% - 42px), 592px)",
+          ml: mine ? 0 : "42px",
+          mr: mine ? "42px" : 0,
           minWidth: 0,
           px: 2,
           py: 1.25,
@@ -878,9 +893,6 @@ function MessageRow({
           </Button>
         ) : null}
       </Box>
-      {/* Balances the avatar gutter on the other side so the text column,
-          not the avatar+text pair, is what sits on the pane's centre line. */}
-      <Box aria-hidden sx={{ width: 42, flexShrink: 0 }} />
-    </Stack>
+    </Box>
   );
 }
