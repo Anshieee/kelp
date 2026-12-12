@@ -497,6 +497,7 @@ export default function App() {
               />
             )}
           </Tabs>
+          <Stack direction="row" alignItems="center" spacing={0.25} sx={{ pl: 1, borderLeft: `1px solid ${tokens.hairlineBorder}` }}>
           <Stack
             direction="row"
             alignItems="center"
@@ -522,6 +523,7 @@ export default function App() {
               </Tooltip>
             </>
           )}
+          </Stack>
         </Stack>
 
         {/* Panel toggle. The chat surface renders only while the Computer
