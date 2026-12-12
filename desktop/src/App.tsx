@@ -371,16 +371,20 @@ export default function App() {
                       mb: 0.25,
                       borderRadius: "10px",
                       cursor: chat.actionsBlocked ? "default" : "pointer",
-                      bgcolor: active ? tokens.selectedRowSurface : "transparent",
-                      border: "1px solid",
-                      borderColor: active ? tokens.hairlineBorder : "transparent",
-                      boxShadow: active
+                      bgcolor: active
                         ? mode === "dark"
-                          ? `inset 2px 0 0 ${tokens.accent}, 0 8px 22px rgba(0,0,0,0.35)`
-                          : `inset 2px 0 0 ${tokens.accent}, 0 1px 2px rgba(16,24,40,0.07)`
-                        : "none",
+                          ? "rgba(255,255,255,0.04)"
+                          : "rgba(25,24,23,0.04)"
+                        : "transparent",
+                      border: "1px solid",
+                      borderColor: "transparent",
+                      boxShadow: "none",
                       "&:hover": {
-                        bgcolor: active ? tokens.selectedRowSurface : "action.hover",
+                        bgcolor: active
+                          ? mode === "dark"
+                            ? "rgba(255,255,255,0.06)"
+                            : "rgba(25,24,23,0.06)"
+                          : "action.hover",
                       },
                     }}
                   >
@@ -394,7 +398,7 @@ export default function App() {
                           bgcolor: active ? tokens.accent : tokens.textMuted,
                         }}
                       />
-                      <Typography noWrap sx={{ fontSize: 13, color: "text.primary", flex: 1, minWidth: 0 }}>
+                      <Typography noWrap sx={{ fontSize: 13, fontWeight: active ? 600 : 400, color: "text.primary", flex: 1, minWidth: 0 }}>
                         {thread.title || "Untitled"}
                       </Typography>
                       <Typography sx={{ fontSize: 10.5, color: "text.secondary", flexShrink: 0 }}>
