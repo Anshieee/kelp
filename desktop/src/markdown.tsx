@@ -215,7 +215,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
             height: 3,
             zIndex: 1,
             pointerEvents: "none",
-            bgcolor: kelp.hairlineBorder,
+            bgcolor: `color-mix(in srgb, ${kelp.textMuted} 35%, ${kelp.codeSurface})`,
           }}
         >
           <Box
