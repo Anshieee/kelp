@@ -209,13 +209,13 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
           aria-hidden="true"
           sx={{
             position: "absolute",
-            left: 0,
-            right: 0,
-            bottom: 0,
-            height: 3,
+            left: 14,
+            right: 14,
+            bottom: 6,
+            height: 2,
             zIndex: 1,
             pointerEvents: "none",
-            bgcolor: `color-mix(in srgb, ${kelp.textMuted} 35%, ${kelp.codeSurface})`,
+            bgcolor: "transparent",
           }}
         >
           <Box
@@ -226,7 +226,7 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
               left: `${indicator.left}%`,
               width: `${indicator.width}%`,
               borderRadius: 2,
-              bgcolor: kelp.textPrimary,
+              bgcolor: kelp.textMuted,
             }}
           />
         </Box>
