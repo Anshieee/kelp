@@ -435,29 +435,32 @@ export default function App() {
           <Typography sx={{ fontSize: 11, fontWeight: 600, color: "text.primary" }}>{settledCount}</Typography>
           <ChevronRightRoundedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
           <Box sx={{ flex: 1 }} />
-          <Tooltip title={hosted ? "Sign out" : "Settings"}>
-            <IconButton
-              size="small"
-              aria-label={hosted ? "Sign out" : "Settings"}
-              onClick={
-                hosted
-                  ? () => {
-                      // The viewer's socket must not outlive the session it belongs to.
-                      viewer.disconnect();
-                      void chat.signOut();
-                    }
-                  : undefined
-              }
-              sx={{ color: "text.secondary" }}
-            >
-              <SettingsRoundedIcon sx={{ fontSize: 16 }} />
-            </IconButton>
-          </Tooltip>
-          <Tooltip title="More">
-            <IconButton size="small" aria-label="More" sx={{ color: "text.secondary" }}>
-              <MoreHorizRoundedIcon sx={{ fontSize: 16 }} />
-            </IconButton>
-          </Tooltip>
+          <Divider orientation="vertical" flexItem sx={{ my: 1, mx: 0.25 }} />
+          <Stack direction="row" alignItems="center" spacing={0.25}>
+            <Tooltip title={hosted ? "Sign out" : "Settings"}>
+              <IconButton
+                size="small"
+                aria-label={hosted ? "Sign out" : "Settings"}
+                onClick={
+                  hosted
+                    ? () => {
+                        // The viewer's socket must not outlive the session it belongs to.
+                        viewer.disconnect();
+                        void chat.signOut();
+                      }
+                    : undefined
+                }
+                sx={{ width: 28, height: 28, color: "text.secondary" }}
+              >
+                <SettingsRoundedIcon sx={{ fontSize: 16 }} />
+              </IconButton>
+            </Tooltip>
+            <Tooltip title="More">
+              <IconButton size="small" aria-label="More" sx={{ width: 28, height: 28, color: "text.secondary" }}>
+                <MoreHorizRoundedIcon sx={{ fontSize: 16 }} />
+              </IconButton>
+            </Tooltip>
+          </Stack>
         </Stack>
       </Drawer>
 
