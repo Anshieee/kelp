@@ -370,8 +370,8 @@ export default function App() {
                     }}
                     sx={{
                       px: 1,
-                      py: 0.7,
-                      mb: 0.25,
+                      py: 0.5,
+                      mb: 0.15,
                       borderRadius: "10px",
                       cursor: chat.actionsBlocked ? "default" : "pointer",
                       bgcolor: active
@@ -381,6 +381,7 @@ export default function App() {
                         : "transparent",
                       border: "1px solid",
                       borderColor: "transparent",
+                      borderLeft: active ? `2px solid ${tokens.accent}` : "2px solid transparent",
                       boxShadow: "none",
                       "&:hover": {
                         bgcolor: active
@@ -408,7 +409,7 @@ export default function App() {
                         {relativeAge(thread.updated_at)}
                       </Typography>
                     </Stack>
-                    <Stack direction="row" alignItems="center" spacing={0.4} sx={{ pl: 1.75, mt: 0.2, minWidth: 0 }}>
+                    <Stack direction="row" alignItems="center" spacing={0.4} sx={{ pl: 1.75, mt: 0.1, minWidth: 0 }}>
                       <CloudRoundedIcon sx={{ fontSize: 12, color: "text.secondary", flexShrink: 0 }} />
                       <Typography
                         noWrap
