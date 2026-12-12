@@ -4,7 +4,6 @@ import {
   Avatar,
   Box,
   Button,
-  Chip,
   CircularProgress,
   Dialog,
   DialogActions,
@@ -585,39 +584,50 @@ export default function App() {
               <Typography variant="h4" align="center">
                 What can I help with?
               </Typography>
-              <Stack
-                direction="row"
-                useFlexGap
-                flexWrap="wrap"
-                justifyContent="center"
-                spacing={1}
-                sx={{ maxWidth: 620 }}
+              <Box
+                sx={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 1,
+                  width: "100%",
+                  maxWidth: 620,
+                }}
               >
-                {SUGGESTIONS.map((suggestion) => (
-                  <Chip
-                    key={suggestion}
-                    label={suggestion}
-                    variant="outlined"
-                    disabled={!chat.activeId || chat.busy}
+                {[
+                  ["Sort my inbox", "Show me what needs a reply"],
+                  ["Brief a report", "Turn it into one page"],
+                  ["Chase an invoice", "Follow up politely"],
+                  ["Plan my week", "Around three deadlines"],
+                ].map(([label, detail]) => (
+                  <Box
+                    key={label}
+                    role="button"
                     onClick={() => {
-                      setDraft(suggestion);
+                      if (!chat.busy) setDraft(SUGGESTIONS.find((item) => item.startsWith(label.split(" ")[0])) ?? label);
                     }}
                     sx={{
-                      borderColor: tokens.hairlineBorder,
+                      minHeight: 62,
+                      display: "flex",
+                      flexDirection: "column",
+                      justifyContent: "center",
+                      px: 1.5,
+                      py: 1,
+                      borderRadius: "10px",
+                      border: `1px solid ${tokens.hairlineBorder}`,
                       bgcolor: tokens.raisedSurface,
-                      color: tokens.textPrimary,
-                      "& .MuiChip-label": { color: tokens.textPrimary },
+                      cursor: chat.busy ? "default" : "pointer",
                       "&:hover": { bgcolor: "action.hover", borderColor: tokens.textMuted },
-                      "&.Mui-disabled": {
-                        opacity: 1,
-                        borderColor: tokens.hairlineBorder,
-                        color: tokens.textSecondary,
-                        "& .MuiChip-label": { color: tokens.textSecondary },
-                      },
                     }}
-                  />
+                  >
+                    <Typography sx={{ fontSize: 12.5, fontWeight: 600, color: "text.primary" }}>
+                      {label}
+                    </Typography>
+                    <Typography sx={{ mt: 0.25, fontSize: 11, color: "text.secondary" }}>
+                      {detail}
+                    </Typography>
+                  </Box>
                 ))}
-              </Stack>
+              </Box>
             </Stack>
           )}
         </Box>
