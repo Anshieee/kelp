@@ -1,64 +1,19 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useLayoutEffect,
-  useMemo,
-  useState,
-  type ReactNode,
-} from "react";
+import { useLayoutEffect, type ReactNode } from "react";
 import CssBaseline from "@mui/material/CssBaseline";
 import { ThemeProvider } from "@mui/material/styles";
 
 import { themes } from "./theme";
-import { applyDocumentTheme, readThemeMode, writeThemeMode } from "./themeMode";
-import { TOKENS, type KelpTokens, type ThemeMode } from "./tokens";
-
-interface KelpThemeValue {
-  mode: ThemeMode;
-  tokens: KelpTokens;
-  setMode: (mode: ThemeMode) => void;
-  toggle: () => void;
-}
-
-const KelpThemeContext = createContext<KelpThemeValue | null>(null);
-
-export function useKelpTheme(): KelpThemeValue {
-  const value = useContext(KelpThemeContext);
-  if (!value) throw new Error("useKelpTheme must be used inside ThemeShell");
-  return value;
-}
+import { applyDocumentTheme } from "./themeMode";
+import { useThemeMode } from "./useThemeMode";
 
 export function ThemeShell({ children, baseline = true }: { children: ReactNode; baseline?: boolean }) {
-  const [mode, setModeState] = useState<ThemeMode>(() => readThemeMode());
-
-  useLayoutEffect(() => {
-    applyDocumentTheme(mode);
-  }, [mode]);
-
-  const setMode = useCallback((next: ThemeMode) => {
-    writeThemeMode(next);
-    setModeState(next);
-  }, []);
-  const toggle = useCallback(() => {
-    setModeState((current) => {
-      const next: ThemeMode = current === "dark" ? "light" : "dark";
-      writeThemeMode(next);
-      return next;
-    });
-  }, []);
-
-  const value = useMemo<KelpThemeValue>(
-    () => ({ mode, tokens: TOKENS[mode], setMode, toggle }),
-    [mode, setMode, toggle],
-  );
+  const { mode } = useThemeMode();
+  useLayoutEffect(() => applyDocumentTheme(mode), [mode]);
 
   return (
-    <KelpThemeContext.Provider value={value}>
-      <ThemeProvider theme={themes[mode]}>
-        {baseline ? <CssBaseline /> : null}
-        {children}
-      </ThemeProvider>
-    </KelpThemeContext.Provider>
+    <ThemeProvider theme={themes[mode]}>
+      {baseline ? <CssBaseline /> : null}
+      {children}
+    </ThemeProvider>
   );
 }

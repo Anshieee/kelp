@@ -1,0 +1,58 @@
+/* The mark follows the surrounding ink, including in the assistant tile. */
+.kelp-mark {
+  display: inline-block;
+  flex: none;
+  width: 1em;
+  height: 1em;
+  background: currentColor;
+  -webkit-mask: url("./kelp-mark.svg") center / contain no-repeat;
+  mask: url("./kelp-mark.svg") center / contain no-repeat;
+}
+
+.coast {
+  background: url("./coast.svg") center bottom / 100% 100% no-repeat;
+  height: clamp(54px, 11.6vh, 110px);
+  flex: none;
+  pointer-events: none;
+}
+[data-theme="dark"] .coast { filter: brightness(.78) saturate(.84); }
+
+.thread-search {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+
+.thread-search::placeholder { color: var(--kelp-text-muted); }
+.thread-search::-webkit-search-cancel-button { cursor: pointer; }
+
+.scroll-region {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.scroll-region:hover { scrollbar-color: var(--kelp-control-border) transparent; }
+.scroll-region::-webkit-scrollbar { width: 6px; }
+.scroll-region:hover::-webkit-scrollbar-thumb {
+  background: var(--kelp-control-border);
+  border-radius: 4px;
+}
+
+@keyframes enter-message {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .message-row { animation: enter-message 160ms ease-out; }
+  .sidebar, .sidebar .MuiDrawer-paper { transition: width 180ms ease; }
+  .suggestion { transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease; }
+  .suggestion:hover:enabled { transform: translateY(-2px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; }
+}

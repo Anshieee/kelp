@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 270 96" preserveAspectRatio="none" fill="none">
+  <defs>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#77c9c1" stop-opacity=".54"/>
+      <stop offset="1" stop-color="#20968f" stop-opacity=".75"/>
+    </linearGradient>
+    <linearGradient id="rock" x2=".8" y2="1">
+      <stop stop-color="#247e78"/>
+      <stop offset="1" stop-color="#0f575d"/>
+    </linearGradient>
+  </defs>
+  <circle cx="177" cy="39" r="17" fill="#ffb77c"/>
+  <path d="M135 33h21m-14 4h22m25 8h28" stroke="#fff" stroke-opacity=".72" stroke-width="1.4" stroke-linecap="round"/>
+  <path d="M0 17q26 6 38 14t26 6c20-2 31 9 50 10s27 6 38 7H0M270 19q-16 8-25 9c-22 0-32 21-59 22l-16 4h100" fill="#93cbc1" fill-opacity=".53"/>
+  <path d="M0 27C31 18 62 49 82 48s29 4 38 6H0M270 34c-20 1-24 10-40 9s-24 10-35 11h75" fill="#58aaa6" fill-opacity=".63"/>
+  <path d="M0 54h270v42H0z" fill="url(#water)"/>
+  <path d="M0 59q49-7 115 3t155-5v39H0" fill="#75c6be" fill-opacity=".68"/>
+  <path d="M0 76c46-3 86-14 130-5s88 7 140-7v32H0" fill="#379d9b" fill-opacity=".55"/>
+  <path d="M0 74q36-7 94 5c82 17 106-12 176-7v24H0" fill="#268b8b" fill-opacity=".7"/>
+  <path d="M0 87q42-12 122 0c54 8 87-17 148-10v19H0" fill="#176971" fill-opacity=".64"/>
+  <path d="M141 57h42m-10 3h18m-31 3h21m-13 3h8m-4 5h7" stroke="#ffe3b5" stroke-linecap="round" stroke-opacity=".9"/>
+  <path d="M115 58h16m-32 3h12m-3 12h13m33 6h12m30-9h20m-14-3h10m-141 7h17m-40 8h14m21 9h18m91 0h16m-2-9h21m-140 3h8" stroke="#c9fff1" stroke-linecap="round" stroke-opacity=".65"/>
+  <!-- Lighthouse on the western headland -->
+  <path d="M51 51l4-30h9l4 30" fill="#fffcf2"/>
+  <path d="M62 21h2l4 30h-6" fill="#b9dfd7"/>
+  <path d="M52.7 38l.9-7h11.7l.9 7" fill="#e87e57"/>
+  <path d="M55 20v-7h9v7M52 13l7.5-6 7.5 6M52 20h15l-2 3H54" fill="#195659"/>
+  <path d="M57 15h5v5h-5" fill="#ffcc81"/>
+  <path d="M59 25v3m0 16v5m.5-44v3" stroke="#185859" stroke-width="1.8"/>
+  <path d="M0 40l18 4 6-5 12 4 4 5 13-2 18 2 4 4 16 3 8 6 8 2H0" fill="#3b8a7c"/>
+  <path d="M0 43l21 7 15-1 9 4 20-3 7 7 9 1 14 8H0" fill="url(#rock)"/>
+  <path d="M0 51l18 2 8 6 9 2 6 5 13 2 8 5 10 3H0M270 57l-16 7-6 6-12 2-7 6-13 1-14 7h68" fill="#12595f"/>
+  <path d="M0 63q14 1 20 8l8 1 9 7 17 3 7 6 12 2 14 6H0M270 71l-22 8-5 6-16 2-11 9h54" fill="#10474e"/>
+  <path d="M112 18q4-1 7 3 2-5 7-6m-31 13q4-1 6 2 1-4 5-5m27 7q2-1 4 1 1-3 4-4" stroke="#407c7e" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

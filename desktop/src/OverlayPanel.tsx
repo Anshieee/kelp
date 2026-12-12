@@ -144,7 +144,8 @@ export default function OverlayPanel() {
           gap: 0.5,
           height: 64,
           px: 1,
-          borderRadius: 999,
+          borderRadius: "20px",
+          border: "1px solid var(--kelp-control-border)",
           flexShrink: 0,
         }}
       >
@@ -160,9 +161,7 @@ export default function OverlayPanel() {
           }}
           placeholder={placeholder}
           disabled={!ready}
-          // Text sits at 6 (window) + 8 (pill) + 8 (input) = 22px from the
-          // window edge, matching the expanded panel's 6 + 16 = 22px.
-          sx={{ flex: 1, fontSize: 15, px: 1 }}
+          sx={{ flex: 1, fontSize: 15, px: 1, minWidth: 0 }}
         />
         <IconButton
           size="small"
@@ -206,7 +205,7 @@ export default function OverlayPanel() {
             aria-label="Stop"
             disabled={chat.actionsBlocked}
             onClick={() => void chat.stop()}
-            sx={{ background: "rgba(25,24,23,0.08)" }}
+            sx={{ bgcolor: "action.hover" }}
           >
             <StopRoundedIcon fontSize="small" />
           </IconButton>
@@ -217,10 +216,11 @@ export default function OverlayPanel() {
             onClick={send}
             disabled={!canSend}
             sx={{
-              background: "primary.main",
+              bgcolor: "primary.main",
+              borderRadius: "50%",
               color: "primary.contrastText",
-              "&:hover": { background: "primary.dark" },
-              "&.Mui-disabled": { background: "rgba(25,24,23,0.08)" },
+              "&:hover": { bgcolor: "primary.dark" },
+              "&.Mui-disabled": { bgcolor: "action.hover" },
             }}
           >
             <ArrowUpwardRoundedIcon fontSize="small" />
@@ -236,7 +236,8 @@ export default function OverlayPanel() {
             minHeight: 0,
             display: "flex",
             flexDirection: "column",
-            borderRadius: 3,
+            borderRadius: "18px",
+            border: "1px solid var(--kelp-control-border)",
             overflow: "hidden",
           }}
         >
@@ -245,16 +246,16 @@ export default function OverlayPanel() {
             alignItems="center"
             // py:0.5 (4px) left the title and the collapse chevron sitting on
             // the panel's rounded corner; 8px gives the header real room.
-            sx={{ px: 2, py: 1, borderBottom: "1px solid rgba(25,24,23,0.08)" }}
+            sx={{ px: 2, py: 1, borderBottom: "1px solid var(--kelp-hairline-border)" }}
           >
             <Typography
               variant="caption"
               sx={{
                 flex: 1,
                 fontWeight: 600,
-                letterSpacing: "0.04em",
-                textTransform: "uppercase",
-                color: "text.secondary",
+                fontSize: 16,
+                letterSpacing: "-0.03em",
+                color: "primary.main",
               }}
             >
               Kelp
@@ -331,7 +332,7 @@ export default function OverlayPanel() {
 
           <Stack
             direction="row"
-            sx={{ px: 2, py: 1, borderTop: "1px solid rgba(25,24,23,0.08)" }}
+            sx={{ px: 2, py: 1, borderTop: "1px solid var(--kelp-hairline-border)" }}
           >
             <Button
               size="small"
@@ -376,11 +377,12 @@ function MessageBubble({
     <Box
       sx={{
         alignSelf: mine ? "flex-end" : "flex-start",
-        maxWidth: "84%",
+        maxWidth: mine ? "88%" : "100%",
+        minWidth: 0,
         px: 1.5,
         py: 1,
-        borderRadius: 3,
-        background: mine ? "rgba(214,232,216,0.8)" : "transparent",
+        borderRadius: "14px 4px 14px 14px",
+        background: mine ? "var(--kelp-user-surface)" : "transparent",
       }}
     >
       {renderable ? (

@@ -51,7 +51,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const marker = /^(\d+[.)])(\s*)(?=\D)/.exec(text);
   if (marker) {
     markerNode = (
-      <span key={`${keyPrefix}-marker`} style={{ marginRight: "0.25em" }}>
+      <span key={`${keyPrefix}-marker`} style={{ marginRight: "0.18em", color: "var(--kelp-accent)" }}>
         {marker[1]}
       </span>
     );
@@ -103,134 +103,87 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
 function CodeBlock({ code, language }: { code: string; language?: string }) {
   const kelp = useTheme().kelp;
   const preRef = useRef<HTMLPreElement | null>(null);
-  const [indicator, setIndicator] = useState({ overflowing: false, left: 0, width: 0 });
+  const [label, setLabel] = useState("Copy");
+
   useEffect(() => {
-    const element = preRef.current;
-    if (!element) return;
-    const read = () => {
-      const scrollWidth = element.scrollWidth;
-      const clientWidth = element.clientWidth;
-      const isOverflowing = scrollWidth > clientWidth + 1;
-      const width = isOverflowing
-        ? Math.min(100, Math.max(8, (clientWidth / scrollWidth) * 100))
-        : 0;
-      const left = isOverflowing
-        ? Math.min(100 - width, (element.scrollLeft / scrollWidth) * 100)
-        : 0;
-      setIndicator({ overflowing: isOverflowing, left, width });
-    };
-    read();
-    element.addEventListener("scroll", read, { passive: true });
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(read);
-    observer?.observe(element);
-    window.addEventListener("resize", read);
-    return () => {
-      element.removeEventListener("scroll", read);
-      observer?.disconnect();
-      window.removeEventListener("resize", read);
-    };
-  }, [code, language]);
+    if (label === "Copy") return;
+    const timer = setTimeout(() => setLabel("Copy"), 2000);
+    return () => clearTimeout(timer);
+  }, [label]);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(code);
+      setLabel("Copied");
+    } catch {
+      // Some webviews only permit native copy on an explicit selection.
+      const selection = window.getSelection();
+      if (!selection || !preRef.current) return;
+      selection.selectAllChildren(preRef.current);
+      if (document.execCommand("copy")) {
+        selection.removeAllRanges();
+        setLabel("Copied");
+      } else {
+        setLabel("Selected");
+      }
+    }
+  }
+
   return (
     <Box
       sx={{
-        mt: 2,
-        mb: 1,
-        minWidth: 0,
-        position: "relative",
-        maxWidth: { xs: "100%", md: "none" },
-        width: { xs: "100%", md: "min(760px, calc(100% + 168px))" },
-        ml: { md: "-84px" },
-        borderRadius: "25px",
-        border: `1px solid ${kelp.codeBorder}`,
-        bgcolor: kelp.codeSurface,
-        overflow: "hidden",
+        my: 1.5, minWidth: 0, maxWidth: "100%", borderRadius: "12px",
+        border: `1px solid ${kelp.codeBorder}`, bgcolor: kelp.codeSurface, overflow: "hidden",
       }}
     >
-      {language ? (
+      <Box
+        sx={{
+          display: "flex", alignItems: "center", gap: 1, minHeight: 36, pl: 2, pr: 1,
+          bgcolor: kelp.inlineCodeSurface, borderBottom: `1px solid ${kelp.codeBorder}`,
+          color: kelp.textSecondary, fontSize: 12, fontWeight: 500, userSelect: "none",
+        }}
+      >
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke={kelp.accent} strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+          <path d="m2 4 4 4-4 4m6 0h6" />
+        </svg>
+        <Box component="span" sx={{ flex: 1, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>
+          {language || "Code"}
+        </Box>
         <Box
+          component="button"
+          type="button"
+          aria-live="polite"
+          onClick={copy}
           sx={{
-            display: "flex",
-            alignItems: "center",
-            minHeight: 30,
-            pt: 0.75,
-            pb: 0.5,
-            px: 1.75,
-            bgcolor: kelp.inlineCodeSurface,
-            borderBottom: `1px solid ${kelp.codeBorder}`,
-            color: kelp.textSecondary,
-            fontSize: 10.5,
-            fontWeight: 600,
-            letterSpacing: "0.04em",
-            textTransform: "uppercase",
+            display: "flex", alignItems: "center", gap: 0.75, p: "4px 7px",
+            bgcolor: "transparent", border: 0, borderRadius: "6px", color: "inherit", font: "inherit",
+            cursor: "pointer", "&:hover": { bgcolor: "action.hover", color: "text.primary" },
+            "&:focus-visible": { outline: `2px solid ${kelp.accent}` },
           }}
         >
-          {language}
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+            <rect x="5" y="5" width="9" height="9" rx="2" />
+            <path d="M10.5 3V2.7A1.7 1.7 0 0 0 8.8 1H2.7A1.7 1.7 0 0 0 1 2.7v6.1a1.7 1.7 0 0 0 1.7 1.7H3" />
+          </svg>
+          {label}
         </Box>
-      ) : null}
+      </Box>
       <Box
         component="pre"
         ref={preRef}
+        tabIndex={0}
         sx={{
-          m: 0,
-          pt: 0.75,
-          pb: 1.25,
-          px: 1.75,
-          minWidth: 0,
-          maxWidth: "100%",
-          overflowX: indicator.overflowing ? "scroll" : "hidden",
-          overscrollBehaviorX: "contain",
-          scrollbarWidth: "none",
-          "&::-webkit-scrollbar": { display: "none" },
-          whiteSpace: "pre",
-          fontFamily: MONO,
-          fontSize: 12,
-          lineHeight: 1.55,
-          color: kelp.codeText,
+          m: 0, py: 1.5, px: 2, minWidth: 0, maxWidth: "100%", overflowX: "auto",
+          overscrollBehaviorX: "contain", scrollbarWidth: "thin", whiteSpace: "pre",
+          fontFamily: MONO, fontSize: 13, lineHeight: 1.6, letterSpacing: 0, color: kelp.codeText,
+          "& code": { fontFamily: "inherit" },
+          "&:focus-visible": { outline: `2px solid ${kelp.accent}`, outlineOffset: "-2px" },
+          "&::-webkit-scrollbar": { height: 7 },
+          "&::-webkit-scrollbar-thumb": { background: kelp.controlBorder, borderRadius: "4px" },
         }}
       >
         <code>{code}</code>
       </Box>
-      {indicator.overflowing ? (
-        <Box
-          aria-hidden="true"
-          sx={{
-            position: "absolute",
-            top: language ? 31 : 0,
-            right: 0,
-            bottom: 0,
-            width: 24,
-            pointerEvents: "none",
-            background: `linear-gradient(to right, transparent, ${kelp.codeSurface} 85%)`,
-          }}
-        />
-      ) : null}
-      {indicator.overflowing ? (
-        <Box
-          aria-hidden="true"
-          sx={{
-            position: "absolute",
-            left: 14,
-            right: 14,
-            bottom: 6,
-            height: 2,
-            zIndex: 1,
-            pointerEvents: "none",
-            bgcolor: "transparent",
-          }}
-        >
-          <Box
-            sx={{
-              position: "absolute",
-              top: 0,
-              bottom: 0,
-              left: `${indicator.left}%`,
-              width: `${indicator.width}%`,
-              borderRadius: 2,
-              bgcolor: kelp.textMuted,
-            }}
-          />
-        </Box>
-      ) : null}
     </Box>
   );
 }
@@ -253,7 +206,7 @@ function MarkdownList({
         mb: 1,
         pl: 2.75,
         "& li": { mb: 0.35, pl: 0.25 },
-        "& li::marker": { color: "text.secondary" },
+        "& li::marker": { color: "primary.main", fontWeight: 600 },
       }}
     >
       {items.map((item, index) => (
@@ -268,7 +221,7 @@ function MarkdownRule() {
   return (
     <Box
       role="separator"
-      sx={{ my: 2, width: "100%", borderTop: `1px solid ${kelp.textMuted}` }}
+      sx={{ my: 2, width: "100%", borderTop: `1px solid ${kelp.hairlineBorder}` }}
     />
   );
 }
@@ -315,10 +268,10 @@ export function Markdown({ text }: { text: string }) {
           sx={{
             mt: 2,
             mb: 1,
-            fontSize: [19, 16, 14][level - 1],
+            fontSize: [22, 18, 16][level - 1],
             fontWeight: 600,
             lineHeight: 1.3,
-            letterSpacing: level === 1 ? "-0.02em" : undefined,
+            letterSpacing: "-0.025em",
           }}
         >
           {renderInline(heading[2], `h-${key}`)}
@@ -353,10 +306,19 @@ export function Markdown({ text }: { text: string }) {
       i += 1;
     }
     blocks.push(
-      <Typography key={`p-${key++}`} variant="body1" sx={{ mt: 2, mb: 1, lineHeight: 1.6, overflowWrap: "anywhere" }}>
+      <Typography key={`p-${key++}`} variant="body1" sx={{ mt: 1.5, mb: 1, fontSize: 15, lineHeight: 1.65, overflowWrap: "anywhere" }}>
         {renderInline(paragraph.join(" "), `p-${key}`)}
       </Typography>,
     );
   }
-  return <Box sx={{ minWidth: 0, maxWidth: "100%" }}>{blocks}</Box>;
+  return (
+    <Box sx={{
+      minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere", fontSize: 15, lineHeight: 1.65,
+      "& > :first-child": { mt: 0 },
+      "& > :last-child": { mb: 0 },
+      "& strong": { fontWeight: 600 },
+    }}>
+      {blocks}
+    </Box>
+  );
 }

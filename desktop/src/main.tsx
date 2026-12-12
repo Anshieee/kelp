@@ -1,4 +1,5 @@
 import "./fonts.css";
+import "./workspace.css";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 

@@ -1,10 +1,13 @@
+import { lazy, Suspense } from "react";
 import { Box, Button, Chip, CircularProgress, Stack, Typography } from "@mui/material";
 
 import ComputerCard from "./ComputerCard";
 import type { ViewerStatus } from "./computerViewer";
 import type { Approval, Message, Source } from "./bridge";
 import { isApprovalBlock, isArtifactBlock, isToolBlock, type ToolBlock } from "./chatEvents";
-import { Markdown } from "./markdown";
+
+// Tool-only updates and approvals don't need to load the rich text renderer.
+const Markdown = lazy(() => import("./markdown").then(({ Markdown }) => ({ default: Markdown })));
 
 const TOOL_STATUS: Record<string, string> = {
   running: "running…",
@@ -54,11 +57,11 @@ function ToolRow({ block, computer }: { block: ToolBlock; computer?: ComputerCar
   return (
     <Box
       sx={{
-        border: "1px solid rgba(25,24,23,0.10)",
-        borderRadius: 2,
+        border: "1px solid", borderColor: "divider",
+        borderRadius: "12px",
         px: 1.25,
         py: 0.75,
-        background: "rgba(25,24,23,0.02)",
+        bgcolor: "var(--kelp-code-surface)",
       }}
     >
       <Stack direction="row" spacing={1} alignItems="center">
@@ -102,12 +105,12 @@ function ApprovalCard({
   return (
     <Box
       sx={{
-        border: "1px solid rgba(25,24,23,0.16)",
+        border: "1px solid", borderColor: "divider",
         borderLeft: "3px solid",
-        borderLeftColor: pending ? "warning.main" : "rgba(25,24,23,0.16)",
-        borderRadius: 2,
+        borderLeftColor: pending ? "warning.main" : "divider",
+        borderRadius: "12px",
         p: 1.5,
-        background: "#FFFFFF",
+        bgcolor: "background.paper",
       }}
     >
       <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
@@ -170,11 +173,11 @@ function ArtifactRow({ artifact }: { artifact: Record<string, unknown> }) {
   return (
     <Box
       sx={{
-        border: "1px solid rgba(25,24,23,0.10)",
-        borderRadius: 2,
+        border: "1px solid", borderColor: "divider",
+        borderRadius: "12px",
         px: 1.25,
         py: 0.75,
-        background: "rgba(25,24,23,0.02)",
+        bgcolor: "var(--kelp-code-surface)",
       }}
     >
       <Typography variant="caption" sx={{ fontWeight: 600 }}>
@@ -210,13 +213,15 @@ export function MessageBody({
   computer?: ComputerCardHost;
 }) {
   return (
-    <Stack spacing={1}>
+    <Stack spacing={1.5} sx={{ minWidth: 0, overflowWrap: "anywhere" }}>
       {message.blocks.map((block, index) => {
         if (block.type === "text") {
           const text = block.text ?? "";
           if (!text) return null;
           return message.role === "assistant" ? (
-            <Markdown key={index} text={text} />
+            <Suspense key={index} fallback={<Typography sx={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{text}</Typography>}>
+              <Markdown text={text} />
+            </Suspense>
           ) : (
             <Typography
               key={index}

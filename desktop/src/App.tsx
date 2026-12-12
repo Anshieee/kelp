@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Avatar,
@@ -14,6 +14,8 @@ import {
   Drawer,
   IconButton,
   InputBase,
+  ListItemButton,
+  ListItemText,
   Stack,
   Tab,
   Tabs,
@@ -21,41 +23,101 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import { useTheme } from "@mui/material/styles";
+import AddRoundedIcon from "@mui/icons-material/AddRounded";
 import ArrowUpwardRoundedIcon from "@mui/icons-material/ArrowUpwardRounded";
 import AttachFileRoundedIcon from "@mui/icons-material/AttachFileRounded";
-import ChevronRightRoundedIcon from "@mui/icons-material/ChevronRightRounded";
-import CloudRoundedIcon from "@mui/icons-material/CloudRounded";
-import DarkModeRoundedIcon from "@mui/icons-material/DarkModeRounded";
-import EditRoundedIcon from "@mui/icons-material/EditRounded";
-import LightModeRoundedIcon from "@mui/icons-material/LightModeRounded";
-import MicRoundedIcon from "@mui/icons-material/MicRounded";
-import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
+import CalendarMonthOutlinedIcon from "@mui/icons-material/CalendarMonthOutlined";
+import ChatBubbleOutlineRoundedIcon from "@mui/icons-material/ChatBubbleOutlineRounded";
+import DarkModeOutlinedIcon from "@mui/icons-material/DarkModeOutlined";
+import DescriptionOutlinedIcon from "@mui/icons-material/DescriptionOutlined";
+import DesktopWindowsOutlinedIcon from "@mui/icons-material/DesktopWindowsOutlined";
+import LightModeOutlinedIcon from "@mui/icons-material/LightModeOutlined";
+import LogoutRoundedIcon from "@mui/icons-material/LogoutRounded";
+import MailOutlineRoundedIcon from "@mui/icons-material/MailOutlineRounded";
+import MicNoneRoundedIcon from "@mui/icons-material/MicNoneRounded";
+import PersonOutlineRoundedIcon from "@mui/icons-material/PersonOutlineRounded";
+import ReceiptLongOutlinedIcon from "@mui/icons-material/ReceiptLongOutlined";
 import ReplayRoundedIcon from "@mui/icons-material/ReplayRounded";
-import ScreenshotMonitorRoundedIcon from "@mui/icons-material/ScreenshotMonitorRounded";
 import SearchRoundedIcon from "@mui/icons-material/SearchRounded";
-import SettingsRoundedIcon from "@mui/icons-material/SettingsRounded";
-import SmartToyRoundedIcon from "@mui/icons-material/SmartToyRounded";
 import StopRoundedIcon from "@mui/icons-material/StopRounded";
-import TuneRoundedIcon from "@mui/icons-material/TuneRounded";
 
 import { MessageBody, MessagePlaceholder, type ComputerCardHost } from "./Blocks";
 import ComputerPane from "./ComputerPane";
 import { computerCardAnchors } from "./chatEvents";
 import { buttonStatusLabel } from "./computerViewer";
-import { type Message } from "./bridge";
+import type { Message, Thread } from "./bridge";
 import { useChat, useChatDraft, type SignOutNoticeCode } from "./useChat";
-import { useKelpTheme } from "./ThemeShell";
+import { useThemeMode } from "./useThemeMode";
 import { useViewer } from "./useViewer";
 
-const DRAWER_WIDTH = 280;
+const DRAWER_WIDTH = "clamp(236px, 24vw, 300px)";
 
 const SUGGESTIONS = [
-  "Sort my inbox and show me what needs a reply",
-  "Turn this report into a one-page brief",
-  "Follow up on an unpaid invoice, politely",
-  "Plan my week around three deadlines",
+  { label: "Sort my inbox", detail: "Show me what needs a reply", prompt: "Sort my inbox and show me what needs a reply", Icon: MailOutlineRoundedIcon },
+  { label: "Brief a report", detail: "Turn it into one page", prompt: "Turn this report into a one-page brief", Icon: DescriptionOutlinedIcon },
+  { label: "Chase an invoice", detail: "Follow up politely", prompt: "Follow up on an unpaid invoice, politely", Icon: ReceiptLongOutlinedIcon },
+  { label: "Plan my week", detail: "Around three deadlines", prompt: "Plan my week around three deadlines", Icon: CalendarMonthOutlinedIcon },
 ];
+
+const toolStyle = {
+  color: "text.secondary", fontSize: 12.5, fontWeight: 500, px: 1, minWidth: 0,
+  "& .MuiButton-startIcon": { mr: 0.75, ml: 0 },
+};
+const sendStyle = {
+  width: 36, height: 36, borderRadius: "50%", bgcolor: "primary.main", color: "primary.contrastText",
+  "&:hover": { bgcolor: "primary.dark" },
+  "&.Mui-disabled": { bgcolor: "primary.main", color: "primary.contrastText", opacity: 0.62 },
+};
+
+function PanelToggle({ open, onClick }: { open: boolean; onClick: () => void }) {
+  const label = open ? "Hide sidebar" : "Show sidebar";
+  return (
+    <Tooltip title={label}>
+      <IconButton size="small" aria-label={label} aria-expanded={open} onClick={onClick}>
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.55">
+          <rect x="2" y="3" width="16" height="14" rx="3" />
+          <path d="M8 3v14" />
+        </svg>
+      </IconButton>
+    </Tooltip>
+  );
+}
+
+function KelpTile({ size }: { size: number }) {
+  return (
+    <Box
+      aria-hidden="true"
+      sx={{
+        flex: "none", width: size, height: size, display: "grid", placeItems: "center",
+        background: "linear-gradient(140deg, #20AF92, #067469 88%)", color: "#fff",
+        borderRadius: "32%", fontSize: size * 0.74,
+      }}
+    >
+      <span className="kelp-mark" />
+    </Box>
+  );
+}
+
+function messageCount(count: number) {
+  return `${count} ${count === 1 ? "message" : "messages"}`;
+}
+
+function groupThreads(threads: Thread[], filter: string) {
+  const query = filter.trim().toLowerCase();
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const groups = new Map<string, Thread[]>();
+  for (const thread of threads) {
+    if (query && !(thread.title || "Untitled").toLowerCase().includes(query)) continue;
+    const updated = new Date(thread.updated_at);
+    const label = updated >= today ? "Today" : updated >= yesterday ? "Yesterday" : "Earlier";
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label)!.push(thread);
+  }
+  return Array.from(groups, ([label, threads]) => ({ label, threads }));
+}
 
 // Fixed copy for the two Hosted sign-out warnings. The bridge never supplies
 // this text, so no IPC error, server body, or credential detail can reach it.
@@ -102,7 +164,7 @@ function messageTime(message: Message): string {
 
 export default function App() {
   const chat = useChat();
-  const { mode, toggle, tokens } = useKelpTheme();
+  const { mode, toggle, tokens } = useThemeMode();
   // Rust is the authority on the mode; null while looking up and after an
   // unusable answer. Only a confirmed hosted backend gets auth and the viewer.
   const hosted = chat.mode === "hosted";
@@ -121,12 +183,35 @@ export default function App() {
   const [retriedTurns, setRetriedTurns] = useState<Set<string>>(() => new Set());
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const visibleThreads = useMemo(() => {
-    const query = threadFilter.trim().toLowerCase();
-    if (!query) return chat.threads;
-    return chat.threads.filter((thread) =>
-      (thread.title || "Untitled").toLowerCase().includes(query));
-  }, [chat.threads, threadFilter]);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const followReply = useRef(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const groups = useMemo(() => groupThreads(chat.threads, threadFilter), [chat.threads, threadFilter]);
+  const live = chat.streamState === "open";
+
+  useEffect(() => {
+    const search = (event: KeyboardEvent) => {
+      if (event.shiftKey || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return;
+      event.preventDefault();
+      setSidebarOpen(true);
+      requestAnimationFrame(() => searchRef.current?.select());
+    };
+    window.addEventListener("keydown", search);
+    return () => window.removeEventListener("keydown", search);
+  }, []);
+
+  // Open history at its beginning. Follow new output until the reader scrolls away.
+  useLayoutEffect(() => {
+    followReply.current = false;
+    if (transcriptRef.current) transcriptRef.current.scrollTop = 0;
+  }, [chat.activeId]);
+
+  useLayoutEffect(() => {
+    const el = transcriptRef.current;
+    if (el && followReply.current) el.scrollTop = el.scrollHeight;
+  }, [chat.messages]);
+
   // A settled conversation has no turn running. Only the selected thread can
   // be running, so at most one is subtracted from the listed conversations.
   const settledCount = Math.max(0, chat.threads.length - (chat.busy ? 1 : 0));
@@ -221,9 +306,10 @@ export default function App() {
 
   const canSend = chat.phase === "ready" && !chat.actionsBlocked && Boolean(chat.sendTarget && draft.trim()) &&
     !chat.busy && !chat.dispatchPending;
-  const hasDraft = draft.trim().length > 0;
   const submit = () => {
-    if (canSend) void submitDraft(chat.sendTarget);
+    if (!canSend) return;
+    followReply.current = true;
+    void submitDraft(chat.sendTarget);
   };
   const retryMessage = (targetTurnId: string) => {
     // Hide the affordance as soon as the retry is accepted; the old message is
@@ -244,526 +330,397 @@ export default function App() {
   const signInBlocked = chat.signOutPending || !bearer.trim();
 
   return (
-    <Box sx={{ display: "flex", height: "100%" }}>
+    <Box sx={{ display: "flex", height: "100%", overflow: "hidden" }}>
       <Drawer
         variant="permanent"
+        className="sidebar"
         sx={{
-          width: DRAWER_WIDTH,
+          width: sidebarOpen ? DRAWER_WIDTH : 0,
           flexShrink: 0,
           "& .MuiDrawer-paper": {
-            width: DRAWER_WIDTH,
-            boxSizing: "border-box",
-            borderRight: `1px solid ${tokens.hairlineBorder}`,
-            background: tokens.sidebarSurface,
-            display: "flex",
-            flexDirection: "column",
+            width: sidebarOpen ? DRAWER_WIDTH : 0,
+            overflow: "hidden",
+            borderRight: sidebarOpen ? "1px solid" : 0,
+            borderColor: "divider",
+            bgcolor: tokens.sidebarSurface,
           },
         }}
       >
-        <Stack direction="row" alignItems="center" spacing={0.5} sx={{ px: 2, pt: 2, pb: 1 }}>
-          <Typography variant="h6" sx={{ letterSpacing: "-0.03em" }}>
-            kelp
-          </Typography>
-          <Box sx={{ flex: 1 }} />
-          <Tooltip
-            title={mode === "dark" ? "Light" : "Dark"}
-            placement="left"
-            enterDelay={400}
-          >
-            <IconButton
-              size="small"
-              aria-label="Toggle theme"
-              onClick={toggle}
-              sx={{ color: "text.secondary" }}
-            >
-              {mode === "dark" ? <LightModeRoundedIcon fontSize="small" /> : <DarkModeRoundedIcon fontSize="small" />}
-            </IconButton>
-          </Tooltip>
-          <Tooltip title="Search">
-            <IconButton
-              size="small"
-              aria-label="Search conversations"
-              onClick={() => searchRef.current?.focus()}
-              sx={{ color: "text.secondary" }}
-            >
-              <SearchRoundedIcon fontSize="small" />
-            </IconButton>
-          </Tooltip>
-          <Tooltip title="New chat">
-            <span>
-              <IconButton
-                size="small"
-                aria-label="New chat"
-                onClick={() => void chat.newChat()}
-                disabled={chat.phase !== "ready" || chat.actionsBlocked}
-                sx={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: "8px",
-                  bgcolor: tokens.accent,
-                  color: tokens.accentContrast,
-                  "&:hover": { bgcolor: tokens.accent },
-                  "&.Mui-disabled": { bgcolor: "action.hover", color: "text.disabled" },
-                }}
-              >
-                <EditRoundedIcon sx={{ fontSize: 16 }} />
-              </IconButton>
-            </span>
-          </Tooltip>
-        </Stack>
+        <Stack inert={!sidebarOpen} sx={{ width: DRAWER_WIDTH, height: "100%" }}>
+          <Stack direction="row" alignItems="center" sx={{ pl: 2.25, pr: 1.75, height: 68, flexShrink: 0 }}>
+            <Box component="span" className="kelp-mark" sx={{ fontSize: 34, color: "primary.main" }} />
+            <Typography sx={{ ml: 0.75, fontSize: 23, fontWeight: 600, letterSpacing: "-0.05em", flex: 1 }}>
+              Kelp
+            </Typography>
+            <PanelToggle open={sidebarOpen} onClick={() => setSidebarOpen(false)} />
+          </Stack>
 
-        <Box sx={{ px: 1.5, pb: 1.25 }}>
-          <Stack direction="row" spacing={0.5} alignItems="center">
-            <Box
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                gap: 0.75,
-                height: 32,
-                px: 1,
-                flex: 1,
-                borderRadius: "9px",
-                bgcolor: "background.paper",
-                border: "1px solid",
-                borderColor: "divider",
-                "&:focus-within": { borderColor: tokens.focusRing },
-              }}
+          <Stack spacing={1.25} sx={{ px: 2 }}>
+            <Button
+              variant="contained"
+              aria-label="New chat"
+              startIcon={<AddRoundedIcon />}
+              onClick={() => void chat.newChat()}
+              disabled={chat.phase !== "ready" || chat.actionsBlocked}
+              sx={{ height: 40, fontSize: 14, borderRadius: "10px", "& .MuiButton-startIcon": { mr: 0.75 } }}
             >
-              <SearchRoundedIcon sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0 }} />
-              <InputBase
-                inputRef={searchRef}
+              New chat
+            </Button>
+            <Stack
+              direction="row"
+              alignItems="center"
+              spacing={1}
+              sx={{
+                px: 1.25, height: 37, fontSize: 13, cursor: "text",
+                bgcolor: "background.paper", borderRadius: "10px",
+                border: "1px solid", borderColor: "divider",
+                "&:focus-within": { borderColor: tokens.focusRing, boxShadow: `0 0 0 3px ${tokens.focusRing}1F` },
+              }}
+              onClick={() => searchRef.current?.focus()}
+            >
+              <SearchRoundedIcon sx={{ fontSize: 18, color: "text.secondary" }} />
+              <input
+                ref={searchRef}
+                type="search"
+                className="thread-search"
+                aria-label="Search conversations"
                 value={threadFilter}
                 onChange={(event) => setThreadFilter(event.target.value)}
-                placeholder="Search"
-                sx={{ flex: 1, fontSize: 13, color: "text.primary" }}
+                placeholder="Search threads"
               />
-              <Typography sx={{ fontSize: 9.5, color: "text.secondary", border: `1px solid ${tokens.hairlineBorder}`, borderRadius: "4px", px: 0.4, lineHeight: 1.5 }}>
-                ⌘K
-              </Typography>
-            </Box>
-            <IconButton size="small" aria-label="Filter conversations" sx={{ color: "text.secondary" }}>
-              <TuneRoundedIcon sx={{ fontSize: 17 }} />
-            </IconButton>
-          </Stack>
-        </Box>
-
-        <Box sx={{ flex: 1, overflowY: "auto", px: 1 }}>
-          {chat.phase === "loading" ? (
-            <Stack sx={{ alignItems: "center", pt: 3 }}>
-              <CircularProgress size={20} />
-            </Stack>
-          ) : visibleThreads.length === 0 ? (
-            <Typography variant="body2" color="text.secondary" sx={{ px: 1.5, pt: 1 }}>
-              {threadFilter.trim() ? "No matching conversations." : "No conversations yet."}
-            </Typography>
-          ) : (
-            <>
-              <Stack direction="row" alignItems="center" spacing={0.75} sx={{ px: 1, pt: 0.75, pb: 0.75 }}>
-                <Typography sx={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: "text.secondary" }}>
-                  Threads
+              {!threadFilter && (
+                <Typography component="kbd" sx={{ fontSize: 10.5, color: "text.secondary", lineHeight: "18px", px: 0.6, border: "1px solid", borderColor: "divider", borderRadius: "5px" }}>
+                  {typeof navigator !== "undefined" && /Mac/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}
                 </Typography>
-                <Typography sx={{ fontSize: 11, color: "text.secondary" }}>{visibleThreads.length}</Typography>
-                <Box sx={{ flex: 1 }} />
+              )}
+            </Stack>
+          </Stack>
+
+          <Box component="nav" aria-label="Threads" className="scroll-region" sx={{ flex: 1, minHeight: 0, overflowY: "auto", mt: 1, px: 1.25 }}>
+            {chat.phase === "loading" ? (
+              <Stack sx={{ alignItems: "center", pt: 3 }}>
+                <CircularProgress size={20} />
               </Stack>
-              {visibleThreads.map((thread) => {
-                const active = thread.id === chat.activeId;
-                return (
-                  <Box
+            ) : groups.length === 0 ? (
+              <Typography variant="body2" color="text.secondary" sx={{ px: 1.5, pt: 2 }}>
+                {threadFilter.trim() ? "No matching conversations." : "No conversations yet."}
+              </Typography>
+            ) : groups.map((group) => (
+              <Box key={group.label}>
+                <Typography sx={{ px: 1.5, pt: 1.5, pb: 0.75, fontSize: 11, lineHeight: "16px", textTransform: "uppercase", letterSpacing: "0.085em", fontWeight: 600, color: "text.disabled" }}>
+                  {group.label}
+                </Typography>
+                {group.threads.map((thread) => (
+                  <ListItemButton
                     key={thread.id}
-                    role="button"
+                    selected={thread.id === chat.activeId}
+                    aria-current={thread.id === chat.activeId ? "page" : undefined}
                     aria-label={thread.title === "New chat" ? "Open New chat" : undefined}
-                    aria-disabled={chat.actionsBlocked || undefined}
-                    onClick={() => {
-                      if (!chat.actionsBlocked) void chat.openThread(thread.id);
-                    }}
+                    disabled={chat.actionsBlocked}
+                    onClick={() => void chat.openThread(thread.id)}
+                    title={`${thread.title || "Untitled"} · ${messageCount(thread.message_count ?? 0)} · Kelp VM`}
                     sx={{
-                      px: 1,
-                      py: 0.5,
-                      mb: 0.15,
-                      borderRadius: "10px",
-                      cursor: chat.actionsBlocked ? "default" : "pointer",
-                      bgcolor: active
-                        ? mode === "dark"
-                          ? "rgba(255,255,255,0.04)"
-                          : "rgba(25,24,23,0.04)"
-                        : "transparent",
-                      border: "1px solid",
-                      borderColor: "transparent",
-                      borderLeft: active ? `2px solid ${tokens.accent}` : "2px solid transparent",
-                      boxShadow: "none",
-                      "&:hover": {
-                        bgcolor: active
-                          ? mode === "dark"
-                            ? "rgba(255,255,255,0.06)"
-                            : "rgba(25,24,23,0.06)"
-                          : "action.hover",
-                      },
+                      height: 37, px: 1.5, borderRadius: "9px",
+                      "&.Mui-selected, &.Mui-selected:hover": { bgcolor: tokens.selectedRowSurface, color: "primary.main" },
+                      "&.Mui-selected .MuiListItemText-primary": { fontWeight: 600 },
+                      "&.Mui-selected .MuiListItemText-secondary": { color: "inherit" },
                     }}
                   >
-                    <Stack direction="row" alignItems="center" spacing={0.75}>
-                      <Box
-                        sx={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: "50%",
-                          flexShrink: 0,
-                          bgcolor: active ? tokens.accent : tokens.textMuted,
-                        }}
-                      />
-                      <Typography noWrap sx={{ fontSize: 13, fontWeight: active ? 600 : 400, color: "text.primary", flex: 1, minWidth: 0 }}>
-                        {thread.title || "Untitled"}
-                      </Typography>
-                      <Typography sx={{ fontSize: 10.5, color: "text.secondary", flexShrink: 0 }}>
-                        {relativeAge(thread.updated_at)}
-                      </Typography>
-                    </Stack>
-                    <Stack direction="row" alignItems="center" spacing={0.4} sx={{ pl: 1.75, mt: 0.1, minWidth: 0 }}>
-                      <CloudRoundedIcon sx={{ fontSize: 12, color: "text.secondary", flexShrink: 0 }} />
-                      <Typography
-                        noWrap
-                        sx={{ fontSize: 10.5, color: "text.secondary", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
-                      >
-                        Kelp VM
-                      </Typography>
-                      <Box sx={{ flex: 1 }} />
-                      <Typography sx={{ fontSize: 10, color: "text.secondary", flexShrink: 0, whiteSpace: "nowrap" }}>
-                        {thread.message_count ?? 0} {(thread.message_count ?? 0) === 1 ? "msg" : "msgs"}
-                      </Typography>
-                    </Stack>
-                  </Box>
-                );
-              })}
-            </>
-          )}
-        </Box>
+                    <ListItemText
+                      primary={thread.title || "Untitled"}
+                      secondary={relativeAge(thread.updated_at)}
+                      sx={{ display: "flex", alignItems: "center", gap: 1, minWidth: 0, m: 0 }}
+                      slotProps={{
+                        primary: { noWrap: true, sx: { flex: 1, fontSize: 13.5, letterSpacing: "-0.012em" } },
+                        secondary: { "aria-hidden": true, sx: { fontSize: 11.5, color: "text.disabled", fontVariantNumeric: "tabular-nums" } },
+                      }}
+                    />
+                  </ListItemButton>
+                ))}
+              </Box>
+            ))}
+          </Box>
 
-        <Divider />
-        <Stack direction="row" alignItems="center" spacing={0.5} sx={{ px: 1.5, height: 36 }}>
-          <Typography sx={{ fontSize: 11, color: "text.secondary" }}>Settled</Typography>
-          <Typography sx={{ fontSize: 11, fontWeight: 600, color: "text.primary" }}>{settledCount}</Typography>
-          <ChevronRightRoundedIcon sx={{ fontSize: 14, color: "text.secondary" }} />
-          <Box sx={{ flex: 1 }} />
-          <Divider orientation="vertical" flexItem sx={{ my: 1, mx: 0.25 }} />
-          <Stack direction="row" alignItems="center" spacing={0.25}>
-            <Tooltip title={hosted ? "Sign out" : "Settings"}>
-              <IconButton
-                size="small"
-                aria-label={hosted ? "Sign out" : "Settings"}
-                onClick={
-                  hosted
-                    ? () => {
-                        // The viewer's socket must not outlive the session it belongs to.
-                        viewer.disconnect();
-                        void chat.signOut();
-                      }
-                    : undefined
-                }
-                sx={{ width: 28, height: 28, color: "text.secondary" }}
-              >
-                <SettingsRoundedIcon sx={{ fontSize: 16 }} />
-              </IconButton>
+          <div className="coast" aria-hidden="true" />
+          <Stack direction="row" alignItems="center" sx={{ height: 60, flexShrink: 0, pl: 2.5, pr: 2 }}>
+            <DesktopWindowsOutlinedIcon sx={{ color: "primary.main", mr: 1, fontSize: 19 }} />
+            <Typography sx={{ fontSize: 13, fontWeight: 600 }}>Kelp VM</Typography>
+            <Box sx={{ flex: 1 }} />
+            <Tooltip title={`${settledCount} of ${chat.threads.length} threads settled`}>
+              <Typography sx={{ fontSize: 12, color: "text.secondary" }}>{settledCount} settled</Typography>
             </Tooltip>
-            <Tooltip title="More">
-              <IconButton size="small" aria-label="More" sx={{ width: 28, height: 28, color: "text.secondary" }}>
-                <MoreHorizRoundedIcon sx={{ fontSize: 16 }} />
-              </IconButton>
-            </Tooltip>
+            {hosted && (
+              <Box sx={{ p: 1.5 }}>
+                <Tooltip title="Sign out">
+                  <IconButton
+                    size="small"
+                    aria-label="Sign out"
+                    onClick={() => {
+                      viewer.disconnect();
+                      void chat.signOut();
+                    }}
+                  >
+                    <LogoutRoundedIcon sx={{ fontSize: 18 }} />
+                  </IconButton>
+                </Tooltip>
+              </Box>
+            )}
           </Stack>
         </Stack>
       </Drawer>
 
-      <Box sx={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
+      <Box component="main" sx={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
         <Stack
+          component="header"
           direction="row"
           alignItems="center"
-          spacing={1}
-          sx={{ px: 3, py: 1.5, borderBottom: `1px solid ${tokens.hairlineBorder}` }}
+          spacing={1.5}
+          sx={{ px: 3, height: 64, flexShrink: 0, borderBottom: "1px solid", borderColor: "divider" }}
         >
-          <Typography variant="subtitle1" noWrap sx={{ flex: 1, fontWeight: 600 }}>
-            {chat.activeThread?.title ?? "New chat"}
-          </Typography>
-          <Tabs
-            value={hosted && computerOpen ? "computer" : "chat"}
-            onChange={(_, value: "chat" | "computer") => {
-              if (value === "chat") setComputerPanelOpen(false);
-            }}
-            sx={{ minHeight: 32, mr: 1 }}
-          >
-            <Tab value="chat" label="Chat" sx={{ minHeight: 32, py: 0, px: 1.5 }} />
-            {hosted && (
-              <Tab
-                value="computer"
-                // MUI skips onChange for the already-selected tab; the toggle
-                // lives here so a second click closes the panel.
-                onClick={() => setComputerPanelOpen((open) => !open)}
-                sx={{ minHeight: 32, py: 0, px: 1.5 }}
-                label={
-                  <Stack component="span" direction="row" spacing={0.75} alignItems="baseline">
-                    <span>Computer</span>
-                    <Typography
-                      component="span"
-                      variant="caption"
-                      sx={{ color: "text.secondary", fontSize: 11, lineHeight: 1.2 }}
-                    >
-                      {buttonStatusLabel(viewer.status)}
-                    </Typography>
-                  </Stack>
-                }
-              />
-            )}
-          </Tabs>
-          <Stack direction="row" alignItems="center" spacing={0.25} sx={{ pl: 1, borderLeft: `1px solid ${tokens.hairlineBorder}` }}>
-          <Stack
-            direction="row"
-            alignItems="center"
-            spacing={0.5}
-            sx={{ border: `1px solid ${tokens.hairlineBorder}`, borderRadius: 999, px: 1, py: 0.2 }}
-          >
-            <Box sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: chat.streamState === "open" ? "success.main" : "warning.main" }} />
-            <Typography sx={{ fontSize: 10.5, color: "text.secondary" }}>
-              {localMode ? "Local" : hosted ? "Hosted" : "Checking"} · {chat.streamState === "open" ? "live" : chat.streamState}
+          {!sidebarOpen && <PanelToggle open={false} onClick={() => setSidebarOpen(true)} />}
+          <Stack direction="row" alignItems="center" spacing={1.25} sx={{ flex: 1, minWidth: 0 }}>
+            <ChatBubbleOutlineRoundedIcon sx={{ color: "text.secondary", fontSize: 19 }} />
+            <Typography component="h1" noWrap sx={{ fontSize: 17, fontWeight: 600, letterSpacing: "-0.025em" }}>
+              {chat.activeThread?.title ?? "New chat"}
             </Typography>
+            {chat.activeId && (
+              <Typography variant="caption" noWrap sx={{ flexShrink: 0, color: "text.disabled", display: hosted ? { xs: "none", lg: "block" } : "block" }}>
+                {messageCount(chat.messages.length)}
+              </Typography>
+            )}
           </Stack>
-          {!computerOpen && (
-            <>
-              <Tooltip title="Search">
-                <IconButton size="small">
-                  <SearchRoundedIcon fontSize="small" />
-                </IconButton>
-              </Tooltip>
-              <Tooltip title="More">
-                <IconButton size="small">
-                  <MoreHorizRoundedIcon fontSize="small" />
-                </IconButton>
-              </Tooltip>
-            </>
+          {hosted && (
+            <Tabs
+              value={computerOpen ? "computer" : "chat"}
+              onChange={(_, value: "chat" | "computer") => {
+                if (value === "chat") setComputerPanelOpen(false);
+              }}
+              sx={{
+                minHeight: 34, flexShrink: 0, p: "3px", borderRadius: "10px", bgcolor: tokens.sidebarSurface,
+                "& .MuiTabs-indicator": { display: "none" },
+                "& .MuiTab-root": { textTransform: "none", minHeight: 30, minWidth: 0, px: 1.5, py: 0, fontSize: 13 },
+                "& .Mui-selected": { borderRadius: "7px", bgcolor: "background.paper", boxShadow: tokens.shadow },
+              }}
+            >
+              <Tab value="chat" label="Chat" />
+              {hosted && (
+                <Tab
+                  value="computer"
+                  onClick={() => setComputerPanelOpen((open) => !open)}
+                  label={
+                    <Stack component="span" direction="row" spacing={0.75} alignItems="baseline">
+                      <span>Computer</span>
+                      <Typography component="span" variant="caption" color="text.secondary" sx={{ fontSize: 11 }}>
+                        {buttonStatusLabel(viewer.status)}
+                      </Typography>
+                    </Stack>
+                  }
+                />
+              )}
+            </Tabs>
           )}
+          <Stack direction="row" alignItems="center" spacing={1} sx={{ pr: 0.5, flexShrink: 0 }}>
+            <Box sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: live ? tokens.live : "warning.main", boxShadow: live ? `0 0 0 4px ${tokens.live}20` : "none" }} />
+            {localMode ? (
+              <Typography component="span" aria-label="Local (developer)" variant="caption" color="text.secondary">
+                Local · {live ? "Live" : chat.streamState}
+              </Typography>
+            ) : (
+              <Typography variant="caption" color="text.secondary">
+                {hosted ? "Hosted" : "Checking"} · {live ? "Live" : chat.streamState}
+              </Typography>
+            )}
           </Stack>
+          <Divider orientation="vertical" sx={{ height: 20 }} />
+          <Tooltip title={mode === "dark" ? "Light mode" : "Dark mode"}>
+            <IconButton size="small" aria-label="Toggle theme" onClick={toggle}>
+              {mode === "dark" ? <LightModeOutlinedIcon fontSize="small" /> : <DarkModeOutlinedIcon fontSize="small" />}
+            </IconButton>
+          </Tooltip>
         </Stack>
 
         {/* Panel toggle. The chat surface renders only while the Computer
             panel is closed; the Computer panel below is always mounted. */}
         {!computerOpen && (
           <>
-        {chat.lifecyclePending && !chat.failure && (
-          <Alert
-            severity="info"
-            sx={{ mx: 3, mt: 2 }}
-            action={
-              <Button color="inherit" size="small" onClick={() => void chat.recover()}>
-                Retry
-              </Button>
-            }
-          >
-            Waiting for the live turn to catch up.
-          </Alert>
-        )}
-
-        {(chat.failure || (!chat.lifecyclePending && chat.needsReconnect)) && (
-          <Alert
-            severity="error"
-            sx={{ mx: 3, mt: 2 }}
-            action={
-              <Stack direction="row" spacing={1}>
-                <Button color="inherit" size="small" onClick={() => void chat.recover()}>
-                  Retry
-                </Button>
-                {hosted && (
-                  <Button color="inherit" size="small" onClick={() => setAskSignIn(true)}>
-                    Sign in
+            {chat.lifecyclePending && !chat.failure && (
+              <Alert
+                severity="info"
+                sx={{ mx: 3, mt: 2 }}
+                action={
+                  <Button color="inherit" size="small" onClick={() => void chat.recover()}>
+                    Retry
                   </Button>
-                )}
-              </Stack>
-            }
-          >
-            {chat.failure?.message ?? "The live stream dropped."}
-          </Alert>
-        )}
-
-        <Box sx={{ flex: 1, overflowY: "auto", px: 3, py: 3, scrollbarGutter: "stable both-edges" }}>
-          {chat.messages.length > 0 ? (
-            <Stack spacing={2.5} sx={{ maxWidth: 760, mx: "auto" }}>
-              {chat.messages.map((message) => (
-                <MessageRow
-                  key={message.id}
-                  message={message}
-                  onDecide={hosted && !chat.actionsBlocked && !chat.lifecyclePending ? chat.decide : undefined}
-                  onRetry={
-                    message.turn_id &&
-                    message.turn_id === retryTurnId &&
-                    !retriedTurns.has(message.turn_id)
-                      ? retryMessage
-                      : undefined
-                  }
-                  retryDisabled={!chat.sendTarget || chat.dispatchPending}
-                  computer={computerCards}
-                />
-              ))}
-            </Stack>
-          ) : (
-            <Stack sx={{ height: "100%", alignItems: "center", justifyContent: "center" }} spacing={3}>
-              <Typography variant="h4" align="center">
-                What can I help with?
-              </Typography>
-              <Box
-                sx={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: 1,
-                  width: "100%",
-                  maxWidth: 620,
-                }}
-              >
-                {[
-                  ["Sort my inbox", "Show me what needs a reply"],
-                  ["Brief a report", "Turn it into one page"],
-                  ["Chase an invoice", "Follow up politely"],
-                  ["Plan my week", "Around three deadlines"],
-                ].map(([label, detail]) => (
-                  <Box
-                    key={label}
-                    role="button"
-                    onClick={() => {
-                      if (!chat.busy) setDraft(SUGGESTIONS.find((item) => item.startsWith(label.split(" ")[0])) ?? label);
-                    }}
-                    sx={{
-                      minHeight: 62,
-                      display: "flex",
-                      flexDirection: "column",
-                      justifyContent: "center",
-                      px: 1.5,
-                      py: 1,
-                      borderRadius: "10px",
-                      border: `1px solid ${tokens.hairlineBorder}`,
-                      bgcolor: tokens.raisedSurface,
-                      cursor: chat.busy ? "default" : "pointer",
-                      "&:hover": { bgcolor: "action.hover", borderColor: tokens.textMuted },
-                    }}
-                  >
-                    <Typography sx={{ fontSize: 12.5, fontWeight: 600, color: "text.primary" }}>
-                      {label}
-                    </Typography>
-                    <Typography sx={{ mt: 0.25, fontSize: 11, color: "text.secondary" }}>
-                      {detail}
-                    </Typography>
-                  </Box>
-                ))}
-              </Box>
-            </Stack>
-          )}
-        </Box>
-
-        <Box sx={{ px: 3, pb: 3, pt: 1 }}>
-          <Stack
-            direction="row"
-            alignItems="flex-end"
-            spacing={1}
-            sx={{
-              maxWidth: 760,
-              mx: "auto",
-              border: `1px solid ${tokens.hairlineBorder}`,
-              borderRadius: 4,
-              px: 1.5,
-              py: 1,
-              background: tokens.raisedSurface,
-              boxShadow: mode === "dark" ? "0 10px 30px rgba(0,0,0,0.35)" : "none",
-              transition: "border-color 140ms ease, box-shadow 140ms ease",
-              "&:focus-within": {
-                borderColor: tokens.focusRing,
-                boxShadow:
-                  mode === "dark"
-                    ? `0 0 0 3px ${tokens.focusRing}2E, 0 10px 30px rgba(0,0,0,0.35)`
-                    : `0 0 0 3px ${tokens.focusRing}24`,
-              },
-            }}
-          >
-            <Tooltip title="Attach a file">
-              <IconButton size="small" disabled>
-                <AttachFileRoundedIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
-            <InputBase
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  submit();
                 }
-              }}
-              placeholder={
-                chat.activeId
-                  ? chat.messages.length === 0
-                    ? "Ask Kelp… e.g. Sort my inbox"
-                    : "Ask Kelp…"
-                  : "Start a new chat first"
-              }
-              disabled={!chat.activeId}
-              multiline
-              maxRows={6}
-              sx={{ flex: 1, py: 0.75 }}
-            />
-            <Stack
-              direction="row"
-              spacing={0.5}
-              alignItems="center"
-              sx={{ pr: 1, mr: 0.5, borderRight: `1px solid ${tokens.hairlineBorder}` }}
-            >
-              <Tooltip title="Screen access — not wired yet">
-                <Button size="small" startIcon={<ScreenshotMonitorRoundedIcon sx={{ fontSize: 16 }} />} sx={{ minWidth: 0, px: 0.75, color: "text.secondary" }}>
-                  Screen
-                </Button>
-              </Tooltip>
-              <Tooltip title="Voice — not wired yet">
-                <Button size="small" startIcon={<MicRoundedIcon sx={{ fontSize: 16 }} />} sx={{ minWidth: 0, px: 0.75, color: "text.secondary" }}>
-                  Voice
-                </Button>
-              </Tooltip>
-            </Stack>
-            {chat.busy && !chat.lifecyclePending ? (
-              <IconButton
-                size="small"
-                aria-label="Stop"
-                disabled={chat.actionsBlocked}
-                onClick={() => void chat.stop()}
-                sx={{ background: "action.hover", color: "text.secondary" }}
               >
-                <StopRoundedIcon fontSize="small" />
-              </IconButton>
-            ) : (
-              <Button
-                size="small"
-                aria-label="Send"
-                onClick={submit}
-                disabled={!canSend}
-                endIcon={<ArrowUpwardRoundedIcon sx={{ fontSize: 16 }} />}
+                Waiting for the live turn to catch up.
+              </Alert>
+            )}
+
+            {(chat.failure || (!chat.lifecyclePending && chat.needsReconnect)) && (
+              <Alert
+                severity="error"
+                sx={{ mx: 3, mt: 2 }}
+                action={
+                  <Stack direction="row" spacing={1}>
+                    <Button color="inherit" size="small" onClick={() => void chat.recover()}>
+                      Retry
+                    </Button>
+                    {hosted && (
+                      <Button color="inherit" size="small" onClick={() => setAskSignIn(true)}>
+                        Sign in
+                      </Button>
+                    )}
+                  </Stack>
+                }
+              >
+                {chat.failure?.message ?? "The live stream dropped."}
+              </Alert>
+            )}
+
+            <Box
+              ref={transcriptRef}
+              className="scroll-region"
+              onScroll={(event) => {
+                const el = event.currentTarget;
+                followReply.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+              }}
+              sx={{ flex: 1, overflowY: "auto", px: 4, py: 3, scrollbarGutter: "stable both-edges" }}
+            >
+              {chat.messages.length > 0 ? (
+                <Stack spacing={3} sx={{ maxWidth: 732, mx: "auto" }}>
+                  {chat.messages.map((message) => (
+                    <MessageRow
+                      key={message.id}
+                      message={message}
+                      onDecide={hosted && !chat.actionsBlocked && !chat.lifecyclePending ? chat.decide : undefined}
+                      onRetry={
+                        message.turn_id &&
+                        message.turn_id === retryTurnId &&
+                        !retriedTurns.has(message.turn_id)
+                          ? retryMessage
+                          : undefined
+                      }
+                      retryDisabled={!chat.sendTarget || chat.dispatchPending}
+                      computer={computerCards}
+                    />
+                  ))}
+                </Stack>
+              ) : (
+                <Stack sx={{ minHeight: "100%", alignItems: "center", justifyContent: "center" }} spacing={2.5}>
+                  <KelpTile size={52} />
+                  <Typography variant="h4" align="center" sx={{ fontSize: 29, letterSpacing: "-0.04em" }}>
+                    What can I help with?
+                  </Typography>
+                  <Box sx={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 1.5, width: "100%", maxWidth: 596 }}>
+                    {SUGGESTIONS.map(({ label, detail, prompt, Icon }) => (
+                      <Box
+                        component="button"
+                        className="suggestion"
+                        key={label}
+                        disabled={chat.busy}
+                        onClick={() => {
+                          setDraft(prompt);
+                          composerRef.current?.focus();
+                        }}
+                        sx={{
+                          display: "flex", alignItems: "center", gap: 1.5, p: 2, textAlign: "left",
+                          borderRadius: "14px", border: "1px solid", borderColor: "divider",
+                          color: "text.primary", bgcolor: "background.paper",
+                          cursor: chat.busy ? "default" : "pointer",
+                          "&:hover:enabled": { borderColor: tokens.focusRing, boxShadow: tokens.shadow },
+                          "&:focus-visible": { outline: `2px solid ${tokens.focusRing}` },
+                        }}
+                      >
+                        <Icon sx={{ fontSize: 21, color: "primary.main" }} />
+                        <Stack component="span" spacing={0.25}>
+                          <Typography component="span" variant="body2" sx={{ fontWeight: 600 }}>{label}</Typography>
+                          <Typography component="span" variant="caption" color="text.secondary">{detail}</Typography>
+                        </Stack>
+                      </Box>
+                    ))}
+                  </Box>
+                </Stack>
+              )}
+            </Box>
+
+            <Box sx={{ px: 4, pb: 3, pt: 1.5 }}>
+              <Stack
+                spacing={1.25}
                 sx={{
-                  minWidth: 72,
-                  height: 30,
-                  px: 1.25,
-                  borderRadius: "999px",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  textTransform: "none",
-                  background: hasDraft ? tokens.accent : "action.hover",
-                  color: hasDraft ? tokens.accentContrast : tokens.textMuted,
-                  "&:hover": { background: hasDraft ? tokens.accent : "action.selected" },
-                  "&.Mui-disabled": {
-                    background: hasDraft ? tokens.accent : "action.hover",
-                    color: hasDraft ? tokens.accentContrast : tokens.textMuted,
-                    opacity: hasDraft ? 0.7 : 1,
+                  maxWidth: 756, mx: "auto", px: 1.5, pt: 1.75, pb: 1.25,
+                  border: "1px solid", borderColor: tokens.controlBorder, borderRadius: "19px",
+                  bgcolor: "background.paper", boxShadow: tokens.shadow,
+                  transition: "border-color 150ms ease, box-shadow 150ms ease",
+                  "&:focus-within": {
+                    borderColor: tokens.focusRing,
+                    boxShadow: `0 0 0 3px ${tokens.focusRing}1A, ${tokens.shadow}`,
                   },
                 }}
               >
-                Send
-              </Button>
-            )}
-          </Stack>
-
-          <Typography variant="caption" align="center" display="block" sx={{ mt: 1, color: "text.secondary" }}>
-            Connected to the Kelp server through the desktop bridge.
-          </Typography>
-        </Box>
+                <InputBase
+                  inputRef={composerRef}
+                  inputProps={{ "aria-label": "Message Kelp" }}
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent?.isComposing) {
+                      event.preventDefault();
+                      submit();
+                    }
+                  }}
+                  placeholder={chat.activeId ? "Ask Kelp…" : "Start a new chat first"}
+                  disabled={!chat.activeId}
+                  multiline
+                  maxRows={6}
+                  sx={{
+                    px: 0.75, py: 0, fontSize: 15, lineHeight: "24px",
+                    "& textarea::placeholder": { color: "text.disabled", opacity: 1 },
+                  }}
+                />
+                <Stack direction="row" alignItems="center" spacing={0.75}>
+                  <Tooltip title="Attachments are unavailable">
+                    <span>
+                      <IconButton size="small" aria-label="Attach a file" disabled>
+                        <AttachFileRoundedIcon sx={{ fontSize: 20, transform: "rotate(36deg)" }} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Divider orientation="vertical" sx={{ height: 16 }} />
+                  <Tooltip title="Screen access isn’t connected yet">
+                    <Button size="small" aria-disabled startIcon={<DesktopWindowsOutlinedIcon />} sx={toolStyle}>
+                      Screen
+                    </Button>
+                  </Tooltip>
+                  <Tooltip title="Voice isn’t connected yet">
+                    <Button size="small" aria-disabled startIcon={<MicNoneRoundedIcon />} sx={toolStyle}>
+                      Voice
+                    </Button>
+                  </Tooltip>
+                  <Box sx={{ flex: 1 }} />
+                  {chat.busy && !chat.lifecyclePending ? (
+                    <IconButton
+                      aria-label="Stop"
+                      disabled={chat.actionsBlocked}
+                      onClick={() => void chat.stop()}
+                      sx={sendStyle}
+                    >
+                      <StopRoundedIcon />
+                    </IconButton>
+                  ) : (
+                    <IconButton
+                      aria-label="Send"
+                      title="Send (Enter)"
+                      onClick={submit}
+                      disabled={!canSend}
+                      sx={sendStyle}
+                    >
+                      <ArrowUpwardRoundedIcon sx={{ fontSize: 22 }} />
+                    </IconButton>
+                  )}
+                </Stack>
+              </Stack>
+            </Box>
           </>
         )}
 
@@ -856,13 +813,6 @@ function MessageRow({
   computer?: ComputerCardHost;
 }) {
   const mine = message.role === "user";
-  const theme = useTheme();
-  const kelp = theme.kelp;
-  const bodyText = message.blocks
-    .map((block) => (block.type === "text" ? block.text ?? "" : ""))
-    .join(" ")
-    .trim();
-  const bubbleRadius = bodyText.length <= 72 && !bodyText.includes("\n") ? "10px" : "14px";
   const failed = isFailedReply(message);
   // A message can carry only tool, approval, or artifact blocks — no text — so
   // "thinking…" is only right when there is genuinely nothing to render yet.
@@ -871,65 +821,42 @@ function MessageRow({
     (message.sources?.length ?? 0) > 0;
   const time = messageTime(message);
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", alignItems: mine ? "flex-end" : "flex-start" }}>
-      <Stack direction={mine ? "row-reverse" : "row"} spacing={1} alignItems="center">
-        <Avatar
-          sx={{
-            width: 30,
-            height: 30,
-            bgcolor: mine ? kelp.hairlineBorder : kelp.textSecondary,
-            color: mine ? "text.primary" : kelp.appBackground,
-          }}
-        >
-          {mine ? "A" : <SmartToyRoundedIcon sx={{ fontSize: 18 }} />}
+    <Box
+      className="message-row"
+      sx={{ display: "flex", flexDirection: mine ? "row-reverse" : "row", alignItems: "flex-start", gap: 1.5 }}
+    >
+      {mine ? (
+        <Avatar sx={{ width: 34, height: 34, bgcolor: "var(--kelp-inline-code-surface)", color: "text.secondary" }}>
+          <PersonOutlineRoundedIcon sx={{ fontSize: 21 }} />
         </Avatar>
-        <Typography sx={{ fontSize: 12, fontWeight: 500 }}>
-          {mine ? "You" : "Kelp"}
-        </Typography>
-        {time ? (
-          <Typography sx={{ fontSize: 10.5, color: "text.secondary" }}>{time}</Typography>
-        ) : null}
-      </Stack>
-      <Box
-        sx={{
-          maxWidth: "min(calc(100% - 42px), 592px)",
-          ml: mine ? 0 : "42px",
-          mr: mine ? "42px" : 0,
-          minWidth: 0,
-          px: 2,
-          py: 1.25,
-          borderRadius: bubbleRadius,
-          // Tail corner: the corner nearest the avatar stays tight, while the
-          // body radius is capped so a one-line bubble is not a capsule.
-          borderTopRightRadius: mine ? "4px" : bubbleRadius,
-          borderTopLeftRadius: mine ? bubbleRadius : "4px",
-          background:
-            theme.palette.mode === "dark"
-              ? mine
-                ? kelp.selectedRowSurface
-                : "transparent"
-              : mine
-                ? "rgba(214,232,216,0.7)"
-                : "transparent",
-        }}
-      >
-        {renderable ? (
-          <MessageBody message={message} onDecide={onDecide} computer={computer} />
-        ) : (
-          <MessagePlaceholder message={message} />
-        )}
-        {failed && onRetry && message.turn_id ? (
-          <Button
-            size="small"
-            color="inherit"
-            startIcon={<ReplayRoundedIcon />}
-            disabled={retryDisabled}
-            onClick={() => onRetry(message.turn_id!)}
-            sx={{ mt: 1, px: 0.5 }}
-          >
-            Try again
-          </Button>
-        ) : null}
+      ) : <KelpTile size={34} />}
+      <Box sx={{ minWidth: 0, maxWidth: mine ? "min(78%, 580px)" : "100%", flex: mine ? "0 1 auto" : 1 }}>
+        <Stack direction={mine ? "row-reverse" : "row"} spacing={1} alignItems="center" sx={{ height: 26, mb: 0.75 }}>
+          <Typography sx={{ fontSize: 14, fontWeight: 600 }}>
+            {mine ? "You" : "Kelp"}
+          </Typography>
+          {time && <Typography sx={{ fontSize: 11.5, color: "text.disabled" }}>{time}</Typography>}
+        </Stack>
+        <Box sx={mine ? {
+          px: 2, py: 1.125, borderRadius: "15px 4px 15px 15px", bgcolor: "var(--kelp-user-surface)",
+        } : undefined}>
+          {renderable ? (
+            <MessageBody message={message} onDecide={onDecide} computer={computer} />
+          ) : (
+            <MessagePlaceholder message={message} />
+          )}
+          {failed && onRetry && message.turn_id ? (
+            <Button
+              size="small"
+              startIcon={<ReplayRoundedIcon />}
+              disabled={retryDisabled}
+              onClick={() => onRetry(message.turn_id!)}
+              sx={{ mt: 1, px: 0.5 }}
+            >
+              Try again
+            </Button>
+          ) : null}
+        </Box>
       </Box>
     </Box>
   );

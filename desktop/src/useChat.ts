@@ -944,9 +944,9 @@ export function useChat() {
       const project = seq === null || seq > item.transcriptCursor;
       const lifecycle = seq === null ? item.catchUpThrough === null : seq > item.lifecycleCursor;
       if (!project && !lifecycle) return;
-      if (item.turnId !== null) {
-        if (project && isContentEvent(payload)) turnsWithContent.add(item.turnId);
-      }
+      // Replayed text already in a snapshot still counts as content for the
+      // running turn. Otherwise the UI can show a false empty-reply alert.
+      if (item.turnId !== null && isContentEvent(payload)) turnsWithContent.add(item.turnId);
 
       // Blocks (text, tool calls, approvals, artifacts, sources) are projected
       // only beyond the snapshot watermark; lifecycle catch-up may replay
@@ -1012,9 +1012,8 @@ export function useChat() {
       item.registrationAck = false;
       item.interrupted = true;
       setSendTarget(null);
-      item.busy = false;
-      setBusy(false);
-      setTurnStatus("error");
+      // A lost connection doesn't finish the running turn. Keep Stop visible
+      // until a lifecycle update, snapshot or the silence timeout settles it.
       setFailure({
         status: payload.status ?? 0,
         code: "stream_error",

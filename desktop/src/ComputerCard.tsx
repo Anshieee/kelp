@@ -103,7 +103,7 @@ export default function ComputerCard({
     running ? (startedAt.current === null ? null : now - startedAt.current) : block.duration_ms,
   );
   const state = viewingThis ? "live" : viewer.status === "connecting" ? "connecting" : "not connected";
-  const dot = viewingThis ? "#3f7d5c" : viewer.status === "connecting" ? "#b08034" : "#8a8a86";
+  const dot = viewingThis ? "var(--kelp-live)" : viewer.status === "connecting" ? "warning.main" : "text.disabled";
 
   return (
     <Box
@@ -111,15 +111,15 @@ export default function ComputerCard({
       onClick={onOpen}
       sx={{
         mt: 1,
-        border: "1px solid rgba(25,24,23,0.14)",
-        borderRadius: 2,
+        border: "1px solid", borderColor: "divider",
+        borderRadius: "12px",
         overflow: "hidden",
-        background: "#FFFFFF",
+        bgcolor: "background.paper",
         cursor: "pointer",
-        "&:hover": { borderColor: "rgba(25,24,23,0.28)" },
+        "&:hover": { borderColor: "primary.main" },
       }}
     >
-      <Box sx={{ position: "relative", aspectRatio: "16 / 10", background: "#141615" }}>
+      <Box sx={{ position: "relative", aspectRatio: "16 / 10", background: "#0C151A" }}>
         <canvas
           ref={frameRef}
           style={{
@@ -158,7 +158,7 @@ export default function ComputerCard({
       >
         <Box
           component="span"
-          sx={{ width: 7, height: 7, borderRadius: "50%", background: dot, flex: "none" }}
+          sx={{ width: 7, height: 7, borderRadius: "50%", bgcolor: dot, flex: "none" }}
         />
         <Typography variant="caption" sx={{ fontWeight: 600 }} noWrap>
           {block.label || block.tool}
