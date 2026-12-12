@@ -305,35 +305,38 @@ export default function App() {
         </Stack>
 
         <Box sx={{ px: 1.5, pb: 1.25 }}>
-          <Box
-            sx={{
-              display: "flex",
-              alignItems: "center",
-              gap: 0.75,
-              height: 32,
-              px: 1,
-              borderRadius: "9px",
-              bgcolor: "background.paper",
-              border: "1px solid",
-              borderColor: "divider",
-              "&:focus-within": { borderColor: tokens.focusRing },
-            }}
-          >
-            <SearchRoundedIcon sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0 }} />
-            <InputBase
-              inputRef={searchRef}
-              value={threadFilter}
-              onChange={(event) => setThreadFilter(event.target.value)}
-              placeholder="Search"
-              sx={{ flex: 1, fontSize: 13, color: "text.primary" }}
-            />
-            <Typography sx={{ fontSize: 9.5, color: "text.secondary", border: `1px solid ${tokens.hairlineBorder}`, borderRadius: "4px", px: 0.4, lineHeight: 1.5 }}>
-              ⌘K
-            </Typography>
-            <IconButton size="small" aria-label="Filter conversations" sx={{ p: 0.25, color: "text.secondary" }}>
-              <TuneRoundedIcon sx={{ fontSize: 15 }} />
+          <Stack direction="row" spacing={0.5} alignItems="center">
+            <Box
+              sx={{
+                display: "flex",
+                alignItems: "center",
+                gap: 0.75,
+                height: 32,
+                px: 1,
+                flex: 1,
+                borderRadius: "9px",
+                bgcolor: "background.paper",
+                border: "1px solid",
+                borderColor: "divider",
+                "&:focus-within": { borderColor: tokens.focusRing },
+              }}
+            >
+              <SearchRoundedIcon sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0 }} />
+              <InputBase
+                inputRef={searchRef}
+                value={threadFilter}
+                onChange={(event) => setThreadFilter(event.target.value)}
+                placeholder="Search"
+                sx={{ flex: 1, fontSize: 13, color: "text.primary" }}
+              />
+              <Typography sx={{ fontSize: 9.5, color: "text.secondary", border: `1px solid ${tokens.hairlineBorder}`, borderRadius: "4px", px: 0.4, lineHeight: 1.5 }}>
+                ⌘K
+              </Typography>
+            </Box>
+            <IconButton size="small" aria-label="Filter conversations" sx={{ color: "text.secondary" }}>
+              <TuneRoundedIcon sx={{ fontSize: 17 }} />
             </IconButton>
-          </Box>
+          </Stack>
         </Box>
 
         <Box sx={{ flex: 1, overflowY: "auto", px: 1 }}>
