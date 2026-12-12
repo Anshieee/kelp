@@ -263,6 +263,16 @@ function MarkdownList({
   );
 }
 
+function MarkdownRule() {
+  const kelp = useTheme().kelp;
+  return (
+    <Box
+      role="separator"
+      sx={{ my: 2, width: "100%", borderTop: `1px solid ${kelp.textMuted}` }}
+    />
+  );
+}
+
 const isBlockStart = (line: string) =>
   /^\s*```/.test(line) || /^#{1,3}\s+/.test(line) || /^\s*[-*+]\s+/.test(line) ||
   /^\s*\d+[.)](?:\s+|(?=[^\d\s]))/.test(line);
@@ -314,6 +324,11 @@ export function Markdown({ text }: { text: string }) {
           {renderInline(heading[2], `h-${key}`)}
         </Typography>,
       );
+      i += 1;
+      continue;
+    }
+    if (/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push(<MarkdownRule key={`rule-${key++}`} />);
       i += 1;
       continue;
     }
