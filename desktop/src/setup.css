@@ -1,3 +1,5 @@
+@import "./fonts.css";
+
 /* Setup window. The rest of the app is MUI; this surface is a pair of plain
    cards, so it shares the palette and type from theme.ts as plain CSS and
    stays readable with no JavaScript beyond the component.
@@ -14,7 +16,13 @@
    `prefers-reduced-motion: reduce`. */
 
 :root {
-  color-scheme: light;
+  --setup-error: #983824;
+  --setup-busy: #775117;
+}
+
+[data-theme="dark"] {
+  --setup-error: #ffad98;
+  --setup-busy: #e6bb79;
 }
 
 *,
@@ -31,8 +39,8 @@ body,
 }
 
 body {
-  background: #fbf9f5;
-  color: #191817;
+  background: var(--kelp-app-background);
+  color: var(--kelp-text-primary);
   font-family:
     "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -54,8 +62,8 @@ body {
 .provider-card {
   width: min(100%, 460px);
   flex: 0 0 auto;
-  border: 1px solid #e5e0d6;
-  border-radius: 16px;
+  border: 1px solid var(--kelp-hairline-border);
+  border-radius: 10px;
   box-shadow: 0 1px 2px rgb(25 24 23 / 5%);
   transition:
     border-color 160ms ease,
@@ -63,12 +71,13 @@ body {
 }
 
 .setup-card {
-  background: #ffffff;
+  border-top: 4px solid var(--kelp-accent);
+  background: var(--kelp-raised-surface);
   padding: clamp(20px, 4vw, 28px);
 }
 
 .provider-card {
-  background: #fffdfa;
+  background: var(--kelp-raised-surface);
   padding: clamp(16px, 3vw, 22px);
 }
 
@@ -78,7 +87,7 @@ body {
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
 }
 
 .setup-title {
@@ -86,8 +95,9 @@ body {
   /* Two lines reserved: one-line and two-line headings keep the same baseline
      for everything below. Focusable so state entry can move focus here. */
   min-height: calc(2 * 1.25em);
-  font-size: clamp(20px, 3vw, 24px);
-  font-weight: 600;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(24px, 3vw, 30px);
+  font-weight: 400;
   letter-spacing: -0.02em;
   line-height: 1.25;
 }
@@ -97,7 +107,7 @@ body {
 }
 
 .setup-title:focus-visible {
-  outline: 3px solid #2e5b3f;
+  outline: 3px solid var(--kelp-accent);
   outline-offset: 4px;
   border-radius: 4px;
 }
@@ -118,7 +128,7 @@ body {
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
 }
 
 .setup-steps {
@@ -137,7 +147,7 @@ body {
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  color: #9a9384;
+  color: var(--kelp-text-muted);
 }
 
 .setup-step-mark {
@@ -145,8 +155,8 @@ body {
   height: 9px;
   flex: 0 0 auto;
   border-radius: 50%;
-  border: 1px solid #cfc8b9;
-  background: #ffffff;
+  border: 1px solid var(--kelp-hairline-border);
+  background: var(--kelp-raised-surface);
   transition:
     background-color 150ms ease,
     border-color 150ms ease,
@@ -158,12 +168,12 @@ body {
 }
 
 .setup-step--done {
-  color: #2e5b3f;
+  color: var(--kelp-accent);
 }
 
 .setup-step--done .setup-step-mark {
-  background: #2e5b3f;
-  border-color: #2e5b3f;
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
 }
 
 .setup-step--optional .setup-step-mark {
@@ -171,22 +181,22 @@ body {
 }
 
 .setup-step--current {
-  color: #191817;
+  color: var(--kelp-text-primary);
 }
 
 .setup-step--current .setup-step-mark {
-  background: #2e5b3f;
-  border-color: #2e5b3f;
-  box-shadow: 0 0 0 3px rgb(46 91 63 / 14%);
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--kelp-accent) 18%, transparent);
 }
 
 .setup-step--failed {
-  color: #8a2b1e;
+  color: var(--setup-error);
 }
 
 .setup-step--failed .setup-step-mark {
-  background: #8a2b1e;
-  border-color: #8a2b1e;
+  background: var(--setup-error);
+  border-color: var(--setup-error);
 }
 
 /* Reserved status band: two lines of live text whether the state needs one or
@@ -205,8 +215,8 @@ body {
   margin-top: 2px;
   flex: 0 0 auto;
   border-radius: 50%;
-  border: 2px solid #ece6da;
-  border-top-color: #8a5a00;
+  border: 2px solid var(--kelp-hairline-border);
+  border-top-color: var(--setup-busy);
   animation: setup-spin 900ms linear infinite;
 }
 
@@ -220,16 +230,16 @@ body {
   margin: 0;
   font-size: 15px;
   line-height: 1.45;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
   transition: color 150ms ease;
 }
 
 .setup-live--busy {
-  color: #8a5a00;
+  color: var(--setup-busy);
 }
 
 .setup-live--error {
-  color: #8a2b1e;
+  color: var(--setup-error);
 }
 
 .setup-detail {
@@ -238,7 +248,7 @@ body {
   min-height: calc(3 * 1.5em);
   font-size: 14px;
   line-height: 1.5;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
 }
 
 .setup-actions {
@@ -267,37 +277,38 @@ body {
 }
 
 .setup-button--primary {
-  background: #2e5b3f;
-  border-color: #2e5b3f;
-  color: #ffffff;
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+  color: var(--kelp-accent-contrast);
 }
 
 .setup-button--primary:hover:not(:disabled) {
-  background: #264b33;
-  border-color: #264b33;
+  filter: brightness(.94);
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
 }
 
 .setup-button--secondary {
-  background: #ffffff;
-  border-color: #d8d2c4;
-  color: #191817;
+  background: var(--kelp-raised-surface);
+  border-color: var(--kelp-hairline-border);
+  color: var(--kelp-text-primary);
 }
 
 .setup-button--secondary:hover:not(:disabled) {
-  border-color: #b9b1a0;
+  border-color: var(--kelp-text-muted);
 }
 
 .setup-button--quiet {
   flex: 0 0 auto;
   background: transparent;
   border-color: transparent;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
 .setup-button--quiet:hover:not(:disabled) {
-  color: #191817;
+  color: var(--kelp-text-primary);
 }
 
 .setup-button:disabled {
@@ -310,7 +321,7 @@ body {
 }
 
 .setup-button:focus-visible {
-  outline: 3px solid #2e5b3f;
+  outline: 3px solid var(--kelp-accent);
   outline-offset: 2px;
 }
 
@@ -325,7 +336,7 @@ body {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
-  color: #7a756b;
+  color: var(--kelp-text-muted);
 }
 
 /* Provider credentials: secondary surface, one metadata summary line, fields,
@@ -347,14 +358,14 @@ body {
 .provider-pill {
   flex: 0 0 auto;
   padding: 2px 8px;
-  border: 1px solid #e5e0d6;
+  border: 1px solid var(--kelp-hairline-border);
   border-radius: 999px;
-  background: #ffffff;
+  background: var(--kelp-raised-surface);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
   transition:
     color 150ms ease,
     border-color 150ms ease,
@@ -362,15 +373,15 @@ body {
 }
 
 .provider-card[data-provider-state="configured"] .provider-pill {
-  color: #2e5b3f;
-  border-color: #cfdccf;
-  background: #f3f7f3;
+  color: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+  background: var(--kelp-selected-row-surface);
 }
 
 .provider-card[data-provider-state="unavailable"] .provider-pill {
-  color: #8a2b1e;
-  border-color: #e8cdc7;
-  background: #fbf2f0;
+  color: var(--setup-error);
+  border-color: var(--setup-error);
+  background: var(--kelp-selected-row-surface);
 }
 
 .provider-summary {
@@ -378,7 +389,7 @@ body {
   min-height: calc(2 * 1.5em);
   font-size: 13px;
   line-height: 1.5;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
 }
 
 .provider-fields {
@@ -392,33 +403,33 @@ body {
   gap: 4px;
   font-size: 12px;
   font-weight: 600;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
 }
 
 .provider-field input,
 .provider-field select {
   min-height: 34px;
   padding: 6px 10px;
-  border: 1px solid #ddd6c8;
+  border: 1px solid var(--kelp-hairline-border);
   border-radius: 8px;
-  background: #ffffff;
+  background: var(--kelp-raised-surface);
   font: inherit;
   font-size: 13px;
   font-weight: 400;
-  color: #191817;
+  color: var(--kelp-text-primary);
   transition: border-color 140ms ease;
 }
 
 .provider-field input:hover,
 .provider-field select:hover {
-  border-color: #c3bba9;
+  border-color: var(--kelp-text-muted);
 }
 
 .provider-field input:focus-visible,
 .provider-field select:focus-visible {
-  outline: 2px solid #2e5b3f;
+  outline: 2px solid var(--kelp-accent);
   outline-offset: 1px;
-  border-color: #2e5b3f;
+  border-color: var(--kelp-accent);
 }
 
 .provider-actions {
@@ -445,26 +456,27 @@ body {
 }
 
 .provider-button--primary {
-  background: #2e5b3f;
-  border-color: #2e5b3f;
-  color: #ffffff;
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
+  color: var(--kelp-accent-contrast);
 }
 
 .provider-button--primary:hover:not(:disabled) {
-  background: #264b33;
-  border-color: #264b33;
+  filter: brightness(.94);
+  background: var(--kelp-accent);
+  border-color: var(--kelp-accent);
 }
 
 .provider-button--quiet {
   background: transparent;
   border-color: transparent;
-  color: #5b5852;
+  color: var(--kelp-text-secondary);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
 .provider-button--quiet:hover:not(:disabled) {
-  color: #191817;
+  color: var(--kelp-text-primary);
 }
 
 .provider-button:disabled {
@@ -473,7 +485,7 @@ body {
 }
 
 .provider-button:focus-visible {
-  outline: 3px solid #2e5b3f;
+  outline: 3px solid var(--kelp-accent);
   outline-offset: 2px;
 }
 
@@ -522,152 +534,8 @@ body {
   }
 
   .setup-spinner {
-    border-color: #ece6da;
-    border-top-color: #8a5a00;
-    border-right-color: #8a5a00;
+    border-color: var(--kelp-hairline-border);
+    border-top-color: var(--setup-busy);
+    border-right-color: var(--setup-busy);
   }
 }
-
-/* Dark setup follows the same semantic variables the app theme publishes.
-   Light keeps every rule above; only the surfaces and semantic roles below
-   change, so the two windows agree without duplicating the layout. */
-[data-theme="dark"] {
-  color-scheme: dark;
-}
-
-[data-theme="dark"] body {
-  background: var(--kelp-app-background);
-  color: var(--kelp-text-primary);
-}
-
-[data-theme="dark"] .setup-card {
-  background: var(--kelp-raised-surface);
-  border-color: var(--kelp-hairline-border);
-  box-shadow: none;
-}
-
-[data-theme="dark"] .provider-card {
-  background: var(--kelp-sidebar-surface);
-  border-color: var(--kelp-hairline-border);
-  box-shadow: none;
-}
-
-[data-theme="dark"] .setup-eyebrow,
-[data-theme="dark"] .setup-caption,
-[data-theme="dark"] .setup-live,
-[data-theme="dark"] .setup-detail,
-[data-theme="dark"] .setup-note,
-[data-theme="dark"] .provider-summary,
-[data-theme="dark"] .provider-field,
-[data-theme="dark"] .provider-note,
-[data-theme="dark"] .provider-button--quiet {
-  color: var(--kelp-text-secondary);
-}
-
-[data-theme="dark"] .setup-step {
-  color: var(--kelp-text-muted);
-}
-
-[data-theme="dark"] .setup-step-mark {
-  background: var(--kelp-raised-surface);
-  border-color: var(--kelp-hairline-border);
-}
-
-[data-theme="dark"] .setup-step--done,
-[data-theme="dark"] .setup-step--current,
-[data-theme="dark"] .setup-step--done .setup-step-mark,
-[data-theme="dark"] .setup-step--current .setup-step-mark {
-  color: var(--kelp-accent);
-  background: var(--kelp-accent);
-  border-color: var(--kelp-accent);
-}
-
-[data-theme="dark"] .setup-step--current .setup-step-mark {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--kelp-accent) 22%, transparent);
-}
-
-[data-theme="dark"] .setup-step--failed,
-[data-theme="dark"] .setup-step--failed .setup-step-mark,
-[data-theme="dark"] .setup-live--error {
-  color: #e39a8d;
-  background: #e39a8d;
-  border-color: #e39a8d;
-}
-
-[data-theme="dark"] .setup-live--busy {
-  color: #d6b36a;
-}
-
-[data-theme="dark"] .setup-button--primary,
-[data-theme="dark"] .provider-button--primary {
-  background: var(--kelp-accent);
-  border-color: var(--kelp-accent);
-  color: var(--kelp-accent-contrast);
-}
-
-[data-theme="dark"] .setup-button--primary:hover:not(:disabled),
-[data-theme="dark"] .provider-button--primary:hover:not(:disabled) {
-  background: var(--kelp-accent);
-  border-color: var(--kelp-accent);
-  filter: brightness(1.08);
-}
-
-[data-theme="dark"] .setup-button--secondary {
-  background: transparent;
-  border-color: var(--kelp-hairline-border);
-  color: var(--kelp-text-primary);
-}
-
-[data-theme="dark"] .setup-button--secondary:hover:not(:disabled) {
-  border-color: var(--kelp-text-muted);
-}
-
-[data-theme="dark"] .setup-button--quiet:hover:not(:disabled),
-[data-theme="dark"] .provider-button--quiet:hover:not(:disabled) {
-  color: var(--kelp-text-primary);
-}
-
-[data-theme="dark"] .setup-button:focus-visible,
-[data-theme="dark"] .provider-button:focus-visible,
-[data-theme="dark"] .provider-field input:focus-visible,
-[data-theme="dark"] .provider-field select:focus-visible,
-[data-theme="dark"] .setup-title:focus-visible {
-  outline-color: var(--kelp-focus-ring);
-}
-
-[data-theme="dark"] .provider-pill {
-  background: transparent;
-  border-color: var(--kelp-hairline-border);
-  color: var(--kelp-text-secondary);
-}
-
-[data-theme="dark"] .provider-card[data-provider-state="configured"] .provider-pill {
-  color: var(--kelp-accent);
-  border-color: var(--kelp-accent);
-  background: transparent;
-}
-
-[data-theme="dark"] .provider-card[data-provider-state="unavailable"] .provider-pill {
-  color: #e39a8d;
-  border-color: #e39a8d;
-  background: transparent;
-}
-
-[data-theme="dark"] .provider-field input,
-[data-theme="dark"] .provider-field select {
-  background: var(--kelp-raised-surface);
-  border-color: var(--kelp-hairline-border);
-  color: var(--kelp-text-primary);
-}
-
-[data-theme="dark"] .provider-field input:hover,
-[data-theme="dark"] .provider-field select:hover {
-  border-color: var(--kelp-text-muted);
-}
-
-[data-theme="dark"] .setup-spinner {
-  border-color: var(--kelp-hairline-border);
-  border-top-color: #d6b36a;
-  border-right-color: #d6b36a;
-}
-

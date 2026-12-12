@@ -54,11 +54,12 @@ function ToolRow({ block, computer }: { block: ToolBlock; computer?: ComputerCar
   return (
     <Box
       sx={{
-        border: "1px solid rgba(25,24,23,0.10)",
+        border: "1px solid",
+        borderColor: "divider",
         borderRadius: 2,
         px: 1.25,
         py: 0.75,
-        background: "rgba(25,24,23,0.02)",
+        bgcolor: "background.paper",
       }}
     >
       <Stack direction="row" spacing={1} alignItems="center">
@@ -102,12 +103,13 @@ function ApprovalCard({
   return (
     <Box
       sx={{
-        border: "1px solid rgba(25,24,23,0.16)",
+        border: "1px solid",
+        borderColor: "divider",
         borderLeft: "3px solid",
-        borderLeftColor: pending ? "warning.main" : "rgba(25,24,23,0.16)",
+        borderLeftColor: pending ? "warning.main" : "divider",
         borderRadius: 2,
         p: 1.5,
-        background: "#FFFFFF",
+        bgcolor: "background.paper",
       }}
     >
       <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
@@ -170,11 +172,12 @@ function ArtifactRow({ artifact }: { artifact: Record<string, unknown> }) {
   return (
     <Box
       sx={{
-        border: "1px solid rgba(25,24,23,0.10)",
+        border: "1px solid",
+        borderColor: "divider",
         borderRadius: 2,
         px: 1.25,
         py: 0.75,
-        background: "rgba(25,24,23,0.02)",
+        bgcolor: "background.paper",
       }}
     >
       <Typography variant="caption" sx={{ fontWeight: 600 }}>

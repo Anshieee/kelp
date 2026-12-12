@@ -53,7 +53,7 @@ export default function ComputerPane({ viewer }: { viewer: ViewerHandle }) {
         direction="row"
         spacing={1}
         alignItems="center"
-        sx={{ px: 3, py: 1.5, borderBottom: "1px solid rgba(25,24,23,0.08)" }}
+        sx={{ px: 3, py: 1.5, borderBottom: 1, borderColor: "divider" }}
       >
         <TextField
           size="small"
@@ -83,7 +83,7 @@ export default function ComputerPane({ viewer }: { viewer: ViewerHandle }) {
         direction="row"
         spacing={1}
         alignItems="center"
-        sx={{ px: 3, py: 1.5, borderBottom: "1px solid rgba(25,24,23,0.08)" }}
+        sx={{ px: 3, py: 1.5, borderBottom: 1, borderColor: "divider" }}
       >
         <Chip size="small" variant="outlined" label={connected ? "live · view-only" : "view-only"} />
         <Box sx={{ flex: 1 }} />
@@ -93,7 +93,7 @@ export default function ComputerPane({ viewer }: { viewer: ViewerHandle }) {
       </Stack>
       )}
 
-      <Box sx={{ position: "relative", flex: 1, minHeight: 0, background: "#141615" }}>
+      <Box sx={{ position: "relative", flex: 1, minHeight: 0, background: "#102632" }}>
         <Box
           ref={hostRef}
           sx={{
@@ -136,7 +136,7 @@ export default function ComputerPane({ viewer }: { viewer: ViewerHandle }) {
                     if (event.key === "Enter") submitPassword();
                   }}
                   autoComplete="new-password"
-                  sx={{ backgroundColor: "rgba(255,255,255,0.95)", borderRadius: 1 }}
+                  sx={{ bgcolor: "background.paper", borderRadius: 1 }}
                 />
                 <Stack direction="row" spacing={1}>
                   <Button

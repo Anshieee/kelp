@@ -17,9 +17,9 @@ function InlineCode({ children }: { children: ReactNode }) {
         px: 0.5,
         py: 0.1,
         borderRadius: "4px",
-        border: `1px solid ${kelp.codeBorder}`,
+        border: `1px solid ${kelp.hairlineBorder}`,
         bgcolor: kelp.inlineCodeSurface,
-        color: kelp.codeText,
+        color: kelp.textPrimary,
         fontFamily: MONO,
         fontSize: "0.92em",
         display: "inline-block",
@@ -137,10 +137,8 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
         mb: 1,
         minWidth: 0,
         position: "relative",
-        maxWidth: { xs: "100%", md: "none" },
-        width: { xs: "100%", md: "min(760px, calc(100% + 168px))" },
-        ml: { md: "-84px" },
-        borderRadius: "25px",
+        width: "100%",
+        borderRadius: "7px",
         border: `1px solid ${kelp.codeBorder}`,
         bgcolor: kelp.codeSurface,
         overflow: "hidden",
@@ -155,9 +153,12 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
             pt: 0.75,
             pb: 0.5,
             px: 1.75,
-            bgcolor: kelp.inlineCodeSurface,
+            gap: 1,
+            bgcolor: "rgba(255,255,255,0.045)",
             borderBottom: `1px solid ${kelp.codeBorder}`,
-            color: kelp.textSecondary,
+            color: kelp.codeText,
+            fontFamily: MONO,
+            "&::before": { content: '"›_"', color: "#FFAD8B", fontSize: 13 },
             fontSize: 10.5,
             fontWeight: 600,
             letterSpacing: "0.04em",
@@ -172,8 +173,8 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
         ref={preRef}
         sx={{
           m: 0,
-          pt: 0.75,
-          pb: 1.25,
+          pt: 1.25,
+          pb: 1.5,
           px: 1.75,
           minWidth: 0,
           maxWidth: "100%",
@@ -183,8 +184,8 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
           "&::-webkit-scrollbar": { display: "none" },
           whiteSpace: "pre",
           fontFamily: MONO,
-          fontSize: 12,
-          lineHeight: 1.55,
+          fontSize: 12.5,
+          lineHeight: 1.6,
           color: kelp.codeText,
         }}
       >
@@ -268,7 +269,7 @@ function MarkdownRule() {
   return (
     <Box
       role="separator"
-      sx={{ my: 2, width: "100%", borderTop: `1px solid ${kelp.textMuted}` }}
+      sx={{ my: 2, width: "100%", borderTop: `1px solid ${kelp.hairlineBorder}` }}
     />
   );
 }
@@ -315,8 +316,9 @@ export function Markdown({ text }: { text: string }) {
           sx={{
             mt: 2,
             mb: 1,
-            fontSize: [19, 16, 14][level - 1],
-            fontWeight: 600,
+            fontSize: [27, 22, 16][level - 1],
+            fontFamily: level < 3 ? 'Georgia, "Times New Roman", serif' : "inherit",
+            fontWeight: level < 3 ? 400 : 600,
             lineHeight: 1.3,
             letterSpacing: level === 1 ? "-0.02em" : undefined,
           }}
@@ -353,10 +355,10 @@ export function Markdown({ text }: { text: string }) {
       i += 1;
     }
     blocks.push(
-      <Typography key={`p-${key++}`} variant="body1" sx={{ mt: 2, mb: 1, lineHeight: 1.6, overflowWrap: "anywhere" }}>
+      <Typography key={`p-${key++}`} variant="body1" sx={{ mt: 2, mb: 1, lineHeight: 1.65, overflowWrap: "anywhere" }}>
         {renderInline(paragraph.join(" "), `p-${key}`)}
       </Typography>,
     );
   }
-  return <Box sx={{ minWidth: 0, maxWidth: "100%" }}>{blocks}</Box>;
+  return <Box sx={{ minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere", "& > :first-child": { mt: 0 }, "& > :last-child": { mb: 0 } }}>{blocks}</Box>;
 }

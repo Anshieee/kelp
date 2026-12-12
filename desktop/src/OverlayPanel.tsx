@@ -144,7 +144,9 @@ export default function OverlayPanel() {
           gap: 0.5,
           height: 64,
           px: 1,
-          borderRadius: 999,
+          borderRadius: "10px",
+          border: 1,
+          borderColor: "divider",
           flexShrink: 0,
         }}
       >
@@ -206,7 +208,7 @@ export default function OverlayPanel() {
             aria-label="Stop"
             disabled={chat.actionsBlocked}
             onClick={() => void chat.stop()}
-            sx={{ background: "rgba(25,24,23,0.08)" }}
+            sx={{ bgcolor: "action.hover" }}
           >
             <StopRoundedIcon fontSize="small" />
           </IconButton>
@@ -217,10 +219,10 @@ export default function OverlayPanel() {
             onClick={send}
             disabled={!canSend}
             sx={{
-              background: "primary.main",
+              bgcolor: "primary.main",
               color: "primary.contrastText",
-              "&:hover": { background: "primary.dark" },
-              "&.Mui-disabled": { background: "rgba(25,24,23,0.08)" },
+              "&:hover": { bgcolor: "primary.dark" },
+              "&.Mui-disabled": { bgcolor: "action.hover" },
             }}
           >
             <ArrowUpwardRoundedIcon fontSize="small" />
@@ -245,7 +247,7 @@ export default function OverlayPanel() {
             alignItems="center"
             // py:0.5 (4px) left the title and the collapse chevron sitting on
             // the panel's rounded corner; 8px gives the header real room.
-            sx={{ px: 2, py: 1, borderBottom: "1px solid rgba(25,24,23,0.08)" }}
+            sx={{ px: 2, py: 1, borderBottom: 1, borderColor: "divider" }}
           >
             <Typography
               variant="caption"
@@ -331,7 +333,7 @@ export default function OverlayPanel() {
 
           <Stack
             direction="row"
-            sx={{ px: 2, py: 1, borderTop: "1px solid rgba(25,24,23,0.08)" }}
+            sx={{ px: 2, py: 1, borderTop: 1, borderColor: "divider" }}
           >
             <Button
               size="small"
@@ -380,7 +382,7 @@ function MessageBubble({
         px: 1.5,
         py: 1,
         borderRadius: 3,
-        background: mine ? "rgba(214,232,216,0.8)" : "transparent",
+        bgcolor: mine ? "action.selected" : "transparent",
       }}
     >
       {renderable ? (

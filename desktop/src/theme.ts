@@ -30,14 +30,14 @@ function createKelpTheme(mode: ThemeMode) {
       },
     },
     kelp,
-    shape: { borderRadius: 14 },
+    shape: { borderRadius: 6 },
     typography: {
-      fontSize: 13,
-      body1: { fontSize: 13, lineHeight: 1.45 },
+      fontSize: 14,
+      body1: { fontSize: 14, lineHeight: 1.6 },
       body2: { fontSize: 13, lineHeight: 1.45 },
       fontFamily:
         '"Inter", "Lato", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-      h4: { fontWeight: 600, letterSpacing: "-0.02em" },
+      h4: { fontFamily: 'Georgia, "Times New Roman", serif', fontWeight: 400, letterSpacing: "-0.035em" },
       h5: { fontWeight: 600, letterSpacing: "-0.02em" },
       h6: { fontWeight: 600 },
     },

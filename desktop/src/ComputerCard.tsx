@@ -111,15 +111,16 @@ export default function ComputerCard({
       onClick={onOpen}
       sx={{
         mt: 1,
-        border: "1px solid rgba(25,24,23,0.14)",
+        border: "1px solid",
+        borderColor: "divider",
         borderRadius: 2,
         overflow: "hidden",
-        background: "#FFFFFF",
+        bgcolor: "background.paper",
         cursor: "pointer",
-        "&:hover": { borderColor: "rgba(25,24,23,0.28)" },
+        "&:hover": { borderColor: "text.secondary" },
       }}
     >
-      <Box sx={{ position: "relative", aspectRatio: "16 / 10", background: "#141615" }}>
+      <Box sx={{ position: "relative", aspectRatio: "16 / 10", background: "#102632" }}>
         <canvas
           ref={frameRef}
           style={{
