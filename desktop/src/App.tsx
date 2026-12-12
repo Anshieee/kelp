@@ -686,16 +686,23 @@ export default function App() {
               maxRows={6}
               sx={{ flex: 1, py: 0.75 }}
             />
-            <Tooltip title="Screen access — not wired yet">
-              <IconButton size="small">
-                <ScreenshotMonitorRoundedIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
-            <Tooltip title="Voice — not wired yet">
-              <IconButton size="small">
-                <MicRoundedIcon fontSize="small" />
-              </IconButton>
-            </Tooltip>
+            <Stack
+              direction="row"
+              spacing={0.5}
+              alignItems="center"
+              sx={{ pr: 1, mr: 0.5, borderRight: `1px solid ${tokens.hairlineBorder}` }}
+            >
+              <Tooltip title="Screen access — not wired yet">
+                <Button size="small" startIcon={<ScreenshotMonitorRoundedIcon sx={{ fontSize: 16 }} />} sx={{ minWidth: 0, px: 0.75, color: "text.secondary" }}>
+                  Screen
+                </Button>
+              </Tooltip>
+              <Tooltip title="Voice — not wired yet">
+                <Button size="small" startIcon={<MicRoundedIcon sx={{ fontSize: 16 }} />} sx={{ minWidth: 0, px: 0.75, color: "text.secondary" }}>
+                  Voice
+                </Button>
+              </Tooltip>
+            </Stack>
             {chat.busy && !chat.lifecyclePending ? (
               <IconButton
                 size="small"
